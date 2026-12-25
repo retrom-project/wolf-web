@@ -550,7 +550,7 @@ fn wave13b_dot_save_extension_progress_vs_ver_save_non_progress() {
 fn compressed_wlfweb01_system_sav_respects_variable_patch_only_guard() {
     use wolf_core::audio::AudioController;
     use wolf_core::picture::PictureManager;
-    use wolf_core::save::{EngineSnapshot, SAVE_FORMAT_VERSION, SaveHeader};
+    use wolf_core::save::{EngineSnapshot, SAVE_FORMAT_VERSION, SaveHeader, SaveOrigin};
     use wolf_core::vm::{Vm, VmConfig};
     use wolf_core::world::WorldState;
 
@@ -559,6 +559,8 @@ fn compressed_wlfweb01_system_sav_respects_variable_patch_only_guard() {
             header: SaveHeader {
                 format_version: SAVE_FORMAT_VERSION,
                 game_identity: "compressed-guard-test".into(),
+                origin: SaveOrigin::WolfWeb,
+                sav_title: None,
                 map_id: 1,
                 tick_count,
                 player_tile: [1, 2],

@@ -104,6 +104,10 @@ impl OgvPlayer {
             .decoder()
             .map_err(|err| format!("theora decoder init error: {err}"))?;
 
+        if info.pixel_fmt == PixelFmt::Reserved {
+            return Err("unsupported reserved Theora pixel format".to_string());
+        }
+
         let width = if info.pic_width > 0 {
             info.pic_width
         } else {

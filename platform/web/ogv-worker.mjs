@@ -15,9 +15,10 @@ const textDecoder = new TextDecoder();
 
 function lastWasmError() {
   if (!ex) return "OGV decoder uninitialized";
-  const ptr = ex.ogv_last_error_ptr();
-  const len = ex.ogv_last_error_len();
-  if (!ptr || !len) return "unknown OGV decode error";
+  const ptr = ex.ogv_last_error_ptr() >>> 0;
+  const len = ex.ogv_last_error_len() >>> 0;
+  const memLen = ex.memory?.buffer?.byteLength ?? 0;
+  if (!ptr || !len || ptr + len > memLen) return "unknown OGV decode error";
   return textDecoder.decode(new Uint8Array(ex.memory.buffer, ptr, len));
 }
 
@@ -43,11 +44,22 @@ function snapshotClock(s, now) {
 }
 
 function copyRgbaAndPost(s) {
-  const ptr = ex.ogv_video_rgba_ptr(s.handle);
-  const len = ex.ogv_video_rgba_len(s.handle);
-  if (!ptr || !len) return;
-  const view = new Uint8Array(ex.memory.buffer, ptr, len);
-  const copy = new Uint8Array(len);
+  const ptr = ex.ogv_video_rgba_ptr(s.handle) >>> 0;
+  const len = ex.ogv_video_rgba_len(s.handle) >>> 0;
+  const expectedLen = s.width * s.height * 4;
+  const memLen = ex.memory?.buffer?.byteLength ?? 0;
+  if (!ptr || len < expectedLen || ptr + expectedLen > memLen) {
+    globalThis.postMessage({
+      type: "error",
+      pictureId: s.pictureId,
+      code: "OGV_INVALID_FRAME_BUFFER",
+      detail: `OGV RGBA buffer out of bounds (ptr=${ptr}, len=${len}, expected=${expectedLen}, mem=${memLen})`,
+    });
+    s.ended = true;
+    return;
+  }
+  const view = new Uint8Array(ex.memory.buffer, ptr, expectedLen);
+  const copy = new Uint8Array(expectedLen);
   copy.set(view);
   const ptsMs = ex.ogv_video_pts_ms(s.handle);
   globalThis.postMessage(
@@ -96,7 +108,15 @@ function seekStream(s, rawTargetMs, now, emitAudioReset = true) {
     return;
   }
   if (s.hasAudio) {
-    ex.ogv_seek_audio_ms(s.handle, targetMs);
+    const aRes = ex.ogv_seek_audio_ms(s.handle, targetMs);
+    if (aRes < 0) {
+      globalThis.postMessage({
+        type: "error",
+        pictureId: s.pictureId,
+        code: "OGV_AUDIO_SEEK_FAILED",
+        detail: lastWasmError(),
+      });
+    }
   }
   s.ended = vRes === 0;
   s.audioEnded = false;
@@ -282,18 +302,49 @@ globalThis.onmessage = async event => {
         return;
       }
       const bytes = new Uint8Array(buffer);
-      const ptr = ex.ogv_alloc(bytes.byteLength);
-      if (!ptr) {
+      let bufId = 0;
+      let handle = 0;
+      try {
+        bufId = ex.ogv_buf_alloc(bytes.byteLength) >>> 0;
+        if (!bufId) {
+          globalThis.postMessage({
+            type: "error",
+            pictureId,
+            code: "OGV_OOM",
+            detail: `failed to allocate ${bytes.byteLength} bytes in OGV decoder: ${lastWasmError()}`,
+          });
+          return;
+        }
+        const ptr = ex.ogv_buf_ptr(bufId) >>> 0;
+        const len = ex.ogv_buf_len(bufId) >>> 0;
+        const memLen = ex.memory?.buffer?.byteLength ?? 0;
+        if (!ptr || len !== bytes.byteLength || ptr + len > memLen) {
+          globalThis.postMessage({
+            type: "error",
+            pictureId,
+            code: "OGV_BUFFER_BOUNDS",
+            detail: `invalid OGV staging buffer bounds (ptr=${ptr}, len=${len}, bytes=${bytes.byteLength}, mem=${memLen})`,
+          });
+          return;
+        }
+        new Uint8Array(ex.memory.buffer, ptr, len).set(bytes);
+        handle = ex.ogv_open_buf(bufId) >>> 0;
+        bufId = 0;
+      } catch (error) {
         globalThis.postMessage({
           type: "error",
           pictureId,
-          code: "OGV_OOM",
-          detail: `failed to allocate ${bytes.byteLength} bytes in OGV decoder`,
+          code: "OGV_OPEN_EXCEPTION",
+          detail: `exception opening OGV ${msg.path || ""}: ${error?.message || error}`,
         });
         return;
+      } finally {
+        if (bufId) {
+          try {
+            ex.ogv_buf_free(bufId);
+          } catch {}
+        }
       }
-      new Uint8Array(ex.memory.buffer, ptr, bytes.byteLength).set(bytes);
-      const handle = ex.ogv_open(ptr, bytes.byteLength);
       if (!handle) {
         globalThis.postMessage({
           type: "error",
@@ -459,7 +510,15 @@ globalThis.onmessage = async event => {
       if (!s || !s.hasAudio) return;
       const now = performance.now();
       const targetMs = currentMediaTimeMs(s, now);
-      ex.ogv_seek_audio_ms(s.handle, targetMs);
+      if (ex.ogv_seek_audio_ms(s.handle, targetMs) < 0) {
+        globalThis.postMessage({
+          type: "error",
+          pictureId: s.pictureId,
+          code: "OGV_AUDIO_SEEK_FAILED",
+          detail: lastWasmError(),
+        });
+        return;
+      }
       s.audioEnded = false;
       s.audioGeneration += 1;
       globalThis.postMessage({
@@ -477,10 +536,28 @@ globalThis.onmessage = async event => {
       const maxFrames = Math.max(256, Math.min(32768, Number(msg.maxFrames) | 0 || 8192));
       const frames = ex.ogv_decode_audio(s.handle, maxFrames);
       if (frames > 0) {
-        const ptr = ex.ogv_audio_pcm_ptr(s.handle);
+        const ptr = ex.ogv_audio_pcm_ptr(s.handle) >>> 0;
         const ptsMs = ex.ogv_audio_pts_ms(s.handle);
-        const view = new Float32Array(ex.memory.buffer, ptr, frames * 2);
-        const copy = new Float32Array(frames * 2);
+        const sampleCount = frames * 2;
+        const byteLen = sampleCount * 4;
+        const memLen = ex.memory?.buffer?.byteLength ?? 0;
+        if (!ptr || (ptr & 3) !== 0 || ptr + byteLen > memLen) {
+          globalThis.postMessage({
+            type: "error",
+            pictureId: s.pictureId,
+            code: "OGV_INVALID_AUDIO_BUFFER",
+            detail: `OGV audio buffer out of bounds or unaligned (ptr=${ptr}, bytes=${byteLen}, mem=${memLen})`,
+          });
+          s.audioEnded = true;
+          globalThis.postMessage({
+            type: "audio-eof",
+            pictureId: s.pictureId,
+            generation: s.audioGeneration,
+          });
+          break;
+        }
+        const view = new Float32Array(ex.memory.buffer, ptr, sampleCount);
+        const copy = new Float32Array(sampleCount);
         copy.set(view);
         globalThis.postMessage(
           {
@@ -495,6 +572,14 @@ globalThis.onmessage = async event => {
           [copy.buffer],
         );
       } else {
+        if (frames < 0) {
+          globalThis.postMessage({
+            type: "error",
+            pictureId: s.pictureId,
+            code: "OGV_AUDIO_DECODE_FAILED",
+            detail: lastWasmError(),
+          });
+        }
         s.audioEnded = true;
         globalThis.postMessage({
           type: "audio-eof",

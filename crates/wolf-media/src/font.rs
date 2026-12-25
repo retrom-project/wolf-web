@@ -12,7 +12,8 @@ mod raster;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ab_glyph::{Font, FontArc, FontVec, GlyphId, ScaleFont, VariableFont, point};
+use ab_glyph::{Font, FontRef, GlyphId, ScaleFont, VariableFont, point};
+use self_cell::self_cell;
 use ttf_parser::fonts_in_collection;
 
 use crate::MediaError;
@@ -169,10 +170,27 @@ pub struct RasterizedText {
     pub offset_y: i32,
 }
 
+type FontRefDependent<'a> = FontRef<'a>;
+
+self_cell! {
+    struct SharedFontFace {
+        owner: Arc<Vec<u8>>,
+        #[covariant]
+        dependent: FontRefDependent,
+    }
+}
+
 struct LoadedFont {
-    font: FontArc,
+    font: SharedFontFace,
     families: Vec<String>,
     vertical_metrics: VerticalMetrics,
+}
+
+impl LoadedFont {
+    #[inline]
+    fn font_ref(&self) -> &FontRef<'_> {
+        self.font.borrow_dependent()
+    }
 }
 
 /// Pure-Rust multi-face font manager, text measurer, and glyph/outline rasterizer.
@@ -234,7 +252,7 @@ impl FontBank {
     pub fn has_glyph(&self, ch: char) -> bool {
         self.faces
             .iter()
-            .any(|face| face_visible_glyph_id(&face.font, ch).is_some())
+            .any(|face| face_visible_glyph_id(face.font_ref(), ch).is_some())
     }
 
     /// Return `true` if `text` contains any non-control, non-whitespace, non-zero-width-format
@@ -266,13 +284,12 @@ impl FontBank {
             )));
         }
 
+        let shared: Arc<Vec<u8>> = Arc::new(data);
         let mut ids = Vec::with_capacity(count as usize);
-        for index in 0..count - 1 {
-            let id = self.register_face_internal(data.clone(), index, None)?;
+        for index in 0..count {
+            let id = self.register_face_internal(Arc::clone(&shared), index, None)?;
             ids.push(id);
         }
-        let last_id = self.register_face_internal(data, count - 1, None)?;
-        ids.push(last_id);
         Ok(ids)
     }
 
@@ -295,7 +312,7 @@ impl FontBank {
                 "font face index {face_index} exceeds limit {MAX_COLLECTION_FACES}"
             )));
         }
-        self.register_face_internal(data, face_index, Some(alias.into()))
+        self.register_face_internal(Arc::new(data), face_index, Some(alias.into()))
     }
 
     /// Bind a registered [`FontId`] to a numbered WOLF font slot (e.g. `0..=3`).
@@ -448,7 +465,7 @@ impl FontBank {
                 }
             }
             let face = &self.faces[font_id.0];
-            let font = &face.font;
+            let font = face.font_ref();
             let scaled = font.as_scaled(em_px_scale(
                 font,
                 size_px,
@@ -561,7 +578,7 @@ impl FontBank {
                 && prev_font == font_id
             {
                 let face = &self.faces[font_id.0];
-                let font = &face.font;
+                let font = face.font_ref();
                 let scaled = font.as_scaled(em_px_scale(
                     font,
                     style.size_px,
@@ -594,23 +611,27 @@ impl FontBank {
 
     fn register_face_internal(
         &mut self,
-        data: Vec<u8>,
+        data: Arc<Vec<u8>>,
         face_index: u32,
         explicit_alias: Option<String>,
     ) -> Result<FontId, MediaError> {
-        let (mut extracted_names, vertical_metrics) = extract_face_metadata(&data, face_index)?;
-        let mut font_vec = FontVec::try_from_vec_and_index(data, face_index).map_err(|_| {
-            MediaError::FontLoad(format!("invalid font face at index {face_index}"))
+        let (mut extracted_names, vertical_metrics) =
+            extract_face_metadata(data.as_slice(), face_index)?;
+        let font = SharedFontFace::try_new(data, |bytes| {
+            let mut font_ref = FontRef::try_from_slice_and_index(bytes.as_slice(), face_index)
+                .map_err(|_| {
+                    MediaError::FontLoad(format!("invalid font face at index {face_index}"))
+                })?;
+            if let Some(target_wght) = font_ref
+                .variations()
+                .into_iter()
+                .find(|axis| axis.tag == *b"wght")
+                .and_then(|axis| target_variable_weight(axis.default_value, axis.max_value))
+            {
+                font_ref.set_variation(b"wght", target_wght);
+            }
+            Ok(font_ref)
         })?;
-        if let Some(target_wght) = font_vec
-            .variations()
-            .into_iter()
-            .find(|axis| axis.tag == *b"wght")
-            .and_then(|axis| target_variable_weight(axis.default_value, axis.max_value))
-        {
-            font_vec.set_variation(b"wght", target_wght);
-        }
-        let font = FontArc::new(font_vec);
 
         let id = FontId(self.faces.len());
         if let Some(alias) = explicit_alias {
@@ -634,15 +655,20 @@ impl FontBank {
         Ok(id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn face_backing_arc(&self, id: FontId) -> Option<&Arc<Vec<u8>>> {
+        self.faces.get(id.0).map(|f| f.font.borrow_owner())
+    }
+
     fn resolve_glyph(&self, primary_id: FontId, ch: char) -> (FontId, GlyphId) {
-        if let Some(primary_gid) = face_visible_glyph_id(&self.faces[primary_id.0].font, ch) {
+        if let Some(primary_gid) = face_visible_glyph_id(self.faces[primary_id.0].font_ref(), ch) {
             return (primary_id, primary_gid);
         }
         for &fb_id in &self.fallbacks {
             if fb_id == primary_id {
                 continue;
             }
-            if let Some(gid) = face_visible_glyph_id(&self.faces[fb_id.0].font, ch) {
+            if let Some(gid) = face_visible_glyph_id(self.faces[fb_id.0].font_ref(), ch) {
                 return (fb_id, gid);
             }
         }
@@ -651,17 +677,17 @@ impl FontBank {
             if id == primary_id || self.fallbacks.contains(&id) {
                 continue;
             }
-            if let Some(gid) = face_visible_glyph_id(&face.font, ch) {
+            if let Some(gid) = face_visible_glyph_id(face.font_ref(), ch) {
                 return (id, gid);
             }
         }
-        let primary_gid = self.faces[primary_id.0].font.glyph_id(ch);
+        let primary_gid = self.faces[primary_id.0].font_ref().glyph_id(ch);
         (primary_id, primary_gid)
     }
 
     fn missing_whitespace_advance(&self, primary_id: FontId, ch: char, size_px: u32) -> f32 {
         let face = &self.faces[primary_id.0];
-        let font = &face.font;
+        let font = face.font_ref();
         let scaled = font.as_scaled(em_px_scale(
             font,
             size_px,
@@ -711,7 +737,7 @@ impl FontBank {
             return cached;
         }
         let face = &self.faces[font_id.0];
-        let font = &face.font;
+        let font = face.font_ref();
         let scale = em_px_scale(font, size_px, face.vertical_metrics.dxlib_em_ratio());
         let scaled = font.as_scaled(scale);
         let advance = scaled.h_advance(glyph_id);
@@ -764,7 +790,7 @@ impl FontBank {
 /// characters, skipping empty outlines lets glyph resolution fall through to CJK fallback fonts
 /// instead of drawing blank gaps.
 #[inline]
-fn face_visible_glyph_id(font: &FontArc, ch: char) -> Option<GlyphId> {
+fn face_visible_glyph_id(font: &impl Font, ch: char) -> Option<GlyphId> {
     let gid = font.glyph_id(ch);
     if gid == GlyphId(0) {
         return None;
@@ -777,3 +803,6 @@ fn face_visible_glyph_id(font: &FontArc, ch: char) -> Option<GlyphId> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ttc_sharing_tests;

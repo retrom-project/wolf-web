@@ -479,6 +479,7 @@ fn cmp3x_commit5a_op123_unrestricted_scan_bounds_pad320_and_mode4_holds() {
         pad: &pad,
         logical_btn: &[15, 0, 0],
         logical_dir: &[4, 0, 0, 0, 0, 0, 0, 0],
+        pov_dir: &[0; 8],
     };
     assert_eq!(
         sample_input_123_with_all_holds(0x41100, 130, &key_a, &key_a, policy, false, 0, holds),
@@ -840,8 +841,11 @@ fn pro_op1000_copy_delete_save_files_and_freeze_wait() {
             cmd(1000, vec![5, 30], 0, vec![]),
             // case 5: negative delta clamps safely at >= 0 (80 - 20 = 60 ms)
             cmd(1000, vec![5, -20], 0, vec![]),
-            // case 0 (desktop JPG screenshot) -> degraded via OPTIONAL_EXTERNAL_OPCODE in Compat
-            cmd(1000, vec![0], 0, vec!["shot.jpg"]),
+            // case 0 (virtual screenshot PNG) & case 1 (virtual mkdir) execute cleanly
+            cmd(1000, vec![0], 0, vec!["Save/shot.png"]),
+            cmd(1000, vec![1], 0, vec!["Save/shots"]),
+            // case 4 (desktop exe restart) -> degraded via OPTIONAL_EXTERNAL_OPCODE in Compat
+            cmd(1000, vec![4], 0, vec![]),
         ],
     );
 
@@ -881,6 +885,7 @@ fn pro_op1000_copy_delete_save_files_and_freeze_wait() {
         60,
         "case 5 must accumulate and clamp ms across multiple calls in one tick"
     );
+    assert_eq!(vm.take_pro_screenshots(), vec!["Save/shot.png".to_owned()]);
     assert!(
         report
             .diagnostics
@@ -1306,14 +1311,14 @@ fn issue67_op160_missing_mask_degrades_to_fade_in_compat_and_faults_in_strict() 
 }
 
 #[test]
-fn issue_85_op160_kind_minus_two_degrades_to_fade_in_compat_and_faults_in_strict() {
+fn issue_85_op160_unsupported_kind_degrades_to_fade_in_compat_and_faults_in_strict() {
     let mut lib = ProgramLibrary::new();
-    let prog = ProgramId::Named("op160_kind_m2".into());
+    let prog = ProgramId::Named("op160_kind_m3".into());
     lib.register_program(
         prog.clone(),
-        "op160_kind_m2",
+        "op160_kind_m3",
         vec![
-            cmd(160, vec![-2, 12], 0, vec![]),
+            cmd(160, vec![-3, 12], 0, vec![]),
             cmd(161, vec![], 0, vec![]),
             cmd(121, vec![2_000_006, 99, 0, 0], 0, vec![]),
             cmd(162, vec![], 0, vec![]),
@@ -1368,7 +1373,7 @@ fn issue_85_op160_kind_minus_two_degrades_to_fade_in_compat_and_faults_in_strict
                 &mut strict_subs,
             )
             .is_err(),
-        "Strict mode must keep faulting on op=160 kind=-2"
+        "Strict mode must keep faulting on unsupported op=160 kind=-3"
     );
 }
 

@@ -8,6 +8,7 @@ mod cache;
 mod commands;
 
 pub use cache::{MAX_SAVE_READ_CACHE_ENTRIES, SaveReadCache};
+pub(crate) use commands::{SaveWrite222Env, execute_write_save_var_222_with_ctx};
 pub use commands::{
     execute_read_save_var_221, execute_read_save_var_221_cached,
     execute_read_save_var_221_with_assets, execute_read_save_var_221_with_warning,
@@ -89,16 +90,33 @@ pub enum SaveRequest {
     Load { target: SaveSlotRef },
 }
 
+/// Provenance of a decoded [`SaveHeader`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveOrigin {
+    /// Deterministic `wolf-web` `WLFWEB01` engine snapshot.
+    #[default]
+    WolfWeb,
+    /// PC WOLF RPG Editor native binary `.sav` file (`sub_99A710`).
+    NativeSav,
+}
+
 /// Lightweight metadata stored inside every [`EngineSnapshot`] for save-menu slot inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveHeader {
     pub format_version: u32,
     pub game_identity: String,
+    /// Provenance of this header (`WolfWeb` for `WLFWEB01` snapshots; `NativeSav` for PC `.sav`).
+    #[serde(default)]
+    pub origin: SaveOrigin,
+    /// Original header title stored inside a PC native `.sav` file (absent on `WolfWeb` saves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sav_title: Option<String>,
     pub map_id: u32,
     pub tick_count: u64,
     pub player_tile: [i32; 2],
     /// `true` when this snapshot was synthesized solely as an empty shell for `op=222`
-    /// variable patching (never written by a full `op=220` gameplay save).
+    /// variable patching (never written by a full `op=220` gameplay save), or when a native
+    /// `.sav` has no active map (`map_id == -1`, e.g. `System.sav` / `SaveData99.sav`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub variable_patch_only: bool,
 }
@@ -421,7 +439,11 @@ pub fn inspect_variable_patch_only(bytes: &[u8]) -> Option<bool> {
     )
 }
 
-fn decode_header_view(bytes: &[u8], expected_identity: &str) -> Option<SaveHeader> {
+fn decode_header_view(
+    bytes: &[u8],
+    expected_identity: &str,
+    text_encoding: wolf_data::TextEncoding,
+) -> Option<SaveHeader> {
     if let Ok(json) = decode_snapshot_json(bytes) {
         let view: SaveHeaderView = serde_json::from_slice(&json).ok()?;
         if view.header.format_version != SAVE_FORMAT_VERSION {
@@ -435,13 +457,14 @@ fn decode_header_view(bytes: &[u8], expected_identity: &str) -> Option<SaveHeade
         }
         return Some(view.header);
     }
-    native_sav::inspect_native_sav_header(bytes, expected_identity)
+    native_sav::inspect_native_sav_header_with_encoding(bytes, text_encoding)
 }
 
 fn decode_world_view(
     bytes: &[u8],
     expected_identity: &str,
     live_databases: &DatabaseBank,
+    text_encoding: wolf_data::TextEncoding,
 ) -> Option<WorldState> {
     if let Ok(json) = decode_snapshot_json(bytes) {
         let view: SaveReadView = serde_json::from_slice(&json).ok()?;
@@ -456,7 +479,7 @@ fn decode_world_view(
         }
         return Some(view.world);
     }
-    native_sav::decode_native_sav_world(bytes, live_databases)
+    native_sav::decode_native_sav_world_with_encoding(bytes, live_databases, text_encoding)
 }
 
 /// Inspects only the [`SaveHeader`] of a saved slot (e.g., for host/UI slot lists), skipping
@@ -466,10 +489,25 @@ pub fn inspect_slot_header(
     target: &SaveSlotRef,
     expected_identity: &str,
 ) -> Result<Option<SaveHeader>, SaveError> {
+    inspect_slot_header_with_encoding(
+        store,
+        target,
+        expected_identity,
+        wolf_data::TextEncoding::Auto,
+    )
+}
+
+/// Inspects only the [`SaveHeader`] of a saved slot using explicit `text_encoding` for native `.sav`.
+pub fn inspect_slot_header_with_encoding(
+    store: &dyn SaveStore,
+    target: &SaveSlotRef,
+    expected_identity: &str,
+    text_encoding: wolf_data::TextEncoding,
+) -> Result<Option<SaveHeader>, SaveError> {
     let Some(bytes) = read_slot_bytes(store, target)? else {
         return Ok(None);
     };
-    Ok(decode_header_view(&bytes, expected_identity))
+    Ok(decode_header_view(&bytes, expected_identity, text_encoding))
 }
 
 fn normalize_save_key(raw: &str) -> Result<String, SaveError> {

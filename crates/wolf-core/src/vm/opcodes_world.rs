@@ -7,8 +7,8 @@ use crate::arithmetic::VarAddress;
 use crate::host::{Diagnostic, DiagnosticSeverity, ExecutionMode, push_diagnostic_dedup};
 use crate::picture::{MediaOutcome, PictureError, PictureManager};
 use crate::save::{
-    SaveError, execute_read_save_var_221_with_assets, execute_write_save_var_222_with_assets,
-    parse_save_command_220,
+    SaveError, SaveWrite222Env, execute_read_save_var_221_with_assets,
+    execute_write_save_var_222_with_ctx, parse_save_command_220,
 };
 use crate::scene::{MapScene, SceneEffect, SceneError};
 
@@ -496,14 +496,17 @@ impl Vm {
         frame: &StepFrame<'_>,
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
-        match execute_write_save_var_222_with_assets(
+        match execute_write_save_var_222_with_ctx(
             frame.cmd,
             step.world,
             frame.ctx,
-            step.subs.save_store.as_deref_mut(),
-            step.subs.assets.as_deref_mut(),
-            step.subs.game_identity,
-            step.subs.save_read_cache.as_deref_mut(),
+            SaveWrite222Env {
+                store: step.subs.save_store.as_deref_mut(),
+                assets: step.subs.assets.as_deref_mut(),
+                import_ctx: step.subs.native_sav_import_ctx.as_ref(),
+                game_identity: step.subs.game_identity,
+                cache: step.subs.save_read_cache.as_deref_mut(),
+            },
         ) {
             Ok(()) => {}
             Err(SaveError::MissingOrForeignSlot(slot_path)) => {

@@ -29,6 +29,9 @@ ALLOWED_UNSAFE_FILES = {
 INLINE_TEST_MOD_RE = re.compile(r"^\s*#\[cfg\(test\)\]")
 MOD_BLOCK_RE = re.compile(r"\bmod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{")
 ALLOW_ATTR_RE = re.compile(r"#!?\s*\[\s*allow\s*\(([^)]+)\)\s*\]")
+UNSAFE_BLOCK_OR_FN_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)")
+LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 FORBIDDEN_PROD_ALLOWS = {
     "warnings",
@@ -95,6 +98,20 @@ def check_file(path: Path, rel: str) -> list[str]:
                     violations.append(
                         f"{rel}:{line_no}: forbidden production lint bypass `allow({tok})`"
                     )
+
+        # 3. Forbid `unsafe {`, `unsafe fn`, `unsafe impl`, and `unsafe trait` (including
+        #    multiline forms) even in files allowed to use `#[unsafe(no_mangle)]`
+        if rel in ALLOWED_UNSAFE_FILES:
+            stripped = BLOCK_COMMENT_RE.sub(
+                lambda m: "\n" * m.group(0).count("\n"), text
+            )
+            stripped = LINE_COMMENT_RE.sub("", stripped)
+            for match in UNSAFE_BLOCK_OR_FN_RE.finditer(stripped):
+                line_no = stripped.count("\n", 0, match.start()) + 1
+                violations.append(
+                    f"{rel}:{line_no}: `unsafe` blocks/fns/impls/traits are forbidden in "
+                    f"`{rel}` (only `#[unsafe(no_mangle)]` export attributes are allowed)"
+                )
 
     return violations
 

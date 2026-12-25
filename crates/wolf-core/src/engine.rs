@@ -11,6 +11,8 @@ mod overlay;
 mod save_state;
 mod tick;
 
+pub(crate) use map::resolve_map_path;
+
 use crate::audio::{AudioController, AudioError};
 use crate::host::{AudioCommand, Diagnostic, ExecutionMode, HostError, VideoCommand};
 use crate::picture::{PictureError, PictureManager};
@@ -126,6 +128,9 @@ pub struct TickOutput {
     /// Populated at most once per unique stuck state signature when `#56` wait-condition detection triggers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stuck_report: Option<StuckReport>,
+    /// Virtual `SaveStore` destination paths requested by WOLF Pro `op=1000` `sub=0` screenshot save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pro_screenshot_paths: Vec<String>,
 }
 
 /// Complete deterministic WOLF RPG Editor runtime engine.

@@ -108,6 +108,8 @@ fn wave13c_222_fresh_save_preserves_native_sys_defaults_and_221_boogie_man_seque
         header: SaveHeader {
             format_version: SAVE_FORMAT_VERSION,
             game_identity: "BoogieMan".into(),
+            origin: SaveOrigin::WolfWeb,
+            sav_title: None,
             map_id: 0,
             tick_count: 0,
             player_tile: [0, 0],
@@ -195,6 +197,8 @@ fn phase2_sys127_skips_serializing_map_tile_overrides_in_snapshot() {
         header: SaveHeader {
             format_version: SAVE_FORMAT_VERSION,
             game_identity: "Sys127Test".into(),
+            origin: SaveOrigin::WolfWeb,
+            sav_title: None,
             map_id: 0,
             tick_count: 1,
             player_tile: [0, 0],

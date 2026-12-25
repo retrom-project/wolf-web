@@ -7,10 +7,19 @@ export const abi = "wolf-host-v1";
 
 const SAB_HEADER_BYTES = 16;
 const SAB_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const SAB_STATE_IDLE = 0;
 const SAB_STATE_REQUEST = 1;
 const SAB_STATE_READY = 2;
-const SAB_STATE_ERROR = -1;
+const SAB_STATE_WRITING = 3;
+const SAB_STATE_ERROR = 4;
 const SAB_STATE_ABORT = -2;
+const SAB_REQ_ID_MASK = 0x0fffffff;
+const packSabWord = (requestId, state) => ((requestId & SAB_REQ_ID_MASK) << 3) | (state & 0x7);
+
+const AUDIO_SAB_BYTES = 64 * 1024;
+const AUDIO_CTRL_BYTES = 64;
+const AUDIO_CTRL_RESET_GEN = 2;
+const AUDIO_CTRL_ACTIVE = 5;
 const SYNC_GROUP_MAX_FILES = 128;
 const SYNC_MAX_GROUPS = 4;
 const FONT_CHUNK_BYTES = 1024 * 1024;
@@ -398,14 +407,32 @@ async function openAudio(workletURL) {
     node.connect(gain);
     gain.connect(context.destination);
     const channel = new MessageChannel();
-    node.port.postMessage({port: channel.port1}, [channel.port1]);
+    const audioSab = new SharedArrayBuffer(AUDIO_SAB_BYTES);
+    const audioCtrl = new Int32Array(audioSab, 0, AUDIO_CTRL_BYTES / 4);
+    // Keep inactive until the worker finishes WASM boot and pre-fills the ring so startup
+    // never accumulates false underruns while the AudioContext is already running.
+    Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+    node.port.postMessage({audioSab, port: channel.port1}, [channel.port1]);
     return {
       port: channel.port2,
+      audioSab,
       sampleRate: context.sampleRate,
       state: () => context.state,
       resume: () => context.resume(),
+      setActive: active => {
+        Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, active ? 1 : 0);
+      },
+      resetRing: () => {
+        Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+        const resetGen = Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1) + 1;
+        node.port.postMessage({type: "reset", resetGen});
+      },
       pause: async () => {
-        node.port.postMessage({type: "reset"});
+        if (Atomics.load(audioCtrl, AUDIO_CTRL_ACTIVE) !== 0) {
+          Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+          const resetGen = Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1) + 1;
+          node.port.postMessage({type: "reset", resetGen});
+        }
         try {
           await context.suspend();
         } catch {}
@@ -506,8 +533,10 @@ async function openAudio(workletURL) {
         };
       },
       close: async () => {
+        Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
+        const resetGen = Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1) + 1;
         try {
-          node.port.postMessage({type: "reset"});
+          node.port.postMessage({type: "reset", resetGen});
         } catch {}
         node.disconnect();
         gain.disconnect();
@@ -780,11 +809,18 @@ export function createVirtualKeyOverlay(canvas, send, gesture, mode = "auto") {
 
   const setKeyDown = (dik, down) => {
     const prev = dikRefCount.get(dik) || 0;
-    const next = down ? prev + 1 : Math.max(0, prev - 1);
+    if (down) {
+      if (prev === 0 && send({kind: "key", code: dik, down: true}) === false) {
+        return false;
+      }
+      dikRefCount.set(dik, prev + 1);
+      return true;
+    }
+    const next = Math.max(0, prev - 1);
     if (next === 0) dikRefCount.delete(dik);
     else dikRefCount.set(dik, next);
-    if (down && prev === 0) send({kind: "key", code: dik, down: true});
-    if (!down && prev > 0 && next === 0) send({kind: "key", code: dik, down: false});
+    if (prev > 0 && next === 0) send({kind: "key", code: dik, down: false});
+    return true;
   };
 
   const release = () => {
@@ -808,8 +844,9 @@ export function createVirtualKeyOverlay(canvas, send, gesture, mode = "auto") {
       event.stopPropagation();
       gesture?.();
       if (heldPointers.has(event.pointerId)) return;
-      heldPointers.set(event.pointerId, dik);
-      setKeyDown(dik, true);
+      if (setKeyDown(dik, true) !== false) {
+        heldPointers.set(event.pointerId, dik);
+      }
     };
     const onUp = event => {
       const held = heldPointers.get(event.pointerId);
@@ -871,7 +908,7 @@ export function createVirtualKeyOverlay(canvas, send, gesture, mode = "auto") {
   };
 }
 
-function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
+function attachInput(canvas, send, gesture, getSize, isDialogOpen, isPaused = () => false) {
   const bindings = [];
   const doc = canvas.ownerDocument || null;
   const win = doc?.defaultView || globalThis;
@@ -890,8 +927,9 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   if (typeof canvas.tabIndex === "number" && canvas.tabIndex < 0) {
     canvas.tabIndex = 0;
   }
+  const isBlocked = () => isDialogOpen() || Boolean(isPaused?.());
   const focusCanvas = () => {
-    if (!isDialogOpen() && typeof canvas.focus === "function") {
+    if (!isBlocked() && typeof canvas.focus === "function") {
       try {
         canvas.focus({preventScroll: true});
       } catch {
@@ -969,13 +1007,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   };
 
   const sendPointer = (wheel = 0) => {
-    lastSentPointer = {
-      x: pointerX,
-      y: pointerY,
-      buttons: pointerButtons,
-      inside: pointerInside,
-    };
-    send({
+    const delivered = send({
       kind: "pointer",
       x: pointerX,
       y: pointerY,
@@ -983,10 +1015,18 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
       wheel,
       inside: pointerInside,
     });
+    if (delivered !== false) {
+      lastSentPointer = {
+        x: pointerX,
+        y: pointerY,
+        buttons: pointerButtons,
+        inside: pointerInside,
+      };
+    }
   };
 
   const moveCoalescer = createPointerMoveCoalescer(win, sample => {
-    if (isDialogOpen()) return;
+    if (isBlocked()) return;
     const mapped = toLogicalPoint(sample);
     pointerX = mapped.x;
     pointerY = mapped.y;
@@ -1008,7 +1048,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   listen(canvas, "contextmenu", event => event.preventDefault());
 
   listen(canvas, "pointermove", event => {
-    if (isDialogOpen()) return;
+    if (isBlocked()) return;
     if (event.pointerType === "touch" && activeTouches.has(event.pointerId)) {
       const mapped = toLogicalPoint(event);
       const existing = activeTouches.get(event.pointerId);
@@ -1024,7 +1064,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   });
 
   listen(canvas, "pointerdown", event => {
-    if (isDialogOpen()) return;
+    if (isBlocked()) return;
     moveCoalescer.cancel();
     event.preventDefault();
     gesture();
@@ -1059,7 +1099,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   });
 
   listen(canvas, "pointerup", event => {
-    if (isDialogOpen()) return;
+    if (isBlocked()) return;
     moveCoalescer.cancel();
     if (activeTouches.delete(event.pointerId)) {
       sendTouches();
@@ -1077,7 +1117,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   });
 
   listen(canvas, "pointerleave", event => {
-    if (!event.buttons) {
+    if (!event.buttons && !isBlocked()) {
       moveCoalescer.cancel();
       pointerInside = false;
       pointerButtons = 0;
@@ -1086,7 +1126,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   });
 
   listen(canvas, "wheel", event => {
-    if (isDialogOpen()) return;
+    if (isBlocked()) return;
     moveCoalescer.cancel();
     const mapped = toLogicalPoint(event);
     pointerX = mapped.x;
@@ -1098,7 +1138,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   }, {passive: false});
 
   listen(win, "keydown", event => {
-    if (event.defaultPrevented || isDialogOpen() || event.isComposing || event.metaKey) return;
+    if (event.defaultPrevented || isBlocked() || event.isComposing || event.metaKey) return;
     const dik = resolveDikCode(event);
     if (dik === undefined) return;
     event.preventDefault();
@@ -1108,8 +1148,9 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     }
     const keyId = event.code || event.key;
     if (event.repeat || heldKeys.has(keyId)) return;
-    heldKeys.set(keyId, dik);
-    send({kind: "key", code: dik, down: true});
+    if (send({kind: "key", code: dik, down: true}) !== false) {
+      heldKeys.set(keyId, dik);
+    }
   });
 
   listen(win, "keyup", event => {
@@ -1127,15 +1168,16 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     activeTouches.clear();
     pointerButtons = 0;
     lastSentPointer = null;
-    lastGamepadDpad = 0;
-    lastGamepadPovDpad = 0;
-    lastGamepadLstickDpad = 0;
-    lastGamepadButtons = 0;
-    lastGamepadLx = 0;
-    lastGamepadLy = 0;
-    lastGamepadRx = 0;
-    lastGamepadRy = 0;
-    send({kind: "release"});
+    if (send({kind: "release"}) !== false) {
+      lastGamepadDpad = 0;
+      lastGamepadPovDpad = 0;
+      lastGamepadLstickDpad = 0;
+      lastGamepadButtons = 0;
+      lastGamepadLx = 0;
+      lastGamepadLy = 0;
+      lastGamepadRx = 0;
+      lastGamepadRy = 0;
+    }
   };
 
   listen(canvas, "pointercancel", release);
@@ -1146,52 +1188,111 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     });
   }
 
-  // Standard Gamepad API polling (independent of keyboard & pointer state).
-  const pollGamepads = () => {
-    gamepadRaf = 0;
+  let disposed = false;
+
+  const readGamepadSnapshot = () => {
     const nav = win.navigator || globalThis.navigator;
-    if (nav && typeof nav.getGamepads === "function") {
-      if (!isDialogOpen()) {
-        const {connected, dpad, povDpad, lstickDpad, buttons, lx, ly, rx, ry} =
-          mergeConnectedGamepadsSources(nav.getGamepads());
+    if (!nav || typeof nav.getGamepads !== "function") return null;
+    const {connected, dpad, povDpad, lstickDpad, buttons, lx, ly, rx, ry} =
+      mergeConnectedGamepadsSources(nav.getGamepads());
+    const encodedButtons =
+      (buttons | ((povDpad & 0x0f) << 20) | ((lstickDpad & 0x0f) << 24)) >>> 0;
+    return {
+      connected,
+      dpad,
+      povDpad,
+      lstickDpad,
+      rawButtons: buttons,
+      encodedButtons,
+      lx,
+      ly,
+      rx,
+      ry,
+    };
+  };
+
+  const latchGamepad = snap => {
+    lastGamepadConnected = snap.connected;
+    lastGamepadDpad = snap.dpad;
+    lastGamepadPovDpad = snap.povDpad;
+    lastGamepadLstickDpad = snap.lstickDpad;
+    lastGamepadButtons = snap.rawButtons;
+    lastGamepadLx = snap.lx;
+    lastGamepadLy = snap.ly;
+    lastGamepadRx = snap.rx;
+    lastGamepadRy = snap.ry;
+  };
+
+  const captureInitialGamepad = () => {
+    if (disposed || isBlocked()) return null;
+    const snap = readGamepadSnapshot();
+    if (!snap || !snap.connected) return null;
+    latchGamepad(snap);
+    return {
+      kind: "gamepad",
+      connected: snap.connected,
+      dpad: snap.dpad,
+      povDpad: snap.povDpad,
+      lstickDpad: snap.lstickDpad,
+      buttons: snap.encodedButtons,
+      lx: snap.lx,
+      ly: snap.ly,
+      rx: snap.rx,
+      ry: snap.ry,
+    };
+  };
+
+  // Standard Gamepad API polling (independent of keyboard & pointer state).
+  const syncGamepads = () => {
+    if (disposed || isBlocked()) return;
+    const snap = readGamepadSnapshot();
+    if (!snap) return;
+    if (
+      snap.connected !== lastGamepadConnected ||
+      snap.dpad !== lastGamepadDpad ||
+      snap.povDpad !== lastGamepadPovDpad ||
+      snap.lstickDpad !== lastGamepadLstickDpad ||
+      snap.rawButtons !== lastGamepadButtons ||
+      snap.lx !== lastGamepadLx ||
+      snap.ly !== lastGamepadLy ||
+      snap.rx !== lastGamepadRx ||
+      snap.ry !== lastGamepadRy
+    ) {
+      const delivered = send({
+        kind: "gamepad",
+        connected: snap.connected,
+        dpad: snap.dpad,
+        povDpad: snap.povDpad,
+        lstickDpad: snap.lstickDpad,
+        buttons: snap.encodedButtons,
+        lx: snap.lx,
+        ly: snap.ly,
+        rx: snap.rx,
+        ry: snap.ry,
+      });
+      if (delivered !== false) {
+        latchGamepad(snap);
         if (
-          connected !== lastGamepadConnected ||
-          dpad !== lastGamepadDpad ||
-          povDpad !== lastGamepadPovDpad ||
-          lstickDpad !== lastGamepadLstickDpad ||
-          buttons !== lastGamepadButtons ||
-          lx !== lastGamepadLx ||
-          ly !== lastGamepadLy ||
-          rx !== lastGamepadRx ||
-          ry !== lastGamepadRy
+          snap.dpad ||
+          snap.rawButtons ||
+          Math.abs(snap.lx) >= 200 ||
+          Math.abs(snap.ly) >= 200 ||
+          Math.abs(snap.rx) >= 200 ||
+          Math.abs(snap.ry) >= 200
         ) {
-          lastGamepadConnected = connected;
-          lastGamepadDpad = dpad;
-          lastGamepadPovDpad = povDpad;
-          lastGamepadLstickDpad = lstickDpad;
-          lastGamepadButtons = buttons;
-          lastGamepadLx = lx;
-          lastGamepadLy = ly;
-          lastGamepadRx = rx;
-          lastGamepadRy = ry;
-          const encodedButtons =
-            (buttons | ((povDpad & 0x0f) << 20) | ((lstickDpad & 0x0f) << 24)) >>> 0;
-          if (dpad || buttons || Math.abs(lx) >= 200 || Math.abs(ly) >= 200 || Math.abs(rx) >= 200 || Math.abs(ry) >= 200) gesture();
-          send({
-            kind: "gamepad",
-            connected,
-            dpad,
-            povDpad,
-            lstickDpad,
-            buttons: encodedButtons,
-            lx,
-            ly,
-            rx,
-            ry,
-          });
+          gesture();
         }
       }
-      if (typeof win.requestAnimationFrame === "function") {
+    }
+  };
+
+  const pollGamepads = () => {
+    gamepadRaf = 0;
+    if (disposed) return;
+    const nav = win.navigator || globalThis.navigator;
+    if (nav && typeof nav.getGamepads === "function") {
+      syncGamepads();
+      if (!disposed && typeof win.requestAnimationFrame === "function") {
         gamepadRaf = win.requestAnimationFrame(pollGamepads);
       }
     }
@@ -1202,6 +1303,7 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
   }
 
   const dispose = () => {
+    disposed = true;
     moveCoalescer.cancel();
     if (gamepadRaf && typeof win.cancelAnimationFrame === "function") {
       win.cancelAnimationFrame(gamepadRaf);
@@ -1214,6 +1316,8 @@ function attachInput(canvas, send, gesture, getSize, isDialogOpen) {
     }
   };
   dispose.release = release;
+  dispose.captureInitialGamepad = captureInitialGamepad;
+  dispose.syncGamepads = syncGamepads;
   return dispose;
 }
 
@@ -2006,9 +2110,14 @@ export async function create(config) {
   let cursorController = createCanvasCursorController(canvas);
   let closing = null;
   let stopped = false;
+  let exited = false;
+  let pausedState = false;
+  let desiredPaused = false;
+  let lifecycleChain = Promise.resolve();
   let readyState = false;
   let nextId = 0;
   let frames = 0;
+  let exitOnStart = false;
   let backend = "software2d";
   let status = {progress: false, revision: "0", changed: false};
   let size = {width: canvas.width || 640, height: canvas.height || 480};
@@ -2036,10 +2145,20 @@ export async function create(config) {
       worker.postMessage({type, id, ...values});
     });
 
+  const enqueueLifecycle = fn => {
+    const run = lifecycleChain.then(fn, fn);
+    lifecycleChain = run.then(() => {}, () => {});
+    return run;
+  };
+
   const notify = (type, values = {}) => {
-    if (!stopped && (type !== "input" || readyState)) {
-      worker.postMessage({type, ...values});
+    if (stopped) return false;
+    if (type === "input") {
+      if (!readyState || exited) return false;
+      if (pausedState && values?.input?.kind !== "release") return false;
     }
+    worker.postMessage({type, ...values});
+    return true;
   };
 
   const close = reason =>
@@ -2107,6 +2226,13 @@ export async function create(config) {
         } else if (message.type === "cursor") {
           cursorController.setGameVisible(message.visible);
         } else if (message.type === "read") {
+          const reqId = (message.requestId | 0) & SAB_REQ_ID_MASK;
+          if (reqId === 0) return;
+          const expectedReqWord = packSabWord(reqId, SAB_STATE_REQUEST);
+          const writingWord = packSabWord(reqId, SAB_STATE_WRITING);
+          const readyWord = packSabWord(reqId, SAB_STATE_READY);
+          const errorWord = packSabWord(reqId, SAB_STATE_ERROR);
+          let enteredWriting = false;
           try {
             const file = files[message.file];
             if (
@@ -2121,7 +2247,7 @@ export async function create(config) {
               throw new Error("WOLF_READ_INVALID");
             }
             const rawBytes = await readFile(file.path, message.offset, message.length);
-            if (stopped || Atomics.load(sabState, 0) !== SAB_STATE_REQUEST) return;
+            if (stopped || Atomics.load(sabState, 2) !== reqId) return;
             const bytes =
               rawBytes instanceof Uint8Array
                 ? rawBytes
@@ -2131,14 +2257,33 @@ export async function create(config) {
             if (!bytes || bytes.length !== message.length) {
               throw new Error("WOLF_READ_LENGTH_MISMATCH");
             }
+            if (Atomics.compareExchange(sabState, 0, expectedReqWord, writingWord) !== expectedReqWord) {
+              return;
+            }
+            enteredWriting = true;
             sabData.set(bytes);
             Atomics.store(sabState, 1, bytes.length);
-            Atomics.store(sabState, 0, SAB_STATE_READY);
-            Atomics.notify(sabState, 0);
+            if (Atomics.compareExchange(sabState, 0, writingWord, readyWord) === writingWord) {
+              Atomics.notify(sabState, 0);
+            }
           } catch (error) {
-            Atomics.store(sabState, 0, SAB_STATE_ERROR);
-            Atomics.notify(sabState, 0);
-            reportFailure(error);
+            if (stopped) return;
+            let claimed = false;
+            if (enteredWriting) {
+              claimed =
+                Atomics.compareExchange(sabState, 0, writingWord, errorWord) === writingWord;
+            } else if (Atomics.load(sabState, 2) === reqId) {
+              claimed =
+                Atomics.compareExchange(sabState, 0, expectedReqWord, errorWord) === expectedReqWord;
+            }
+            if (claimed) {
+              Atomics.notify(sabState, 0);
+              reportFailure(error);
+            } else {
+              try {
+                console.warn("[wolf-web] ignored stale SAB read error:", error);
+              } catch {}
+            }
           }
         } else if (message.type === "started" || message.type === "status") {
           frames = message.frames;
@@ -2156,6 +2301,7 @@ export async function create(config) {
             if (typeof message.fallbackFontLoaded === "boolean") {
               fallbackFontLoaded = message.fallbackFontLoaded;
             }
+            exitOnStart = Boolean(message.exitRequested);
             pending.get(0)?.resolve();
             pending.delete(0);
           }
@@ -2167,6 +2313,10 @@ export async function create(config) {
         } else if (message.type === "failure") {
           reportFailure(new Error(message.error));
         } else if (message.type === "exit") {
+          exited = true;
+          audio?.setActive(false);
+          disposeInput?.release();
+          virtualKeys?.release();
           videoController?.closeAll();
           onExit?.();
         } else if (message.type === "video-open") {
@@ -2231,16 +2381,33 @@ export async function create(config) {
                 if (!response.ok) throw new Error(`WOLF_SOUNDFONT_HTTP_${response.status}`);
                 raw = await response.arrayBuffer();
               }
-              if (stopped || !worker || !raw) return;
+              if (stopped || !worker) return;
               const buffer = toTransferableBuffer(raw);
-              if (!buffer) return;
+              if (!buffer || buffer.byteLength === 0) {
+                throw new Error("WOLF_SOUNDFONT_EMPTY");
+              }
               worker.postMessage({type: "soundfont", buffer}, [buffer]);
-            } catch {
-              // Graceful silent fallback via NullMidiSynth; never crash gameplay on missing SF2.
+            } catch (error) {
+              const detail = String(error?.message || error || "WOLF_SOUNDFONT_LOAD_FAILED");
+              try {
+                console.warn(`[wolf-web] soundfont unavailable (${detail}); continuing with NullMidiSynth`);
+              } catch {}
+              config.onDiagnostic?.({code: "WOLF_SOUNDFONT_LOAD_ERROR", detail});
+              if (!stopped && worker) {
+                worker.postMessage({type: "soundfont-error", error: detail});
+              }
             }
           })();
         } else if (message.type === "soundfont-loaded") {
           soundfontLoaded = true;
+        } else if (message.type === "diagnostic") {
+          try {
+            console.warn(`[wolf-web] ${message.code || "DIAGNOSTIC"}:`, message.detail || "");
+          } catch {}
+          config.onDiagnostic?.({
+            code: String(message.code || "DIAGNOSTIC"),
+            detail: String(message.detail || ""),
+          });
         } else if (message.type === "stuck") {
           const reports = Array.isArray(message.reports) ? message.reports : [];
           for (const report of reports) {
@@ -2299,6 +2466,7 @@ export async function create(config) {
       },
     );
     const onUserGesture = () => {
+      if (stopped || exited || pausedState) return;
       void audioUnlocker.tryUnlock();
       videoController?.onUserGesture();
     };
@@ -2308,6 +2476,7 @@ export async function create(config) {
       onUserGesture,
       () => size,
       () => dialogs.isOpen(),
+      () => pausedState || exited,
     );
     virtualKeys = createVirtualKeyOverlay(
       canvas,
@@ -2324,6 +2493,7 @@ export async function create(config) {
       ...untransferredPorts,
     ];
     untransferredPorts = [];
+    const initialGamepad = disposeInput?.captureInitialGamepad?.() || null;
 
     worker.postMessage(
       {
@@ -2351,13 +2521,23 @@ export async function create(config) {
           typeof config.loadSoundfont === "function" ||
           (typeof config.soundfontURL === "string" && config.soundfontURL.length > 0),
         sampleRate: audio.sampleRate,
+        audioSab: audio.audioSab,
         audioPort: audio.port,
+        sabTimeoutMs: config.sabTimeoutMs,
+        sabWaitSliceMs: config.sabWaitSliceMs,
+        ...(initialGamepad ? {initialGamepad} : {}),
       },
       transfer,
     );
 
     await ready;
     readyState = true;
+    if (exitOnStart) {
+      exited = true;
+      audio?.setActive(false);
+    } else if (!stopped && !exited && !pausedState) {
+      disposeInput?.syncGamepads?.();
+    }
 
     return {
       frames: () => frames,
@@ -2377,19 +2557,36 @@ export async function create(config) {
         notify("acknowledge", {revision: rev});
       },
       screenshot: () => command("screenshot"),
-      pause: async () => {
+      pause: () => {
+        if (stopped) return Promise.resolve();
+        desiredPaused = true;
+        pausedState = true;
         disposeInput?.release();
         virtualKeys?.release();
         cursorController.setPaused(true);
         videoController?.setPausedAll(true);
-        await command("pause");
-        await audio.pause();
+        return enqueueLifecycle(async () => {
+          if (stopped || !desiredPaused) return;
+          audio.resetRing();
+          await command("pause");
+          if (stopped || !desiredPaused) return;
+          await audio.pause();
+        });
       },
-      resume: async () => {
-        await command("resume");
-        await audioUnlocker.tryUnlock();
-        videoController?.setPausedAll(false);
-        cursorController.setPaused(false);
+      resume: () => {
+        if (stopped || exited) return Promise.resolve();
+        desiredPaused = false;
+        return enqueueLifecycle(async () => {
+          if (stopped || exited || desiredPaused) return;
+          await command("resume");
+          if (stopped || exited || desiredPaused) return;
+          pausedState = false;
+          await audioUnlocker.tryUnlock();
+          if (stopped || exited || desiredPaused) return;
+          videoController?.setPausedAll(false);
+          cursorController.setPaused(false);
+          disposeInput?.syncGamepads?.();
+        });
       },
       volume: value => {
         audio.volume(value);

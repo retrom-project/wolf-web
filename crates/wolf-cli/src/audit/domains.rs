@@ -105,6 +105,8 @@ pub(super) fn audit_command_domains_and_layers(
         290 => audit_domains_op290(report, loc, cmd),
         1000 => {
             let signal = match args.first().copied() {
+                Some(0) => Some("op1000:pro_screenshot"),
+                Some(1) => Some("op1000:pro_mkdir"),
                 Some(2) => Some("op1000:pro_file_copy"),
                 Some(3) => Some("op1000:pro_file_delete"),
                 Some(5) => Some("op1000:pro_freeze_ms"),
@@ -627,6 +629,18 @@ fn audit_domains_op123(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i
                     loc.loc_prefix, loc.ci
                 )
             });
+    } else if device == 0x0500 {
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry("op123:pov_dpad_device_0x500".to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{flags:x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
     } else if device == 0x0600 {
         report
             .wolf3x_compat_audit
@@ -639,7 +653,7 @@ fn audit_domains_op123(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i
                     loc.loc_prefix, loc.ci
                 )
             });
-    } else if device > 0x0400 {
+    } else if device > 0x0600 {
         report
             .param_domain_audit
             .silent_fallbacks

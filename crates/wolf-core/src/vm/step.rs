@@ -1,6 +1,6 @@
 //! Core per-instruction fiber dispatcher, loop/label control flow, frame return, and fault handling.
 
-use super::compat_degrade::classify_compat_opcode_error;
+use super::compat_degrade::{CompatDegradeRisk, classify_compat_opcode_error, classify_fault_risk};
 use super::{
     FiberKind, FiberWait, LoopFrame, Program, ProgramId, ProgramLibrary, TickReport, Vm, VmError,
     VmSubsystems, decode_write_numeric_compat_logged, write_numeric_with_scene,
@@ -125,15 +125,23 @@ impl Vm {
         match self.dispatch_opcode(&frame, library, step) {
             Ok(()) => Ok(()),
             Err(err) if self.config.execution_mode == ExecutionMode::Compat => {
-                let Some((code, message)) = classify_compat_opcode_error(cmd.opcode, &err) else {
+                let Some(deg) = classify_compat_opcode_error(cmd.opcode, &err) else {
                     return Err(err);
                 };
+                if deg.risk == CompatDegradeRisk::LogicHazard {
+                    self.record_stuck_event(
+                        "compat_logic_hazard",
+                        &prog_id,
+                        pc,
+                        format!("code={} {}", deg.code, deg.message),
+                    );
+                }
                 push_diagnostic_dedup(
                     &mut step.report.diagnostics,
                     Diagnostic::new(
                         DiagnosticSeverity::Warning,
-                        code,
-                        message,
+                        deg.code,
+                        deg.message,
                         Some(format!("{prog_id:?}@{pc}")),
                     ),
                 );
@@ -654,6 +662,18 @@ impl Vm {
                 })
             }
             ExecutionMode::Compat => {
+                if classify_fault_risk(code) == CompatDegradeRisk::LogicHazard
+                    && let Some(top) = self.fibers[fiber_idx].stack.last()
+                {
+                    let prog_id = top.program.clone();
+                    let pc = top.pc;
+                    self.record_stuck_event(
+                        "compat_logic_hazard",
+                        &prog_id,
+                        pc,
+                        format!("code={code} {message}"),
+                    );
+                }
                 push_diagnostic_dedup(
                     &mut report.diagnostics,
                     Diagnostic::new(

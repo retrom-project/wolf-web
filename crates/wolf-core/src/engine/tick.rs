@@ -6,8 +6,11 @@ use crate::host::{
     AssetHost, Diagnostic, DiagnosticSeverity, ExecutionMode, InputState, SaveStore,
     TextMetricsProvider, push_diagnostic_dedup,
 };
+use crate::native_sav::NativeSavImportOutcome;
 use crate::render_scene::RenderScene;
-use crate::save::{SaveRequest, SaveSlotRef, load_snapshot, save_snapshot};
+use crate::save::{
+    SaveRequest, SaveSlotRef, load_snapshot, read_slot_bytes_with_assets, save_snapshot,
+};
 use crate::scene::{SceneEffect, resolve_fog_image_dimensions};
 use crate::vm::{ProgramId, VmSubsystems, apply_system_button_bindings};
 
@@ -56,6 +59,7 @@ impl WolfEngine {
                 return_to_title_requested: self.return_to_title_requested,
                 active_map_id: self.scene.as_ref().map(|s| s.map_id),
                 stuck_report: None,
+                pro_screenshot_paths: Vec::new(),
             });
         }
         let step_i32 = self.frame_step.max(1);
@@ -155,6 +159,8 @@ impl WolfEngine {
             }
         });
 
+        let pro_screenshot_paths = self.vm.take_pro_screenshots();
+
         Ok(TickOutput {
             tick: self.tick_count,
             render_scene,
@@ -165,6 +171,7 @@ impl WolfEngine {
             return_to_title_requested: self.return_to_title_requested,
             active_map_id,
             stuck_report,
+            pro_screenshot_paths,
         })
     }
 
@@ -316,6 +323,8 @@ impl WolfEngine {
         }
         self.ensure_fiber_map_programs_loaded(host.assets)?;
         self.save_read_cache.begin_tick();
+        let native_sav_import_ctx =
+            super::boot::resolve_effective_text_encoding(&self.game_config, &self.parse_opts);
         let tick_res = {
             let mut subs = VmSubsystems {
                 scene: self.scene.as_mut(),
@@ -329,6 +338,17 @@ impl WolfEngine {
                     None => None,
                 },
                 game_identity: &self.game_identity,
+                native_sav_import_ctx: Some(crate::native_sav::NativeSavImportCtx {
+                    game_identity: &self.game_identity,
+                    parse_opts: &self.parse_opts,
+                    game_config: &self.game_config,
+                    tilesets: &self.tilesets,
+                    viewport: self.viewport,
+                    base_screen_scale: super::boot::resolve_base_screen_scale(&self.game_config),
+                    boot_static_databases: &self.boot_static_databases,
+                    vm_config: self.vm.config,
+                    text_encoding: native_sav_import_ctx,
+                }),
             };
             self.vm
                 .tick(&self.library, &mut self.world, host.input, &mut subs)
@@ -542,23 +562,73 @@ impl WolfEngine {
                 }
                 SaveRequest::Load { target } => {
                     if let Some(snapshot) = load_snapshot(saves, &target, &self.game_identity)? {
-                        self.restore_snapshot_with_assets(snapshot, Some(assets))?;
-                        if let SaveSlotRef::Numbered(slot) = target {
-                            self.world.systems.set_number(25, slot as i32);
+                        if snapshot.header.variable_patch_only
+                            || (snapshot.header.tick_count == 0
+                                && snapshot.scene.is_none()
+                                && self.scene.is_some())
+                        {
+                            push_diagnostic_dedup(
+                                diagnostics,
+                                Diagnostic::new(
+                                    DiagnosticSeverity::Warning,
+                                    "SAVE_SLOT_PATCH_ONLY",
+                                    format!(
+                                        "220 load rejected variable-patch-only save shell {}",
+                                        target.canonical_path()
+                                    ),
+                                    None,
+                                ),
+                            );
+                        } else {
+                            self.restore_snapshot_with_assets(snapshot, Some(assets))?;
+                            if let SaveSlotRef::Numbered(slot) = target {
+                                self.world.systems.set_number(25, slot as i32);
+                            }
                         }
                     } else {
-                        push_diagnostic_dedup(
-                            diagnostics,
-                            Diagnostic::new(
-                                DiagnosticSeverity::Warning,
-                                "SAVE_SLOT_MISSING",
-                                format!(
-                                    "220 load skipped missing save slot {}",
-                                    target.canonical_path()
-                                ),
-                                None,
-                            ),
-                        );
+                        let native_outcome = if let Some(raw) =
+                            read_slot_bytes_with_assets(Some(saves), &target, Some(assets))?
+                        {
+                            self.import_native_sav_snapshot(&raw, assets)?
+                        } else {
+                            NativeSavImportOutcome::NotNativeOrInvalid
+                        };
+                        match native_outcome {
+                            NativeSavImportOutcome::Imported(snapshot) => {
+                                self.restore_snapshot_with_assets(*snapshot, Some(assets))?;
+                                if let SaveSlotRef::Numbered(slot) = target {
+                                    self.world.systems.set_number(25, slot as i32);
+                                }
+                            }
+                            NativeSavImportOutcome::VariableOnly(title) => {
+                                push_diagnostic_dedup(
+                                    diagnostics,
+                                    Diagnostic::new(
+                                        DiagnosticSeverity::Warning,
+                                        "SAVE_SLOT_PATCH_ONLY",
+                                        format!(
+                                            "220 load rejected mapless native save {} ({title:?})",
+                                            target.canonical_path()
+                                        ),
+                                        None,
+                                    ),
+                                );
+                            }
+                            NativeSavImportOutcome::NotNativeOrInvalid => {
+                                push_diagnostic_dedup(
+                                    diagnostics,
+                                    Diagnostic::new(
+                                        DiagnosticSeverity::Warning,
+                                        "SAVE_SLOT_MISSING",
+                                        format!(
+                                            "220 load skipped missing save slot {}",
+                                            target.canonical_path()
+                                        ),
+                                        None,
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
             }

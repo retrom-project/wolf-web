@@ -131,6 +131,38 @@ impl SoftwareSurface {
         })
     }
 
+    /// Resizes (if needed) and fills this surface in place with `clear_color`, reusing the
+    /// existing RGBA backing allocation when dimensions remain unchanged.
+    pub fn reset(
+        &mut self,
+        width: u32,
+        height: u32,
+        clear_color: [u8; 4],
+    ) -> Result<(), RenderError> {
+        if width == 0 || height == 0 {
+            return Err(RenderError::InvalidDimensions(
+                "viewport must be non-zero".into(),
+            ));
+        }
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| RenderError::InvalidDimensions("surface overflow".into()))?;
+        self.width = width;
+        self.height = height;
+        if self.rgba.len() != byte_len {
+            self.rgba.resize(byte_len, 0);
+        }
+        if clear_color == [0, 0, 0, 0] {
+            self.rgba.fill(0);
+        } else {
+            for px in self.rgba.as_chunks_mut::<4>().0 {
+                *px = clear_color;
+            }
+        }
+        Ok(())
+    }
+
     /// Reads pixel `(x, y)` as `[r, g, b, a]`.
     #[inline]
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {

@@ -331,6 +331,7 @@ pub(super) struct InputHoldCounts<'a> {
     pub(super) pad: &'a [u32; 20],
     pub(super) logical_btn: &'a [u32; 3],
     pub(super) logical_dir: &'a [u32; 8],
+    pub(super) pov_dir: &'a [u32; 8],
 }
 
 #[derive(Clone, Copy)]
@@ -374,7 +375,85 @@ pub(super) fn sample_input_123_ctx(
         0x200 => sample_gamepad_input(key_filter, mode, ctx),
         0x300 => sample_mouse_input(flags, mode, ctx),
         0x400 => sample_analog_stick_input(flags, ctx.input),
+        0x500 => sample_pov_dpad_input(flags, mode, ctx),
         0x600 => sample_touch_input(flags, key_filter, ctx),
+        _ => 0,
+    }
+}
+
+pub(super) fn pov_direction_value(pov_mask: u8, selector: i32) -> i32 {
+    if pov_mask == 0 {
+        return 0;
+    }
+    let up = (pov_mask & 0x01) != 0;
+    let down = (pov_mask & 0x02) != 0;
+    let left = (pov_mask & 0x04) != 0;
+    let right = (pov_mask & 0x08) != 0;
+    let (vert, horiz, dir4, dir8) = pack_directions(up, down, left, right);
+    match selector {
+        1 => dir4,
+        2 => dir8,
+        3 => {
+            if up {
+                8
+            } else {
+                0
+            }
+        }
+        4 => {
+            if down {
+                2
+            } else {
+                0
+            }
+        }
+        5 => {
+            if left {
+                4
+            } else {
+                0
+            }
+        }
+        6 => {
+            if right {
+                6
+            } else {
+                0
+            }
+        }
+        7 => vert,
+        8 => horiz,
+        _ => 0,
+    }
+}
+
+/// DirectInput POV / D-Pad (`0x500`, selectors `0x501..=0x508`, IDA `Game.exe` `0x714925..0x714af8`):
+/// `0x501` = 4-dir (`2/4/6/8`), `0x502` = 8-dir (`1..=9`), `0x503` = Up (`8`), `0x504` = Down (`2`),
+/// `0x505` = Left (`4`), `0x506` = Right (`6`), `0x507` = Vertical (`8/2`), `0x508` = Horizontal (`4/6`).
+fn sample_pov_dpad_input(flags: i32, mode: u8, ctx: InputSampleContext<'_>) -> i32 {
+    if !ctx.policy.pad_enabled {
+        return 0;
+    }
+    let selector = flags & 0x0F;
+    if !(1..=8).contains(&selector) {
+        return 0;
+    }
+    if mode == 4 {
+        return ctx.holds.pov_dir[(selector - 1) as usize].min(i32::MAX as u32) as i32;
+    }
+    let cur = pov_direction_value(ctx.input.pad_pov_dpad(), selector);
+    let old = pov_direction_value(ctx.prev.pad_pov_dpad(), selector);
+    match mode {
+        0 | 1 if ctx.waiting => {
+            if cur != 0 && old == 0 {
+                cur
+            } else {
+                0
+            }
+        }
+        0 | 1 => cur,
+        2 if cur != 0 && old == 0 => cur,
+        3 if cur == 0 && old != 0 => old,
         _ => 0,
     }
 }

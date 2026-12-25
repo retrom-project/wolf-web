@@ -1,12 +1,115 @@
-//! Native WOLF `.sav` binary section parsers & skippers (Sections 1..=8).
+//! Native WOLF `.sav` binary section parsers (Sections 1..=8) matching `GamePro.exe`
+//! (`sub_99A710` / `0x70aff0` / `0x699d20` / `0x702090` / `0x706d10` / `0x6cb380`).
 
 use std::collections::BTreeMap;
 
 use wolf_data::{Database, DatabaseRow, DatabaseType, Span};
 
-use super::reader::SavReader;
+use super::reader::{NativeSavPath, SavReader};
 use super::{CDB_MARKER, CDB_TYPE_SEPARATOR};
 use crate::world::WorldState;
+
+/// Hard cap on decoded map tiles (`layers * width * height`) to bound untrusted save imports.
+const MAX_SAV_TILES: usize = 4_000_000;
+/// Hard cap on imported picture entries per save file.
+const MAX_SAV_PICTURES: usize = 65_536;
+
+/// Decoded character/event state from `Chara::Load` (`Sec2` map events and `Sec5` hero/followers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeChara {
+    pub id: i32,
+    /// Position in WOLF half-tile coordinates (`[x2, y2]`).
+    pub half_pos: [i32; 2],
+    pub height_offset: i32,
+    /// Raw `[esi+0xb2]` visibility/suppression byte (used for map events `id >= 0`).
+    pub hidden_flag: u8,
+    /// Map tile graphic ID (`>= 0`) or `-1` when using `graphic` CharaChip.
+    pub tile_id: i32,
+    pub graphic: NativeSavPath,
+    pub opacity: i16,
+    pub blend: i16,
+    pub direction: i16,
+    pub frame: i16,
+    pub step_anim: bool,
+    pub through: bool,
+    pub move_type: i16,
+    pub move_speed: i16,
+    pub move_frequency: i16,
+    pub anim_speed: i16,
+    pub direction_fix: bool,
+    pub walk_anim_off: bool,
+}
+
+/// Decoded Section 2 active map, camera, tile buffer, tileset overrides, events, and zoom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeMapState {
+    /// Active map ID (`-1` on mapless system/global saves such as `System.sav` / `SaveData99.sav`).
+    pub map_id: i32,
+    /// Top-left camera viewport offset in logical pixels (`[cam_x, cam_y]`).
+    pub camera_pos: [i32; 2],
+    pub width: usize,
+    pub height: usize,
+    pub layers: usize,
+    /// Optional flat `[layer][x][y]` tile override buffer (exact `.mps` layout).
+    pub tiles: Option<Vec<i32>>,
+    pub base_tile: NativeSavPath,
+    pub autotiles: Vec<NativeSavPath>,
+    pub events: Vec<NativeChara>,
+    /// Optional scene zoom `[center_x, center_y, percent]` (`sver >= 114`).
+    pub zoom: Option<([i32; 2], i32)>,
+}
+
+/// Decoded Section 3 active BGM/BGS track state (`sver >= 108`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeAudioTrack {
+    pub channel: i32,
+    pub path: NativeSavPath,
+    pub volume: i32,
+    pub pitch: i32,
+    pub loop_start_ms: i32,
+}
+
+/// Decoded Section 3 media state (active BGM and BGS channels).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct NativeSystemMedia {
+    pub bgm: Option<NativeAudioTrack>,
+    pub bgs: Vec<NativeAudioTrack>,
+}
+
+/// Decoded Section 5 hero, party followers, and caterpillar trail history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeHeroState {
+    pub hero: NativeChara,
+    pub followers: Vec<NativeChara>,
+    pub caterpillar_enabled: bool,
+    pub party_flag: bool,
+    pub trail: Vec<i32>,
+    pub pixel_trail: Vec<[i32; 2]>,
+}
+
+/// Decoded Section 6 picture slot entry (`Pic::Load`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativePicture {
+    pub id: i32,
+    pub map_relative: bool,
+    pub deleted: bool,
+    pub anchor: u16,
+    /// `0` = image file / procedural shape, `1` = dynamic text, `2` = simple window.
+    pub pic_type: u8,
+    pub special_flag: u8,
+    pub content: NativeSavPath,
+    pub position: [i32; 2],
+    pub div_x: i32,
+    pub div_y: i32,
+    pub pattern: i32,
+    pub opacity: i32,
+    pub blend: i32,
+    pub scale_x: i32,
+    pub scale_y: i32,
+    pub angle: i32,
+    pub color_rgb: [i32; 3],
+    pub masked: bool,
+}
 
 fn read_sys_i32_if(
     r: &mut SavReader<'_>,
@@ -77,22 +180,59 @@ fn skip_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
     Some(())
 }
 
-fn skip_chara(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
-    r.skip(4 * 4 + 1)?;
+fn read_chara(r: &mut SavReader<'_>, sver: u16) -> Option<NativeChara> {
+    let id = r.i32()?;
+    let half_x = r.i32()?;
+    let half_y = r.i32()?;
+    let height_offset = r.i32()?;
+    let hidden_flag = r.u8()?;
     r.skip_if(sver >= 158, 8)?;
-    r.skip(4)?;
-    let _img = r.str_u16()?;
-    r.skip(2 * 4 + 2)?;
+    let tile_id = r.i32()?;
+    let graphic = r.path_u16()?;
+    let opacity = r.i16()?;
+    let blend = r.i16()?;
+    let direction = r.i16()?;
+    let frame = r.i16()?;
+    let step_anim = r.u8()? != 0;
+    let through = r.u8()? != 0;
     skip_move_route(r)?;
     skip_move_route(r)?;
-    r.skip(2 * 6 + 3)?;
+    let move_type = r.i16()?;
+    let move_speed = r.i16()?;
+    let move_frequency = r.i16()?;
+    let anim_speed = r.i16()?;
+    let _reserved1 = r.i16()?;
+    let _reserved2 = r.i16()?;
+    let direction_fix = r.u8()? != 0;
+    let _flag_a3 = r.u8()?;
+    let walk_anim_off = r.u8()? != 0;
     let n_move = r.count_i32()?;
     r.skip(n_move.checked_mul(4)?)?;
     r.skip_if(sver >= 112, 2)?;
     r.skip_if(sver >= 115, 16)?;
     r.skip_if(sver >= 120, 4)?;
     r.skip_if(sver >= 133, 12)?;
-    skip_chara_tail(r, sver)
+    skip_chara_tail(r, sver)?;
+    Some(NativeChara {
+        id,
+        half_pos: [half_x, half_y],
+        height_offset,
+        hidden_flag,
+        tile_id,
+        graphic,
+        opacity,
+        blend,
+        direction,
+        frame,
+        step_anim,
+        through,
+        move_type,
+        move_speed,
+        move_frequency,
+        anim_speed,
+        direction_fix,
+        walk_anim_off,
+    })
 }
 
 fn read_xy_grid(r: &mut SavReader<'_>) -> Option<BTreeMap<u32, BTreeMap<u32, i32>>> {
@@ -141,14 +281,15 @@ pub(super) fn read_sec1_xy_arrays(
     Some(())
 }
 
-pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<i32> {
+pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMapState> {
     let map_id = r.i32()?;
-    let _x = r.i32()?;
-    let _y = r.i32()?;
+    let cam_x = r.i32()?;
+    let cam_y = r.i32()?;
+    let (mut width, mut height, mut layers, mut tiles) = (0usize, 0usize, 3usize, None);
     if sver >= 105 {
-        let mw = usize::try_from(r.i32()?).ok()?;
-        let mh = usize::try_from(r.i32()?).ok()?;
-        let layers = if sver >= 147 {
+        width = usize::try_from(r.i32()?).ok()?;
+        height = usize::try_from(r.i32()?).ok()?;
+        layers = if sver >= 147 {
             usize::try_from(r.i32()?).ok()?
         } else {
             3
@@ -156,11 +297,19 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<i32> {
         if r.peek_i32()? == -1 {
             r.skip(4)?;
         } else {
-            let tile_bytes = layers.checked_mul(mw)?.checked_mul(mh)?.checked_mul(4)?;
-            r.skip(tile_bytes)?;
+            let tile_count = layers.checked_mul(width)?.checked_mul(height)?;
+            if tile_count > MAX_SAV_TILES {
+                return None;
+            }
+            let raw_tiles = r.take(tile_count.checked_mul(4)?)?;
+            let mut decoded_tiles = Vec::with_capacity(tile_count);
+            for &chunk in raw_tiles.as_chunks::<4>().0 {
+                decoded_tiles.push(i32::from_le_bytes(chunk));
+            }
+            tiles = Some(decoded_tiles);
         }
     }
-    let _base_tile = r.str_u32()?;
+    let base_tile = r.path_u32()?;
     let n_auto = if sver >= 138 {
         31
     } else if sver >= 115 {
@@ -168,25 +317,46 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<i32> {
     } else {
         7
     };
+    let mut autotiles = Vec::with_capacity(n_auto);
     for _ in 0..n_auto {
-        let _ = r.str_u32()?;
+        autotiles.push(r.path_u32()?);
     }
     let n_tags = r.count_i32()?;
     let tag_stride = if sver >= 100 { 4usize } else { 1usize };
     r.skip(n_tags.checked_mul(tag_stride)?)?;
     let n_ev = r.count_i32()?;
+    let mut events = Vec::with_capacity(n_ev.min(4096));
     for _ in 0..n_ev {
-        skip_chara(r, sver)?;
+        let ch = read_chara(r, sver)?;
         if sver >= 156 && r.u8()? != 0 {
             let _ = r.str_u16()?;
         }
+        events.push(ch);
     }
+    let mut zoom = None;
     if sver >= 114 {
-        r.skip(4 * 11)?;
+        let mut z = [0i32; 11];
+        for slot in &mut z {
+            *slot = r.i32()?;
+        }
+        if z[10] > 0 && z[10] != 100 {
+            zoom = Some(([z[8], z[9]], z[10]));
+        }
         let n_extra = r.count_i32()?;
         r.skip(n_extra.checked_mul(4)?)?;
     }
-    Some(map_id)
+    Some(NativeMapState {
+        map_id,
+        camera_pos: [cam_x, cam_y],
+        width,
+        height,
+        layers,
+        tiles,
+        base_tile,
+        autotiles,
+        events,
+        zoom,
+    })
 }
 
 fn read_sec3_system_base(r: &mut SavReader<'_>, sver: u16, world: &mut WorldState) -> Option<()> {
@@ -229,10 +399,67 @@ fn read_sec3_system_base(r: &mut SavReader<'_>, sver: u16, world: &mut WorldStat
     Some(())
 }
 
+fn read_sec3_audio_v108(
+    r: &mut SavReader<'_>,
+    sver: u16,
+    media: &mut NativeSystemMedia,
+) -> Option<()> {
+    let bgm_path = r.path_u16()?;
+    let bgm_vol = r.i32()?;
+    let bgm_pitch = r.i32()?;
+    let bgm_loop_start_ms = r.i32()?;
+    r.skip_if(sver >= 147, 4)?;
+    if !bgm_path.is_empty() {
+        media.bgm = Some(NativeAudioTrack {
+            channel: 0,
+            path: bgm_path,
+            volume: bgm_vol,
+            pitch: bgm_pitch,
+            loop_start_ms: bgm_loop_start_ms,
+        });
+    }
+    if sver < 147 {
+        let bgs_path = r.path_u16()?;
+        let bgs_vol = r.i32()?;
+        let bgs_pitch = r.i32()?;
+        let bgs_loop_start_ms = r.i32()?;
+        if !bgs_path.is_empty() {
+            media.bgs.push(NativeAudioTrack {
+                channel: 0,
+                path: bgs_path,
+                volume: bgs_vol,
+                pitch: bgs_pitch,
+                loop_start_ms: bgs_loop_start_ms,
+            });
+        }
+    } else {
+        let cnt = r.count_i32()?;
+        for _ in 0..cnt {
+            let channel = r.i32()?;
+            let bgs_path = r.path_u16()?;
+            let bgs_vol = r.i32()?;
+            let bgs_pitch = r.i32()?;
+            let bgs_loop_start_ms = r.i32()?;
+            r.skip(4)?;
+            if !bgs_path.is_empty() {
+                media.bgs.push(NativeAudioTrack {
+                    channel,
+                    path: bgs_path,
+                    volume: bgs_vol,
+                    pitch: bgs_pitch,
+                    loop_start_ms: bgs_loop_start_ms,
+                });
+            }
+        }
+    }
+    Some(())
+}
+
 fn read_sec3_system_v100_to_v119(
     r: &mut SavReader<'_>,
     sver: u16,
     world: &mut WorldState,
+    media: &mut NativeSystemMedia,
 ) -> Option<()> {
     if sver >= 100 {
         r.skip(4 + 4 + 1)?;
@@ -266,20 +493,7 @@ fn read_sec3_system_v100_to_v119(
         }
     }
     if sver >= 108 {
-        let _ = r.str_u16()?;
-        r.skip(12)?;
-        r.skip_if(sver >= 147, 4)?;
-        if sver < 147 {
-            let _ = r.str_u16()?;
-            r.skip(12)?;
-        } else {
-            let cnt = r.count_i32()?;
-            for _ in 0..cnt {
-                r.skip(4)?;
-                let _ = r.str_u16()?;
-                r.skip(16)?;
-            }
-        }
+        read_sec3_audio_v108(r, sver, media)?;
     }
     if sver >= 109 {
         let _ = r.str_u16()?;
@@ -375,11 +589,13 @@ pub(super) fn read_sec3_system(
     r: &mut SavReader<'_>,
     sver: u16,
     world: &mut WorldState,
-) -> Option<()> {
+) -> Option<NativeSystemMedia> {
+    let mut media = NativeSystemMedia::default();
     read_sec3_system_base(r, sver, world)?;
-    read_sec3_system_v100_to_v119(r, sver, world)?;
+    read_sec3_system_v100_to_v119(r, sver, world, &mut media)?;
     read_sec3_system_v120_to_v136(r, sver, world)?;
-    read_sec3_system_v137_plus(r, sver, world)
+    read_sec3_system_v137_plus(r, sver, world)?;
+    Some(media)
 }
 
 fn read_sec4_map_events(
@@ -416,7 +632,6 @@ fn read_sec4_map_events(
 }
 
 fn read_sec4_globals(r: &mut SavReader<'_>, sver: u16, world: &mut WorldState) -> Option<()> {
-    // Global numeric banks V0..V9 (bank * 100_000 + idx)
     let n_vbanks = r.count_i32()?;
     for bank in 0..n_vbanks {
         let nv = r.count_i32()?;
@@ -431,7 +646,6 @@ fn read_sec4_globals(r: &mut SavReader<'_>, sver: u16, world: &mut WorldState) -
         }
     }
 
-    // Global string variables S[0..]
     let n_strs = r.count_i32()?;
     for idx in 0..n_strs {
         let s = r.str_versioned(sver)?;
@@ -443,7 +657,6 @@ fn read_sec4_globals(r: &mut SavReader<'_>, sver: u16, world: &mut WorldState) -
 }
 
 fn read_sec4_common_events(r: &mut SavReader<'_>, sver: u16, world: &mut WorldState) -> Option<()> {
-    // Common event self numeric slots (flat = ce_id * 100 + slot)
     let n_ce_i = r.count_i32()?;
     for ce_idx in 0..n_ce_i {
         let cnt = usize::from(r.u8()?);
@@ -458,7 +671,6 @@ fn read_sec4_common_events(r: &mut SavReader<'_>, sver: u16, world: &mut WorldSt
         }
     }
 
-    // Common event self string slots 5..=9 (flat = ce_id * 100 + 5 + i)
     let n_ce_s = r.count_i32()?;
     for ce_idx in 0..n_ce_s {
         let cnt = usize::from(r.u8()?);
@@ -496,38 +708,78 @@ pub(super) fn read_sec4_vars(
     Some(())
 }
 
-pub(super) fn skip_sec5_hero(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
-    skip_chara(r, sver)?;
+pub(super) fn read_sec5_hero(r: &mut SavReader<'_>, sver: u16) -> Option<NativeHeroState> {
+    let hero = read_chara(r, sver)?;
     let n_fol = r.count_i32()?;
+    let mut followers = Vec::with_capacity(n_fol.min(16));
     for _ in 0..n_fol {
-        skip_chara(r, sver)?;
+        followers.push(read_chara(r, sver)?);
     }
-    r.skip(2)?;
+    let caterpillar_enabled = r.u8()? != 0;
+    let party_flag = r.u8()? != 0;
     let n1 = r.count_i32()?;
-    r.skip(n1.checked_mul(4)?)?;
+    let mut trail = Vec::with_capacity(n1.min(128));
+    for _ in 0..n1 {
+        let dir = r.i32()?;
+        if trail.len() < 128 {
+            trail.push(dir);
+        }
+    }
+    let mut pixel_trail = Vec::new();
     if sver >= 138 {
         let n2 = r.count_i32()?;
-        r.skip(n2.checked_mul(8)?)?;
+        pixel_trail.reserve(n2.min(256));
+        for _ in 0..n2 {
+            let dx = r.i32()?;
+            let dy = r.i32()?;
+            if pixel_trail.len() < 256 {
+                pixel_trail.push([dx, dy]);
+            }
+        }
     }
-    Some(())
+    Some(NativeHeroState {
+        hero,
+        followers,
+        caterpillar_enabled,
+        party_flag,
+        trail,
+        pixel_trail,
+    })
 }
 
-fn skip_pic(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
-    r.skip(4 + 1 + 1 + 2)?;
-    let _pic_type = r.u8()?;
-    r.skip(1)?;
-    let _ = r.str_u16()?;
-    r.skip(8)?;
+fn read_pic(r: &mut SavReader<'_>, sver: u16) -> Option<NativePicture> {
+    let id = r.i32()?;
+    let map_relative = r.u8()? != 0;
+    let deleted = r.u8()? != 0;
+    let anchor = r.u16()?;
+    let pic_type = r.u8()?;
+    let special_flag = r.u8()?;
+    let content = r.path_u16()?;
+    let x = r.i32()?;
+    let y = r.i32()?;
     r.skip_if(sver >= 154, 8)?;
-    r.skip(16)?;
+    let div_x = r.i32()?;
+    let div_y = r.i32()?;
+    let pattern = r.i32()?;
+    let opacity = r.i32()?;
     r.skip_if(sver >= 155, 4)?;
-    r.skip(20)?;
+    let blend = r.i32()?;
+    let _delay_link = r.i32()?;
+    let _pattern_step = r.i32()?;
+    let scale_x = r.i32()?;
+    let scale_y = r.i32()?;
     r.skip_if(sver >= 155, 8)?;
-    r.skip(4)?;
+    let angle = r.i32()?;
     r.skip_if(sver >= 155, 4)?;
     r.skip(6 * 4)?;
-    r.skip_if(sver >= 105, 18 * 4)?;
-    r.skip_if(sver >= 107, 1)?;
+    let color_rgb = if sver >= 105 {
+        let packed = r.i32()?;
+        r.skip(17 * 4)?;
+        [(packed >> 16) & 0xFF, (packed >> 8) & 0xFF, packed & 0xFF]
+    } else {
+        [100, 100, 100]
+    };
+    let masked = if sver >= 107 { r.u8()? != 0 } else { false };
     if sver >= 114 {
         r.skip(2 + 4 * 4 + 4 * 4)?;
         r.skip_if(sver >= 154, 4 * 4 + 4 * 4)?;
@@ -551,14 +803,37 @@ fn skip_pic(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
     if sver >= 157 && r.u8()? != 0 {
         r.skip(13 * 4)?;
     }
-    Some(())
+    Some(NativePicture {
+        id,
+        map_relative,
+        deleted,
+        anchor,
+        pic_type,
+        special_flag,
+        content,
+        position: [x, y],
+        div_x,
+        div_y,
+        pattern,
+        opacity,
+        blend,
+        scale_x,
+        scale_y,
+        angle,
+        color_rgb,
+        masked,
+    })
 }
 
-pub(super) fn skip_sec6_pictures(r: &mut SavReader<'_>, sver: u16) -> Option<()> {
+pub(super) fn read_sec6_pictures(r: &mut SavReader<'_>, sver: u16) -> Option<Vec<NativePicture>> {
     let raw_pics = r.i16()?;
     let n_pics = usize::try_from(raw_pics).ok()?;
+    if n_pics > MAX_SAV_PICTURES {
+        return None;
+    }
+    let mut pictures = Vec::with_capacity(n_pics.min(256));
     for _ in 0..n_pics {
-        skip_pic(r, sver)?;
+        pictures.push(read_pic(r, sver)?);
     }
     if sver >= 147 {
         let n = r.count_i32()?;
@@ -567,10 +842,10 @@ pub(super) fn skip_sec6_pictures(r: &mut SavReader<'_>, sver: u16) -> Option<()>
             r.skip(12)?;
         }
     }
-    Some(())
+    Some(pictures)
 }
 
-pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>, is_utf8: bool) -> Option<Database> {
+pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>) -> Option<Database> {
     if r.u8()? != CDB_MARKER {
         return None;
     }
@@ -624,7 +899,7 @@ pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>, is_utf8: bool) -> Option<Data
     }
     Some(Database {
         version: 0xC4,
-        is_utf8,
+        is_utf8: r.is_utf8(),
         compressed: false,
         had_guidelines_notice: false,
         types,
@@ -632,18 +907,22 @@ pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>, is_utf8: bool) -> Option<Data
     })
 }
 
-pub(super) fn skip_sec8_trail(r: &mut SavReader<'_>) -> Option<()> {
+pub(super) fn read_sec8_trail(r: &mut SavReader<'_>) -> Option<Vec<u8>> {
     let flag = r.u8()?;
+    let mut trail = Vec::new();
     if flag == 1 {
         let cnt = r.count_u32()?;
         for _ in 0..cnt {
             let k = r.u8()?;
             if k < 0xFA {
-                r.skip(1)?;
+                let b = r.u8()?;
+                if trail.len() < 256 {
+                    trail.push(b);
+                }
             } else {
                 r.skip(4)?;
             }
         }
     }
-    Some(())
+    Some(trail)
 }

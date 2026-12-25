@@ -1,16 +1,17 @@
 //! WOLF save/load (`220`) command parsing and cross-slot variable read/write (`221` / `222`).
 
 use super::{
-    EngineSnapshot, SAVE_FORMAT_VERSION, SaveError, SaveHeader, SaveReadCache, SaveRequest,
-    SaveSlotRef, decode_world_view, load_snapshot, normalize_save_key, read_slot_bytes,
-    read_slot_bytes_with_assets, read_vfs_save_bytes, resolve_save_target, save_snapshot,
+    EngineSnapshot, SAVE_FORMAT_VERSION, SAVE_MAGIC, SaveError, SaveHeader, SaveOrigin,
+    SaveReadCache, SaveRequest, SaveSlotRef, decode_world_view, load_snapshot, normalize_save_key,
+    read_slot_bytes, read_slot_bytes_with_assets, read_vfs_save_bytes, resolve_save_target,
+    save_snapshot,
 };
 use crate::arithmetic::{
     ArithmeticError, DatabaseAddress, decode_address, decode_numeric_address, decode_string_address,
 };
 use crate::audio::AudioController;
 use crate::host::{AssetHost, ExecutionMode, SaveStore};
-use crate::native_sav;
+use crate::native_sav::{self, NativeSavImportCtx};
 use crate::picture::PictureManager;
 use crate::vm::Vm;
 use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
@@ -171,15 +172,28 @@ pub fn execute_read_save_var_221_with_assets(
         cmd.args[2]
     };
 
+    let text_encoding = world.effective_text_encoding();
     let owned_world: Option<WorldState>;
     let saved_world: Option<&WorldState> = match target.as_ref() {
         Some(t) if store.is_some() || assets.is_some() => {
             if let Some(c) = cache {
-                c.get_or_load_world(store, t, game_identity, &world.databases, assets)?
+                c.get_or_load_world(
+                    store,
+                    t,
+                    game_identity,
+                    &world.databases,
+                    text_encoding,
+                    assets,
+                )?
             } else {
                 owned_world = match read_slot_bytes_with_assets(store, t, assets)? {
                     Some(bytes) => {
-                        let mut w = decode_world_view(&bytes, game_identity, &world.databases);
+                        let mut w = decode_world_view(
+                            &bytes,
+                            game_identity,
+                            &world.databases,
+                            text_encoding,
+                        );
                         if let Some(ref mut decoded) = w {
                             decoded.databases.attach_boot_static_from(&world.databases);
                         }
@@ -267,16 +281,79 @@ pub fn execute_write_save_var_222_cached(
     execute_write_save_var_222_with_assets(cmd, world, ctx, store, None, game_identity, cache)
 }
 
+/// Builds a copy-on-write snapshot from an already-decoded PC native `.sav`.
+///
+/// When the `.sav` carries a playable map (`has_playable_map()`) and full engine import context
+/// (`import_ctx` + `assets`) is available, imports the complete playable [`EngineSnapshot`]
+/// (`scene: Some(...)`, `variable_patch_only: false`, preserving pictures/hero/events/BGM) so
+/// patching one variable via `op=222` never destroys subsequent `op=220` loading of that save.
+/// Mapless global/system files (`System.sav` / `SaveData99.sav` with `map_id < 0`) become
+/// `variable_patch_only: true` shells as expected.
+fn build_222_snapshot_from_native(
+    world: &WorldState,
+    decoded: native_sav::DecodedNativeSav,
+    assets: Option<&mut (dyn AssetHost + '_)>,
+    import_ctx: Option<&NativeSavImportCtx<'_>>,
+    game_identity: &str,
+) -> Result<EngineSnapshot, SaveError> {
+    if decoded.has_playable_map()
+        && let (Some(ctx), Some(host)) = (import_ctx, assets)
+        && let Ok(full_snapshot) =
+            native_sav::import_decoded_native_sav_to_snapshot(&decoded, ctx, host)
+    {
+        return Ok(full_snapshot);
+    }
+    let vw = u32::try_from(world.systems.number(116))
+        .ok()
+        .filter(|&w| w > 0)
+        .unwrap_or(320);
+    let vh = u32::try_from(world.systems.number(117))
+        .ok()
+        .filter(|&h| h > 0)
+        .unwrap_or(240);
+    let hero_tile = decoded.hero_tile();
+    let pictures = PictureManager::new(vw, vh)
+        .or_else(|_| PictureManager::new(320, 240))
+        .map_err(|e| SaveError::CorruptSnapshot(e.to_string()))?;
+    Ok(EngineSnapshot {
+        header: SaveHeader {
+            format_version: SAVE_FORMAT_VERSION,
+            game_identity: game_identity.to_owned(),
+            origin: SaveOrigin::NativeSav,
+            sav_title: Some(decoded.title),
+            map_id: decoded.map_id,
+            tick_count: 0,
+            player_tile: hero_tile,
+            variable_patch_only: true,
+        },
+        world: decoded.world,
+        vm: Vm::default(),
+        scene: None,
+        pictures,
+        audio: AudioController::new(),
+    })
+}
+
 /// Builds a fresh or VFS copy-on-write snapshot shell when `op=222` targets an absent slot.
 fn build_fresh_222_snapshot(
     world: &WorldState,
     target: &SaveSlotRef,
-    assets: Option<&mut (dyn AssetHost + '_)>,
+    mut assets: Option<&mut (dyn AssetHost + '_)>,
+    import_ctx: Option<&NativeSavImportCtx<'_>>,
     game_identity: &str,
 ) -> Result<EngineSnapshot, SaveError> {
     // Official SilverSecond WOLF spec: `222` targeting an absent save slot/path either copies
-    // on write from a pre-bundled native `.sav` in VFS (preserving existing variables like
-    // language/anti-tamper keys) or creates a fresh default save file before applying the patch.
+    // on write from a pre-bundled native `.sav` in VFS (preserving existing variables — and full
+    // playable state for map-bearing saves) or creates a fresh default save file before patching.
+    if let Some(native_bytes) = read_vfs_save_bytes(target, assets.as_deref_mut())
+        && let Some(decoded) = native_sav::decode_native_sav_with_encoding(
+            &native_bytes,
+            &world.databases,
+            world.effective_text_encoding(),
+        )
+    {
+        return build_222_snapshot_from_native(world, decoded, assets, import_ctx, game_identity);
+    }
     let vw = u32::try_from(world.systems.number(116))
         .ok()
         .filter(|&w| w > 0)
@@ -289,24 +366,17 @@ fn build_fresh_222_snapshot(
         let t = world.systems.number(118);
         if t > 0 { t } else { 32 }
     };
-    let (base_map_id, base_world) = if let Some(native_bytes) = read_vfs_save_bytes(target, assets)
-        && let Some(decoded) = native_sav::decode_native_sav(&native_bytes, &world.databases)
-    {
-        (decoded.map_id, decoded.world)
-    } else {
-        let mut fresh_world = WorldState::new();
-        fresh_world.apply_native_boot_sys_defaults([vw, vh], tile_size);
-        for &slot in &[115_i32, 119, 141] {
-            let v = world.systems.number(slot);
-            if v != 0 {
-                fresh_world.systems.set_number(slot, v);
-            }
+    let mut fresh_world = WorldState::new();
+    fresh_world.apply_native_boot_sys_defaults([vw, vh], tile_size);
+    for &slot in &[115_i32, 119, 141] {
+        let v = world.systems.number(slot);
+        if v != 0 {
+            fresh_world.systems.set_number(slot, v);
         }
-        fresh_world
-            .databases
-            .init_default_mutable_from(&world.databases);
-        (world.active_map_id.unwrap_or(0), fresh_world)
-    };
+    }
+    fresh_world
+        .databases
+        .init_default_mutable_from(&world.databases);
     let pictures = PictureManager::new(vw, vh)
         .or_else(|_| PictureManager::new(320, 240))
         .map_err(|e| SaveError::CorruptSnapshot(e.to_string()))?;
@@ -314,17 +384,28 @@ fn build_fresh_222_snapshot(
         header: SaveHeader {
             format_version: SAVE_FORMAT_VERSION,
             game_identity: game_identity.to_owned(),
-            map_id: base_map_id,
+            origin: SaveOrigin::WolfWeb,
+            sav_title: None,
+            map_id: world.active_map_id.unwrap_or(0),
             tick_count: 0,
             player_tile: [0, 0],
             variable_patch_only: true,
         },
-        world: base_world,
+        world: fresh_world,
         vm: Vm::default(),
         scene: None,
         pictures,
         audio: AudioController::new(),
     })
+}
+
+/// Borrowed host environment for executing WOLF `op=222` with full native-`.sav` COW support.
+pub(crate) struct SaveWrite222Env<'a, 's, 'h, 'c, 'i> {
+    pub store: Option<&'a mut (dyn SaveStore + 's)>,
+    pub assets: Option<&'a mut (dyn AssetHost + 'h)>,
+    pub import_ctx: Option<&'a NativeSavImportCtx<'i>>,
+    pub game_identity: &'a str,
+    pub cache: Option<&'c mut SaveReadCache>,
 }
 
 /// Executes WOLF opcode `222`, preserving any pre-bundled native `.sav` file from `assets` on
@@ -338,6 +419,35 @@ pub fn execute_write_save_var_222_with_assets(
     game_identity: &str,
     cache: Option<&mut SaveReadCache>,
 ) -> Result<(), SaveError> {
+    execute_write_save_var_222_with_ctx(
+        cmd,
+        world,
+        ctx,
+        SaveWrite222Env {
+            store,
+            assets,
+            import_ctx: None,
+            game_identity,
+            cache,
+        },
+    )
+}
+
+/// Internal `op=222` executor with optional engine [`NativeSavImportCtx`] so copy-on-write
+/// patches against playable PC native `.sav` slots upgrade into full loadable snapshots.
+pub(crate) fn execute_write_save_var_222_with_ctx(
+    cmd: &RawCommand,
+    world: &WorldState,
+    ctx: VarContext,
+    env: SaveWrite222Env<'_, '_, '_, '_, '_>,
+) -> Result<(), SaveError> {
+    let SaveWrite222Env {
+        store,
+        assets,
+        import_ctx,
+        game_identity,
+        cache,
+    } = env;
     let indirect_flag = cmd.args.get(3).copied().unwrap_or(0);
     if cmd.opcode != 222
         || !(3..=4).contains(&cmd.args.len())
@@ -366,11 +476,24 @@ pub fn execute_write_save_var_222_with_assets(
 
     let mut snapshot = if let Some(existing) = load_snapshot(&*store, &target, game_identity)? {
         existing
-    } else if read_slot_bytes(&*store, &target)?.is_none() {
-        build_fresh_222_snapshot(world, &target, assets, game_identity)?
+    } else if let Some(existing_raw) = read_slot_bytes(&*store, &target)? {
+        // If `SaveStore` already holds an imported PC native `.sav` (not a foreign `WLFWEB01`
+        // snapshot or corrupt blob), upgrade it via COW preserving all existing variables (and
+        // full playable map/hero/picture/audio state when `import_ctx` is available).
+        if !existing_raw.starts_with(SAVE_MAGIC)
+            && let Some(decoded) = native_sav::decode_native_sav_with_encoding(
+                &existing_raw,
+                &world.databases,
+                world.effective_text_encoding(),
+            )
+        {
+            build_222_snapshot_from_native(world, decoded, assets, import_ctx, game_identity)?
+        } else {
+            // Non-destructive guard: never overwrite an existing foreign-game or corrupt file.
+            return Err(SaveError::MissingOrForeignSlot(target.canonical_path()));
+        }
     } else {
-        // Non-destructive guard: never overwrite an existing foreign-game or corrupt file.
-        return Err(SaveError::MissingOrForeignSlot(target.canonical_path()));
+        build_fresh_222_snapshot(world, &target, assets, import_ctx, game_identity)?
     };
     snapshot
         .world

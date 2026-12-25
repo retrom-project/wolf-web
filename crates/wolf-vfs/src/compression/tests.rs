@@ -3,7 +3,7 @@ use super::*;
 /// Helper to encode a simple DXArchive Huffman stream with equal weights (weight = 1 for all 256 symbols).
 /// With equal weights and deterministic lowest-index tie breaking, every byte value `b` gets its
 /// exact 8-bit representation (MSB = root step, LSB = leaf step), stored LSB-first in payload bytes.
-fn encode_equal_weight_huffman(plain: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_equal_weight_huffman(plain: &[u8]) -> Vec<u8> {
     let mut header_bits = Vec::new();
     let mut push_bits = |width: usize, val: u64| {
         for shift in (0..width).rev() {
@@ -135,10 +135,12 @@ fn segmented_huffman_reconstructs_head_middle_tail() {
     let huff_block = encode_equal_weight_huffman(&edges);
     let huff_size = huff_block.len();
 
-    let mut stored = huff_block;
+    let mut stored = Vec::with_capacity(huff_size.max(2500));
+    stored.extend_from_slice(&huff_block);
     stored.extend_from_slice(&middle);
+    let orig_ptr = stored.as_ptr();
 
-    let reconstructed = decode_segmented_huffman(&stored, huff_size, 2500, 1, 4096).unwrap();
+    let reconstructed = decode_segmented_huffman(stored.clone(), huff_size, 2500, 1, 4096).unwrap();
 
     let mut expected = Vec::with_capacity(2500);
     expected.extend_from_slice(&head);
@@ -146,8 +148,13 @@ fn segmented_huffman_reconstructs_head_middle_tail() {
     expected.extend_from_slice(&tail);
     assert_eq!(reconstructed, expected);
 
+    // Pre-reserved buffer shifts middle in place without reallocating (1x peak).
+    let in_place = decode_segmented_huffman(stored, huff_size, 2500, 1, 4096).unwrap();
+    assert_eq!(in_place.as_ptr(), orig_ptr);
+    assert_eq!(in_place, expected);
+
     // Wrong middle length rejected
-    assert!(
-        decode_segmented_huffman(&stored[..stored.len() - 1], huff_size, 2500, 1, 4096).is_err()
-    );
+    let mut truncated = huff_block;
+    truncated.extend_from_slice(&middle[..middle.len() - 1]);
+    assert!(decode_segmented_huffman(truncated, huff_size, 2500, 1, 4096).is_err());
 }

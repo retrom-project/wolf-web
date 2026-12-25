@@ -191,17 +191,25 @@ impl PictureManager {
             ));
         }
         let kind = raw_args[0];
-        if kind == -2 {
-            return Err(PictureError::Unsupported(
-                "160 kind -2 resource reuse is not supported".into(),
-            ));
-        }
         let duration = if raw_args.len() == 3 {
             resolved_args[2].max(0)
         } else {
             raw_args[1] & 0xffff
         };
         validate_duration(duration)?;
+        let gate = raw_args[1] & 0x10000 != 0;
+        if kind < -2 {
+            return Err(PictureError::Unsupported(format!(
+                "160 unsupported transition kind {kind}"
+            )));
+        }
+        if kind == -2 {
+            // Preserve the previously configured transition `kind` and `mask_path`,
+            // updating only `duration` and `gate` (WOLF `op=160` "keep current effect").
+            self.transition.duration = duration;
+            self.transition.gate = gate;
+            return Ok(MediaOutcome::Applied);
+        }
         let mask_path = if kind >= 0 {
             if text.is_empty() {
                 return Err(PictureError::AssetLookup(format!(
@@ -220,7 +228,7 @@ impl PictureManager {
         };
         self.transition.kind = kind;
         self.transition.duration = duration;
-        self.transition.gate = raw_args[1] & 0x10000 != 0;
+        self.transition.gate = gate;
         self.transition.mask_path = mask_path;
         Ok(MediaOutcome::Applied)
     }

@@ -357,6 +357,11 @@ pub struct WorldState {
     /// Whether this title uses UTF-8 (`GameConfig::is_utf8`; `false` for legacy CP932 WOLF 2.x).
     #[serde(default = "default_true_world", skip_serializing_if = "is_true_val")]
     pub is_utf8: bool,
+    /// Effective project text encoding (`Utf8`, `Cp932`, `Gbk`, `Big5`, `Cp1252`, or `Auto`)
+    /// resolved from `BasicData/Game.dat` and `CommonEvent.dat` so native `.sav` readers decode
+    /// localized narrative strings with the title's true encoding while preserving raw asset bytes.
+    #[serde(skip)]
+    pub text_encoding: wolf_data::TextEncoding,
     /// Whether `Game.dat configuration[37] >= 1` enables automatic string↔int coercion in `op=250`.
     #[serde(default, skip_serializing_if = "is_default_val")]
     pub db_250_type_coercion: bool,
@@ -451,6 +456,7 @@ impl Default for WorldState {
             modern_ui_layout: false,
             game_language_id: 1,
             is_utf8: true,
+            text_encoding: wolf_data::TextEncoding::Auto,
             db_250_type_coercion: false,
             numpad_diagonal_enabled: false,
             ascii_ui_labels: false,
@@ -464,6 +470,20 @@ impl Default for WorldState {
 }
 
 impl WorldState {
+    /// Returns the effective text encoding for decoding localized binary strings (e.g. native `.sav`).
+    pub const fn effective_text_encoding(&self) -> wolf_data::TextEncoding {
+        match self.text_encoding {
+            wolf_data::TextEncoding::Auto => {
+                if self.is_utf8 {
+                    wolf_data::TextEncoding::Utf8
+                } else {
+                    wolf_data::TextEncoding::Auto
+                }
+            }
+            explicit => explicit,
+        }
+    }
+
     /// Returns all 5 WOLF 3.x runtime custom font-family overrides (`SysS[62..=65]` + `SysS[67]`
     /// for `\font[0]`..`\font[4]`), yielding `None` for empty/whitespace-only slots.
     pub fn font_slot_overrides_all(&self) -> [Option<&str>; 5] {
@@ -717,6 +737,7 @@ impl WorldState {
             modern_ui_layout: self.modern_ui_layout,
             game_language_id: self.game_language_id,
             is_utf8: self.is_utf8,
+            text_encoding: self.text_encoding,
             db_250_type_coercion: self.db_250_type_coercion,
             numpad_diagonal_enabled: self.numpad_diagonal_enabled,
             ascii_ui_labels: self.ascii_ui_labels,

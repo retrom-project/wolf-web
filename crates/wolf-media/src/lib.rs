@@ -13,12 +13,12 @@ pub mod image;
 pub mod mixer;
 
 pub use audio::{
-    AudioClip, AudioDecodeLimits, AudioFormat, AudioStream, MAX_AUDIO_FRAMES,
+    AudioByteSource, AudioClip, AudioDecodeLimits, AudioFormat, AudioStream, MAX_AUDIO_FRAMES,
     MAX_AUDIO_INPUT_BYTES, MAX_SAMPLE_RATE, MAX_SF2_BYTES, MIN_SAMPLE_RATE, MidiHeader, MidiSynth,
-    NullMidiSynth, OpusHead, RustySynthMidi, SoundFontBank, audio_duration_ms, decode_audio,
-    decode_audio_with_hint, decode_audio_with_limits, detect_audio_format, is_midi,
-    is_supported_audio, is_supported_audio_extension, normalize_audio_extension_hint,
-    parse_midi_header, parse_opus_head, validate_sample_rate,
+    NullMidiSynth, OpusHead, RustySynthMidi, SoundFontBank, audio_duration_ms,
+    audio_duration_ms_from_source, decode_audio, decode_audio_with_hint, decode_audio_with_limits,
+    detect_audio_format, is_midi, is_supported_audio, is_supported_audio_extension,
+    normalize_audio_extension_hint, parse_midi_header, parse_opus_head, validate_sample_rate,
 };
 pub use error::MediaError;
 pub use font::{

@@ -203,6 +203,8 @@ fn snapshot_encodes_and_decodes_populated_map_events_tuple_keys() {
         header: SaveHeader {
             format_version: SAVE_FORMAT_VERSION,
             game_identity: "CrookedTest".into(),
+            origin: SaveOrigin::WolfWeb,
+            sav_title: None,
             map_id: 1,
             tick_count: 3776,
             player_tile: [12, 8],
@@ -320,6 +322,8 @@ fn sparse_static_databases_omit_unmodified_tables_support_221_fallback_and_222_u
         header: SaveHeader {
             format_version: SAVE_FORMAT_VERSION,
             game_identity: "SparseDbTest".into(),
+            origin: SaveOrigin::WolfWeb,
+            sav_title: None,
             map_id: 0,
             tick_count: 100,
             player_tile: [1, 1],
@@ -582,6 +586,8 @@ fn make_cache_test_snapshot() -> EngineSnapshot {
         header: SaveHeader {
             format_version: SAVE_FORMAT_VERSION,
             game_identity: "DragoNokaTest".into(),
+            origin: SaveOrigin::WolfWeb,
+            sav_title: None,
             map_id: 11,
             tick_count: 1234,
             player_tile: [10, 12],

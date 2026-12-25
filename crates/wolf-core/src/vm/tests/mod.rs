@@ -58,6 +58,7 @@ fn sample_input_123_with_holds(
             pad: &zero_pad,
             logical_btn: &zero_btn,
             logical_dir: &zero_dir,
+            pov_dir: &zero_dir,
         },
     )
 }

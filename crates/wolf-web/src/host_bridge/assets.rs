@@ -2,13 +2,14 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
 use std::sync::Arc;
 
 use wolf_core::host::{AssetHost, HostError};
 use wolf_core::render_scene::{RenderScene, ScreenMaskOp, TextureRef, TransitionKind};
-use wolf_media::{RgbaImage, decode_image};
+use wolf_media::{AudioByteSource, RgbaImage, decode_image};
 use wolf_render::software::{SoftwareSurface, SoftwareTexture};
-use wolf_vfs::{WolfVfs, decrypt_wolfx, is_wolfx};
+use wolf_vfs::{RandomAccessSource, WolfVfs, decrypt_wolfx, is_wolfx};
 
 use super::audio::audio_extension_hint;
 use super::scene_render::{
@@ -17,6 +18,19 @@ use super::scene_render::{
 };
 use crate::error::WebHostError;
 use crate::renderer::{SoftwareTarget, sample_surface_pixel_rgb};
+
+/// Adapter bridging a `wolf-vfs` [`RandomAccessSource`] to `wolf-media`'s [`AudioByteSource`].
+pub(super) struct VfsAudioByteSource(pub(super) Arc<dyn RandomAccessSource>);
+
+impl AudioByteSource for VfsAudioByteSource {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_at(offset, buf).map_err(io::Error::other)
+    }
+}
 
 /// Split-borrowable [`AssetHost`] adapter wrapping [`WolfVfs`] and a bounded image-dimension cache.
 pub struct VfsAssetStore {
@@ -70,6 +84,16 @@ impl VfsAssetStore {
             .as_ref()
             .ok_or_else(|| WebHostError::Host(HostError::NotFound(path.to_owned())))?;
         Ok(vfs.read_bytes(path)?)
+    }
+
+    /// Open a streaming random-access source from the mounted VFS (zero full-file RAM for
+    /// loose files, uncompressed DXA members, and edge-Huffman-only DXA members).
+    pub fn open_vfs_source(&self, path: &str) -> Result<Arc<dyn RandomAccessSource>, WebHostError> {
+        let vfs = self
+            .vfs
+            .as_ref()
+            .ok_or_else(|| WebHostError::Host(HostError::NotFound(path.to_owned())))?;
+        Ok(vfs.open_wolfx_source(path, &[])?)
     }
 }
 
@@ -153,9 +177,18 @@ impl AssetHost for VfsAssetStore {
     }
 
     fn audio_duration_ms(&mut self, path: &str) -> Result<Option<u32>, HostError> {
-        let raw = AssetHost::read_bytes(self, path)?;
+        let vfs = self
+            .vfs
+            .as_ref()
+            .ok_or_else(|| HostError::NotFound(path.to_owned()))?;
+        let src = vfs.open_wolfx_source(path, &[]).map_err(|err| match err {
+            wolf_vfs::VfsError::NotFound(p) => HostError::NotFound(p),
+            wolf_vfs::VfsError::BudgetExceeded { .. } => HostError::BudgetExceeded(err.to_string()),
+            other => HostError::Io(other.to_string()),
+        })?;
         let hint = audio_extension_hint(path);
-        Ok(wolf_media::audio_duration_ms(&raw, hint).ok())
+        let audio_src: Arc<dyn AudioByteSource> = Arc::new(VfsAudioByteSource(src));
+        Ok(wolf_media::audio_duration_ms_from_source(audio_src, hint).ok())
     }
 
     fn screen_pixel_rgb(&self, x: i32, y: i32) -> Option<[u8; 3]> {
@@ -188,7 +221,7 @@ impl TickAssetHost<'_> {
         }
         let mut upload_if_needed = |tex_ref: &TextureRef| match tex_ref {
             TextureRef::ImagePath(path) if !sw.has_texture(tex_ref) => {
-                if let Some(raw) = vfs.and_then(|v| v.read_bytes(path).ok())
+                if let Some(raw) = vfs.and_then(|v| v.read_wolfx(path, &[]).ok())
                     && let Ok(img) = decode_image(&raw)
                 {
                     let _ = sw.upload_rgba_texture(

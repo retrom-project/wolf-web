@@ -1,6 +1,6 @@
 //! Symphonia stream probing, stereo PCM folding, and full-buffer audio decoding.
 
-use std::io::{self, Cursor};
+use std::io;
 use std::sync::Arc;
 
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
@@ -9,7 +9,7 @@ use symphonia::core::codecs::{
 };
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader};
-use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
@@ -17,9 +17,10 @@ use crate::MediaError;
 
 use super::format::{AudioFormat, detect_audio_format};
 use super::loop_tags::{LoopTags, finalize_loop_tags, parse_wav_smpl_loop, scan_metadata};
-use super::opus::{
-    OpusTrimInfo, codec_registry, parse_ogg_opus_end_granule, parse_opus_head,
-    trim_opus_interleaved,
+use super::opus::{OpusTrimInfo, codec_registry, parse_opus_head, trim_opus_interleaved};
+use super::source::{
+    AudioByteSource, ByteSourceMediaStream, parse_ogg_opus_end_granule_from_source, read_some_at,
+    repair_riff_wav_source,
 };
 use super::{AudioClip, AudioDecodeLimits, validate_sample_rate};
 
@@ -42,31 +43,6 @@ pub fn decode_audio_with_hint(
     decode_audio_with_limits(bytes, hint_ext, AudioDecodeLimits::default())
 }
 
-/// Zero-copy seekable `symphonia` [`MediaSource`] backed by shared compressed bytes.
-struct ArcBytesSource(Cursor<Arc<[u8]>>);
-
-impl io::Read for ArcBytesSource {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
-impl io::Seek for ArcBytesSource {
-    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-        self.0.seek(pos)
-    }
-}
-
-impl MediaSource for ArcBytesSource {
-    fn is_seekable(&self) -> bool {
-        true
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        Some(self.0.get_ref().len() as u64)
-    }
-}
-
 pub(super) struct ProbedStream {
     pub(super) format: Box<dyn FormatReader>,
     pub(super) decoder: Box<dyn Decoder>,
@@ -76,14 +52,14 @@ pub(super) struct ProbedStream {
     pub(super) opus_trim: Option<OpusTrimInfo>,
 }
 
-fn build_hint(bytes: &[u8], hint_ext: Option<&str>, detected: Option<AudioFormat>) -> Hint {
+fn build_hint(head_magic: &[u8], hint_ext: Option<&str>, detected: Option<AudioFormat>) -> Hint {
     let mut hint = Hint::new();
     // Prefer unambiguous binary container magic so misnamed assets still probe cleanly.
     let magic_ext = match detected {
         Some(AudioFormat::OggVorbis) => Some("ogg"),
         Some(AudioFormat::OggOpus) => Some("opus"),
         Some(AudioFormat::Flac) => {
-            if bytes.starts_with(b"OggS") {
+            if head_magic.starts_with(b"OggS") {
                 Some("ogg")
             } else {
                 Some("flac")
@@ -106,19 +82,24 @@ fn build_hint(bytes: &[u8], hint_ext: Option<&str>, detected: Option<AudioFormat
     hint
 }
 
-pub(super) fn probe_arc_stream(
-    data: Arc<[u8]>,
+pub(super) fn probe_byte_source(
+    source: Arc<dyn AudioByteSource>,
     hint_ext: Option<&str>,
     detected: Option<AudioFormat>,
 ) -> Result<ProbedStream, MediaError> {
-    let hint = build_hint(&data, hint_ext, detected);
+    let mut magic = [0u8; 16];
+    let magic_len = read_some_at(source.as_ref(), 0, &mut magic)
+        .map_err(|err| MediaError::AudioDecode(err.to_string()))?;
+    let hint = build_hint(&magic[..magic_len], hint_ext, detected);
     let ogg_opus_end = if detected == Some(AudioFormat::OggOpus) {
-        parse_ogg_opus_end_granule(&data)
+        parse_ogg_opus_end_granule_from_source(source.as_ref())
     } else {
         None
     };
-    let source = ArcBytesSource(Cursor::new(Arc::clone(&data)));
-    let mss = MediaSourceStream::new(Box::new(source), Default::default());
+    let mss = MediaSourceStream::new(
+        Box::new(ByteSourceMediaStream::new(Arc::clone(&source))),
+        Default::default(),
+    );
 
     let mut probed = match symphonia::default::get_probe().format(
         &hint,
@@ -129,16 +110,15 @@ pub(super) fn probe_arc_stream(
         Ok(probed) => probed,
         Err(first_err) => {
             // Many legacy Windows / WOLF WAV encoders write an undersized top-level RIFF chunk
-            // size (e.g. `file_len - 16` instead of `file_len - 8`, omitting the 8-byte `data`
-            // chunk header) or an oversized trailing chunk size. DirectSound/DXLib tolerate this,
-            // while Symphonia rejects it (`riff: chunk length exceeds parent (list) chunk length`).
-            // Repair RIFF chunk sizes strictly on probe failure so valid WAVs stay zero-copy.
+            // size or an oversized trailing chunk size. Patch only the 4-byte headers via a
+            // zero-copy overlay so valid and malformed WAVs both stream without copying PCM.
             if detected == Some(AudioFormat::Wav)
-                && let Some(repaired) = repair_riff_wav_sizes(&data)
+                && let Some(repaired) = repair_riff_wav_source(source)
             {
-                let repaired_src = ArcBytesSource(Cursor::new(Arc::from(repaired)));
-                let repaired_mss =
-                    MediaSourceStream::new(Box::new(repaired_src), Default::default());
+                let repaired_mss = MediaSourceStream::new(
+                    Box::new(ByteSourceMediaStream::new(repaired)),
+                    Default::default(),
+                );
                 symphonia::default::get_probe()
                     .format(
                         &hint,
@@ -356,7 +336,7 @@ pub fn decode_audio_with_limits(
         None
     };
 
-    let mut probed = probe_arc_stream(Arc::from(bytes), hint_ext, detected)?;
+    let mut probed = probe_byte_source(Arc::new(bytes.to_vec()), hint_ext, detected)?;
     let opus_trim = probed.opus_trim;
     let mut opus_raw_cursor = probed.codec_params.start_ts;
     let mut sample_rate = probed.codec_params.sample_rate;
@@ -470,39 +450,4 @@ pub fn decode_audio_with_limits(
         finalize_loop_tags(probed.loop_tags, wav_smpl_loop);
 
     AudioClip::new(rate, stereo_samples, loop_start_frames, loop_length_frames)
-}
-
-/// Repairs undersized top-level `RIFF` size headers or oversized trailing child chunk sizes
-/// in legacy Windows WAV files so `symphonia-format-riff` can probe them without rejecting
-/// `chunk length exceeds parent (list) chunk length`.
-fn repair_riff_wav_sizes(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
-    }
-    let actual_riff_size = u32::try_from(bytes.len() - 8).ok()?;
-    let declared_riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let mut out = bytes.to_vec();
-    let mut changed = false;
-    if declared_riff_size != actual_riff_size {
-        out[4..8].copy_from_slice(&actual_riff_size.to_le_bytes());
-        changed = true;
-    }
-    let mut off = 12usize;
-    while off + 8 <= out.len() {
-        let sz =
-            u32::from_le_bytes([out[off + 4], out[off + 5], out[off + 6], out[off + 7]]) as usize;
-        let max_payload = out.len() - (off + 8);
-        if sz > max_payload {
-            let clamped = u32::try_from(max_payload).ok()?;
-            out[off + 4..off + 8].copy_from_slice(&clamped.to_le_bytes());
-            changed = true;
-            break;
-        }
-        let step = 8usize.saturating_add(sz).saturating_add(sz & 1);
-        if step == 0 {
-            break;
-        }
-        off = off.saturating_add(step);
-    }
-    changed.then_some(out)
 }

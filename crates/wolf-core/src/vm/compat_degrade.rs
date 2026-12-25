@@ -1,47 +1,111 @@
-//! Structured Compat-mode error classification for non-fatal VM opcode degradation (`#104`).
+//! Structured Compat-mode error classification and risk grading for non-fatal VM opcode
+//! degradation (`#104`).
 //!
 //! Native WOLF RPG Editor (`Game.exe` / Browser Woditor) tolerates malformed command arguments,
 //! out-of-range camera/transfer/picture parameters, and missing runtime resources by skipping
 //! the offending command instead of aborting the entire game session. In [`ExecutionMode::Compat`],
 //! [`classify_compat_opcode_error`] maps recoverable opcode errors into structured warning
-//! diagnostics while keeping [`ExecutionMode::Strict`] and engine safety caps fatal.
+//! diagnostics classified by [`CompatDegradeRisk`]:
+//! - [`CompatDegradeRisk::Cosmetic`]: visual/audio/formatting degradation unlikely to break progression
+//! - [`CompatDegradeRisk::AssetMissing`]: missing graphic/audio/external asset lookup
+//! - [`CompatDegradeRisk::LogicHazard`]: control-flow, variable/DB, scene/actor, or save degradation
+//!   that could cause downstream soft-locks — surfaced directly in [`crate::stuck::StuckDetector`]'s
+//!   `recent_events` ring buffer.
 
 use super::VmError;
 use crate::audio::AudioError;
+use crate::host::HostError;
 use crate::picture::PictureError;
 use crate::save::SaveError;
 use crate::scene::SceneError;
+use crate::world::WorldError;
+
+/// Progression risk tier assigned to a Compat-mode VM degradation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CompatDegradeRisk {
+    /// Visual, audio, or optional external extension degradation unlikely to affect game logic.
+    Cosmetic,
+    /// Missing image/audio/media asset reference.
+    AssetMissing,
+    /// Control-flow, variable/DB, scene/transfer, or save degradation that may trigger soft-locks.
+    LogicHazard,
+}
+
+/// Classified Compat-mode opcode degradation entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CompatDegradation {
+    pub(super) code: String,
+    pub(super) message: String,
+    pub(super) risk: CompatDegradeRisk,
+}
+
+/// Classifies a direct [`super::Vm::handle_fault`] diagnostic code into a [`CompatDegradeRisk`].
+pub(super) fn classify_fault_risk(code: &str) -> CompatDegradeRisk {
+    match code {
+        "OPTIONAL_EXTERNAL_OPCODE"
+        | "UNSUPPORTED_290_SUBMODE"
+        | "UNSUPPORTED_MAP_EFFECT_MODE"
+        | "UNSUPPORTED_PARTY_MODE"
+        | "UNSUPPORTED_ROUTE_OPCODE" => CompatDegradeRisk::Cosmetic,
+        "MISSING_PICTURE_ASSET" | "MISSING_AUDIO_ASSET" => CompatDegradeRisk::AssetMissing,
+        _ => CompatDegradeRisk::LogicHazard,
+    }
+}
 
 /// Classifies an opcode-level [`VmError`] for [`crate::host::ExecutionMode::Compat`] degradation.
 ///
-/// Returns `Some((diagnostic_code, message))` for recoverable script/content errors so the VM
-/// emits a deduplicated warning diagnostic and advances past the offending instruction.
+/// Returns `Some(CompatDegradation)` for recoverable script/content errors so the VM emits a
+/// deduplicated warning diagnostic, records [`CompatDegradeRisk::LogicHazard`] items into the
+/// stuck-detector recent-events ring buffer, and advances past the offending instruction.
 /// Returns `None` for hard VM safety caps (`CallDepthExceeded`, `LoopDepthExceeded`,
 /// `FiberLimitExceeded`) that must always abort runaway execution.
-pub(super) fn classify_compat_opcode_error(opcode: u32, err: &VmError) -> Option<(String, String)> {
+pub(super) fn classify_compat_opcode_error(
+    opcode: u32,
+    err: &VmError,
+) -> Option<CompatDegradation> {
     match err {
         VmError::CallDepthExceeded(_)
         | VmError::LoopDepthExceeded(_)
         | VmError::FiberLimitExceeded(_) => None,
-        VmError::StrictFault { code, message, .. } => Some((code.clone(), message.clone())),
-        VmError::MissingProgram(prog) => Some((
-            "MISSING_PROGRAM".to_owned(),
-            format!("op={opcode}: target program {prog:?} not found"),
-        )),
-        VmError::MissingCommonEvent(target) => Some((
-            "MISSING_COMMON_EVENT".to_owned(),
-            format!("op={opcode}: target common event {target:?} not found"),
-        )),
+        VmError::StrictFault { code, message, .. } => Some(CompatDegradation {
+            code: code.clone(),
+            message: message.clone(),
+            risk: classify_fault_risk(code),
+        }),
+        VmError::MissingProgram(prog) => Some(CompatDegradation {
+            code: "MISSING_PROGRAM".to_owned(),
+            message: format!("op={opcode}: target program {prog:?} not found"),
+            risk: CompatDegradeRisk::LogicHazard,
+        }),
+        VmError::MissingCommonEvent(target) => Some(CompatDegradation {
+            code: "MISSING_COMMON_EVENT".to_owned(),
+            message: format!("op={opcode}: target common event {target:?} not found"),
+            risk: CompatDegradeRisk::LogicHazard,
+        }),
         VmError::Picture(perr) => {
-            let code = match perr {
-                PictureError::InvalidArgs(_) => "INVALID_PICTURE_ARGS",
-                PictureError::Unsupported(_) => "UNSUPPORTED_PICTURE_COMMAND",
-                PictureError::LimitExceeded(_) => "PICTURE_LIMIT_EXCEEDED",
-                PictureError::Overflow(_) => "PICTURE_OVERFLOW",
-                PictureError::InvalidState(_) => "INVALID_PICTURE_STATE",
-                PictureError::AssetLookup(_) => "MISSING_PICTURE_ASSET",
+            let (code, risk) = match perr {
+                PictureError::AssetLookup(_) => {
+                    ("MISSING_PICTURE_ASSET", CompatDegradeRisk::AssetMissing)
+                }
+                PictureError::InvalidArgs(_) => {
+                    ("INVALID_PICTURE_ARGS", CompatDegradeRisk::Cosmetic)
+                }
+                PictureError::Unsupported(_) => {
+                    ("UNSUPPORTED_PICTURE_COMMAND", CompatDegradeRisk::Cosmetic)
+                }
+                PictureError::LimitExceeded(_) => {
+                    ("PICTURE_LIMIT_EXCEEDED", CompatDegradeRisk::Cosmetic)
+                }
+                PictureError::Overflow(_) => ("PICTURE_OVERFLOW", CompatDegradeRisk::Cosmetic),
+                PictureError::InvalidState(_) => {
+                    ("INVALID_PICTURE_STATE", CompatDegradeRisk::Cosmetic)
+                }
             };
-            Some((code.to_owned(), format!("op={opcode}: {perr}")))
+            Some(CompatDegradation {
+                code: code.to_owned(),
+                message: format!("op={opcode}: {perr}"),
+                risk,
+            })
         }
         VmError::Scene(serr) => {
             let code = match serr {
@@ -52,7 +116,11 @@ pub(super) fn classify_compat_opcode_error(opcode: u32, err: &VmError) -> Option
                 SceneError::World(_) => "SCENE_WORLD_DEGRADED",
                 _ => "SCENE_COMPAT_DEGRADED",
             };
-            Some((code.to_owned(), format!("op={opcode}: {serr}")))
+            Some(CompatDegradation {
+                code: code.to_owned(),
+                message: format!("op={opcode}: {serr}"),
+                risk: CompatDegradeRisk::LogicHazard,
+            })
         }
         VmError::Audio(aerr) => {
             let code = match aerr {
@@ -61,7 +129,11 @@ pub(super) fn classify_compat_opcode_error(opcode: u32, err: &VmError) -> Option
                 AudioError::LimitExceeded(_) => "AUDIO_LIMIT_EXCEEDED",
                 _ => "AUDIO_COMPAT_DEGRADED",
             };
-            Some((code.to_owned(), format!("op={opcode}: {aerr}")))
+            Some(CompatDegradation {
+                code: code.to_owned(),
+                message: format!("op={opcode}: {aerr}"),
+                risk: CompatDegradeRisk::Cosmetic,
+            })
         }
         VmError::Save(serr) => {
             let code = match serr {
@@ -72,19 +144,32 @@ pub(super) fn classify_compat_opcode_error(opcode: u32, err: &VmError) -> Option
                 SaveError::MissingSaveStore => "MISSING_SAVE_STORE",
                 _ => "SAVE_COMPAT_DEGRADED",
             };
-            Some((code.to_owned(), format!("op={opcode}: {serr}")))
+            Some(CompatDegradation {
+                code: code.to_owned(),
+                message: format!("op={opcode}: {serr}"),
+                risk: CompatDegradeRisk::LogicHazard,
+            })
         }
-        VmError::RichText(rerr) => Some((
-            "RICH_TEXT_COMPAT_DEGRADED".to_owned(),
-            format!("op={opcode}: {rerr}"),
-        )),
-        VmError::World(werr) => Some((
-            "WORLD_COMPAT_DEGRADED".to_owned(),
-            format!("op={opcode}: {werr}"),
-        )),
-        VmError::Arithmetic(aerr) => Some((
-            "ARITHMETIC_COMPAT_DEGRADED".to_owned(),
-            format!("op={opcode}: {aerr}"),
-        )),
+        VmError::RichText(rerr) => Some(CompatDegradation {
+            code: "RICH_TEXT_COMPAT_DEGRADED".to_owned(),
+            message: format!("op={opcode}: {rerr}"),
+            risk: CompatDegradeRisk::Cosmetic,
+        }),
+        VmError::World(werr) => {
+            let risk = match werr {
+                WorldError::Host(HostError::NotFound(_)) => CompatDegradeRisk::AssetMissing,
+                _ => CompatDegradeRisk::LogicHazard,
+            };
+            Some(CompatDegradation {
+                code: "WORLD_COMPAT_DEGRADED".to_owned(),
+                message: format!("op={opcode}: {werr}"),
+                risk,
+            })
+        }
+        VmError::Arithmetic(aerr) => Some(CompatDegradation {
+            code: "ARITHMETIC_COMPAT_DEGRADED".to_owned(),
+            message: format!("op={opcode}: {aerr}"),
+            risk: CompatDegradeRisk::LogicHazard,
+        }),
     }
 }

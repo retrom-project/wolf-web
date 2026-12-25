@@ -972,3 +972,216 @@ fn late_fallback_font_registration_relayouts_live_dynamic_text_pictures() {
         "relayout must preserve finished reveal state"
     );
 }
+
+#[test]
+fn streaming_bgm_reads_from_vfs_source_without_full_materialization_or_encoded_cache_bloat() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use wolf_core::host::AssetHost;
+    use wolf_vfs::RandomAccessSource;
+
+    struct CountingVfsSource {
+        data: Vec<u8>,
+        bytes_read: AtomicU64,
+    }
+    impl RandomAccessSource for CountingVfsSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> wolf_vfs::Result<usize> {
+            let Ok(start) = usize::try_from(offset) else {
+                return Ok(0);
+            };
+            if start >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - start).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    // 1.5 MiB WAV BGM (larger than 1 MiB SE cache ceiling).
+    let bgm_wav = make_mono_8bit_wav_bytes(22_050, 1_500_000);
+    let total_len = bgm_wav.len() as u64;
+    let spy = Arc::new(CountingVfsSource {
+        data: bgm_wav,
+        bytes_read: AtomicU64::new(0),
+    });
+
+    let mut bridge = WebHostBridge::new("scope:streaming-bgm-io", 44_100).unwrap();
+    bridge
+        .mount_sources(
+            vec![
+                ("Game.ini".into(), Arc::new(MemorySource::new(b"".to_vec()))),
+                ("BGM/large_theme.wav".into(), spy.clone()),
+            ],
+            &[],
+        )
+        .unwrap();
+
+    // Streaming BGM via StartVoice must NOT materialize the full file or populate encoded_audio_cache.
+    bridge
+        .apply_audio_command(&AudioCommand::StartVoice {
+            voice_id: 42,
+            bus: AudioBus::Bgm,
+            path: "BGM/large_theme.wav".into(),
+            gain: 256,
+            pan: 0,
+            pitch: 100,
+            seek_ms: 0,
+            loop_start_ms: 0,
+            looping: true,
+        })
+        .unwrap();
+    assert_eq!(bridge.encoded_audio_cache_bytes(), 0);
+    assert_eq!(bridge.se_pcm_cache_bytes(), 0);
+    assert_eq!(bridge.mixer().streaming_voice_count(), 1);
+    let bytes_after_start = spy.bytes_read.load(Ordering::Relaxed);
+    assert!(
+        bytes_after_start < total_len / 4,
+        "streaming BGM must not read full 1.5 MiB track at open (read {bytes_after_start}/{total_len})"
+    );
+
+    let mut pcm = vec![0.0f32; 512 * 2];
+    bridge.render_audio_f32(&mut pcm);
+    assert!(pcm.iter().any(|&s| s.abs() > 0.05));
+
+    // audio_duration_ms also streams via open_vfs_source without reading the full WAV payload.
+    spy.bytes_read.store(0, Ordering::Relaxed);
+    let dur = bridge
+        .assets
+        .audio_duration_ms("BGM/large_theme.wav")
+        .unwrap()
+        .expect("wav duration");
+    assert!((dur as i64 - 68_027).abs() <= 50, "dur={dur}");
+    assert!(spy.bytes_read.load(Ordering::Relaxed) < total_len / 4);
+}
+
+#[test]
+fn preload_wolfx_audio_decrypts_before_caching_and_plays_cleanly() {
+    use wolf_vfs::wolfx::{
+        DEFAULT_WOLFX_DATA_OFFSET, WOLFX_MAGIC, fnv1_32, generate_base_lcg_blob,
+        generate_static_blob,
+    };
+
+    // Build a genuine WOLFX-wrapped short WAV asset (<= 1 MiB preload threshold).
+    let plain_wav = make_mono_8bit_wav_bytes(22_050, 4_096);
+    let static_blob = generate_static_blob(&[]);
+    let salt_byte = 0x3Au8;
+    let seed = fnv1_32(&static_blob) ^ u32::from(salt_byte);
+    let seq = generate_base_lcg_blob(seed, &static_blob);
+    let a = [0x11u8, 0x22, 0x33];
+    let b = [0x44u8, 0x55];
+    let ds = [b[0], b[1], a[0] ^ 0x81, a[1] ^ 0x81, a[2] ^ 0xC5];
+    let ds5 = ds[1] ^ ds[4] ^ 0xC5;
+    let mut blob = [0u8; 256];
+    for j in 0..256usize {
+        blob[j] = seq[j] ^ a[j % 3] ^ b[j & 1];
+    }
+
+    let mut wolfx = vec![0u8; DEFAULT_WOLFX_DATA_OFFSET + plain_wav.len()];
+    wolfx[..5].copy_from_slice(WOLFX_MAGIC);
+    wolfx[8] = salt_byte;
+    for k in 0..5 {
+        wolfx[10 + k] = ds[k] ^ seq[k];
+    }
+    wolfx[15] = ds5 ^ seq[5];
+    for (i, &byte) in plain_wav.iter().enumerate() {
+        let idx = DEFAULT_WOLFX_DATA_OFFSET + i;
+        wolfx[idx] = byte ^ blob[(idx - 10) & 0xFF];
+    }
+
+    let mut bridge = WebHostBridge::new("scope:wolfx-audio-preload", 44_100).unwrap();
+    bridge
+        .mount_sources(
+            vec![
+                ("Game.ini".into(), Arc::new(MemorySource::new(b"".to_vec()))),
+                (
+                    "BGM/secret.wav.wolfx".into(),
+                    Arc::new(MemorySource::new(wolfx)),
+                ),
+            ],
+            &[],
+        )
+        .unwrap();
+
+    // Preload MUST decrypt WOLFX before caching into `encoded_audio_cache`.
+    bridge
+        .apply_audio_command(&AudioCommand::Preload {
+            path: "BGM/secret.wav.wolfx".into(),
+        })
+        .unwrap();
+    assert_eq!(bridge.encoded_audio_cache_bytes(), plain_wav.len());
+
+    // Subsequent StartVoice hits cached decrypted plaintext and renders non-zero PCM.
+    bridge
+        .apply_audio_command(&AudioCommand::StartVoice {
+            voice_id: 7,
+            bus: AudioBus::Bgm,
+            path: "BGM/secret.wav.wolfx".into(),
+            gain: 256,
+            pan: 0,
+            pitch: 100,
+            seek_ms: 0,
+            loop_start_ms: 0,
+            looping: true,
+        })
+        .unwrap();
+    let mut pcm = vec![0.0f32; 512 * 2];
+    bridge.render_audio_f32(&mut pcm);
+    assert!(
+        pcm.iter().any(|&s| s.abs() > 0.05),
+        "preloaded WOLFX BGM must produce audible PCM"
+    );
+}
+
+#[test]
+fn host_bridge_software_render_reuses_framebuffer_allocation_across_frames() {
+    let mut bridge = WebHostBridge::new("scope:bridge-sw-reuse", 44_100).unwrap();
+
+    let mk_scene = |tint_r: i16| {
+        let mut scene = RenderScene::new(32, 24);
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(1),
+            texture: TextureRef::SolidWhite,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 24.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [tint_r, -255, -255],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        scene
+    };
+
+    bridge.render_scene(mk_scene(0)).unwrap();
+    assert_eq!(bridge.screen_pixel_rgb(4, 4), Some([255, 0, 0]));
+    let ptr1 = bridge
+        .renderer()
+        .last_software_surface()
+        .expect("frame 1 surface")
+        .rgba
+        .as_ptr();
+
+    // Frame 2 must release `assets.last_pixel_surface` before software rendering so
+    // `SoftwareTarget` reuses the exact same RGBA heap buffer in place!
+    bridge.render_scene(mk_scene(-128)).unwrap();
+    assert_eq!(bridge.screen_pixel_rgb(4, 4), Some([127, 0, 0]));
+    let ptr2 = bridge
+        .renderer()
+        .last_software_surface()
+        .expect("frame 2 surface")
+        .rgba
+        .as_ptr();
+    assert_eq!(
+        ptr1, ptr2,
+        "WebHostBridge software frame loop must reuse SoftwareSurface RGBA allocation in place"
+    );
+}

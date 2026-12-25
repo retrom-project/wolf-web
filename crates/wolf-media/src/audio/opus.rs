@@ -156,44 +156,34 @@ pub(super) fn ogg_page_crc32(page: &[u8]) -> u32 {
     crc
 }
 
-/// Extract the final valid Ogg page's granule position for the Opus BOS serial number.
-///
-/// Scans at most the trailing 65 KiB (the RFC 3533 maximum Ogg page size is 65,307 bytes)
-/// using CRC-32 verification, falling back to a full page walk for multi-stream tails.
-pub(super) fn parse_ogg_opus_end_granule(bytes: &[u8]) -> Option<u64> {
-    let first_payload = first_ogg_page_payload(bytes)?;
-    if !first_payload.starts_with(b"OpusHead") {
-        return None;
-    }
-    let bos_serial = u32::from_le_bytes(bytes[14..18].try_into().ok()?);
-
-    // Fast O(1) backward scan over the trailing 65,536 bytes.
-    let scan_start = bytes.len().saturating_sub(65_536);
+/// Scan a tail byte slice (at most 65 KiB) backwards for the final valid CRC-checked Ogg page
+/// belonging to `bos_serial` and return its granule position.
+pub(super) fn parse_ogg_opus_end_granule_tail(tail: &[u8], bos_serial: u32) -> Option<u64> {
     let mut best_granule: Option<u64> = None;
-    let mut pos = bytes.len().saturating_sub(27);
+    let mut pos = tail.len().saturating_sub(27);
     loop {
-        if pos + 27 <= bytes.len() && &bytes[pos..pos + 4] == b"OggS" && bytes[pos + 4] == 0 {
-            let serial = u32::from_le_bytes(bytes[pos + 14..pos + 18].try_into().ok()?);
+        if pos + 27 <= tail.len() && &tail[pos..pos + 4] == b"OggS" && tail[pos + 4] == 0 {
+            let serial = u32::from_le_bytes(tail[pos + 14..pos + 18].try_into().ok()?);
             if serial == bos_serial {
-                let n_segs = usize::from(bytes[pos + 26]);
+                let n_segs = usize::from(tail[pos + 26]);
                 let header_len = 27 + n_segs;
-                if pos + header_len <= bytes.len() {
-                    let body_len: usize = bytes[pos + 27..pos + header_len]
+                if pos + header_len <= tail.len() {
+                    let body_len: usize = tail[pos + 27..pos + header_len]
                         .iter()
                         .map(|&b| usize::from(b))
                         .sum();
                     if let Some(page_end) = pos
                         .checked_add(header_len)
                         .and_then(|v| v.checked_add(body_len))
-                        && page_end <= bytes.len()
+                        && page_end <= tail.len()
                     {
                         let stored_crc =
-                            u32::from_le_bytes(bytes[pos + 22..pos + 26].try_into().ok()?);
-                        if ogg_page_crc32(&bytes[pos..page_end]) == stored_crc {
+                            u32::from_le_bytes(tail[pos + 22..pos + 26].try_into().ok()?);
+                        if ogg_page_crc32(&tail[pos..page_end]) == stored_crc {
                             let granule =
-                                u64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().ok()?);
+                                u64::from_le_bytes(tail[pos + 6..pos + 14].try_into().ok()?);
                             if granule != u64::MAX && granule > 0 {
-                                let is_eos = (bytes[pos + 5] & 0x04) != 0;
+                                let is_eos = (tail[pos + 5] & 0x04) != 0;
                                 if is_eos {
                                     return Some(granule);
                                 }
@@ -205,13 +195,30 @@ pub(super) fn parse_ogg_opus_end_granule(bytes: &[u8]) -> Option<u64> {
                 }
             }
         }
-        if pos <= scan_start {
+        if pos == 0 {
             break;
         }
         pos -= 1;
     }
-    if best_granule.is_some() {
-        return best_granule;
+    best_granule
+}
+
+/// Extract the final valid Ogg page's granule position for the Opus BOS serial number.
+///
+/// Scans at most the trailing 65 KiB (the RFC 3533 maximum Ogg page size is 65,307 bytes)
+/// using CRC-32 verification, falling back to a full page walk for multi-stream tails.
+#[allow(dead_code)]
+pub(super) fn parse_ogg_opus_end_granule(bytes: &[u8]) -> Option<u64> {
+    let first_payload = first_ogg_page_payload(bytes)?;
+    if !first_payload.starts_with(b"OpusHead") {
+        return None;
+    }
+    let bos_serial = u32::from_le_bytes(bytes[14..18].try_into().ok()?);
+
+    // Fast O(1) backward scan over the trailing 65,536 bytes.
+    let scan_start = bytes.len().saturating_sub(65_536);
+    if let Some(best_granule) = parse_ogg_opus_end_granule_tail(&bytes[scan_start..], bos_serial) {
+        return Some(best_granule);
     }
 
     // Fallback sequential Ogg page walk when the stream has large trailing non-Opus pages.

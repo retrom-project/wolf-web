@@ -12,11 +12,14 @@ use crate::MediaError;
 
 use super::decode::{
     append_interleaved_stereo, compute_total_frames_hint, copy_decoded_interleaved,
-    probe_arc_stream,
+    probe_byte_source,
 };
-use super::format::{AudioFormat, detect_audio_format, frames_to_duration_ms};
-use super::loop_tags::{finalize_loop_tags, parse_wav_smpl_loop, scan_metadata};
+use super::format::{AudioFormat, frames_to_duration_ms};
+use super::loop_tags::{finalize_loop_tags, scan_metadata};
 use super::opus::{OpusTrimInfo, trim_opus_interleaved};
+use super::source::{
+    AudioByteSource, detect_audio_format_from_source, parse_wav_smpl_loop_from_source,
+};
 use super::{AudioDecodeLimits, validate_sample_rate};
 
 /// Threshold of consumed leading frames before compacting an [`AudioStream`]'s sliding PCM window.
@@ -31,7 +34,16 @@ const STREAM_SEEK_PRIMING_FRAMES: u64 = 4096;
 /// after validating the first decodable audio packet, and falls back to bounded packet counting
 /// for headerless or VBR elementary streams (MP3, raw ADTS AAC, or FLAC with unknown sample count).
 pub fn audio_duration_ms(bytes: &[u8], hint_ext: Option<&str>) -> Result<u32, MediaError> {
-    let mut stream = AudioStream::open(Arc::from(bytes), hint_ext, AudioDecodeLimits::default())?;
+    audio_duration_ms_from_source(Arc::new(bytes.to_vec()), hint_ext)
+}
+
+/// Compute audio duration in whole milliseconds from a streaming [`AudioByteSource`] without
+/// loading the entire encoded track into RAM.
+pub fn audio_duration_ms_from_source(
+    source: Arc<dyn AudioByteSource>,
+    hint_ext: Option<&str>,
+) -> Result<u32, MediaError> {
+    let mut stream = AudioStream::open_source(source, hint_ext, AudioDecodeLimits::default())?;
     if stream.has_exact_header_duration()
         && let Some(total_frames) = stream.total_frames_hint()
     {
@@ -50,11 +62,11 @@ pub fn audio_duration_ms(bytes: &[u8], hint_ext: Option<&str>) -> Result<u32, Me
 
 /// Streaming chunked stereo `f32` audio decoder backed by `symphonia` (+ pure-Rust `rusty-opus`).
 ///
-/// Retains only the compressed audio payload (`Arc<[u8]>`) and a small sliding PCM
-/// window (~64 KiB) instead of expanding multi-minute OGG/Opus/FLAC/M4A/MP3/WAV tracks
-/// into full-track PCM, while supporting sample-accurate primed seeking and loop-point wrapping.
+/// Retains only a reopenable [`Arc<dyn AudioByteSource>`] and a small sliding PCM
+/// window (~64 KiB) instead of materializing full compressed tracks or full-track PCM,
+/// while supporting sample-accurate primed seeking and loop-point wrapping.
 pub struct AudioStream {
-    data: Arc<[u8]>,
+    source: Arc<dyn AudioByteSource>,
     hint_ext: Option<String>,
     detected: Option<AudioFormat>,
     limits: AudioDecodeLimits,
@@ -84,7 +96,7 @@ impl std::fmt::Debug for AudioStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioStream")
             .field("format", &self.detected)
-            .field("compressed_bytes", &self.data.len())
+            .field("compressed_bytes", &self.source.len())
             .field("sample_rate", &self.sample_rate)
             .field("loop_start_frames", &self.loop_start_frames)
             .field("loop_length_frames", &self.loop_length_frames)
@@ -98,35 +110,47 @@ impl std::fmt::Debug for AudioStream {
 impl AudioStream {
     /// Open a streaming decoder over shared compressed audio bytes (OGG Vorbis, Ogg Opus,
     /// FLAC, M4A/MP4, ADTS AAC, MP3, or WAV).
-    ///
-    /// Decodes only the first non-empty packet to validate sample rate and extract
-    /// Vorbis / FLAC / `OpusTags` / MP4 `LOOPSTART`/`LOOPLENGTH`/`LOOPEND` comments and
-    /// WAV `smpl` markers.
     pub fn open(
         bytes: Arc<[u8]>,
         hint_ext: Option<&str>,
         limits: AudioDecodeLimits,
     ) -> Result<Self, MediaError> {
-        if bytes.len() > limits.max_input_bytes {
+        Self::open_source(Arc::new(bytes), hint_ext, limits)
+    }
+
+    /// Open a streaming decoder over a reopenable random-access [`AudioByteSource`] without
+    /// materializing the full encoded track in memory.
+    ///
+    /// Decodes only the first non-empty packet to validate sample rate and extract
+    /// Vorbis / FLAC / `OpusTags` / MP4 `LOOPSTART`/`LOOPLENGTH`/`LOOPEND` comments and
+    /// WAV `smpl` markers.
+    pub fn open_source(
+        source: Arc<dyn AudioByteSource>,
+        hint_ext: Option<&str>,
+        limits: AudioDecodeLimits,
+    ) -> Result<Self, MediaError> {
+        let source_len = source.len();
+        if source_len > limits.max_input_bytes as u64 {
             return Err(MediaError::InputTooLarge {
-                actual: bytes.len(),
+                actual: usize::try_from(source_len).unwrap_or(usize::MAX),
                 limit: limits.max_input_bytes,
             });
         }
-        if bytes.is_empty() {
+        if source_len == 0 {
             return Err(MediaError::UnsupportedAudioFormat);
         }
-        let detected = detect_audio_format(&bytes);
+        let detected = detect_audio_format_from_source(source.as_ref())
+            .map_err(|err| MediaError::AudioDecode(err.to_string()))?;
         if detected == Some(AudioFormat::Midi) {
             return Err(MediaError::MidiRequiresSynth);
         }
         let wav_smpl_loop = if detected == Some(AudioFormat::Wav) {
-            parse_wav_smpl_loop(&bytes)
+            parse_wav_smpl_loop_from_source(source.as_ref())
         } else {
             None
         };
 
-        let mut probed = probe_arc_stream(Arc::clone(&bytes), hint_ext, detected)?;
+        let mut probed = probe_byte_source(Arc::clone(&source), hint_ext, detected)?;
         let opus_trim = probed.opus_trim;
         let mut opus_raw_cursor = probed.codec_params.start_ts;
         let mut sample_rate = probed.codec_params.sample_rate;
@@ -232,7 +256,7 @@ impl AudioStream {
         let first_frame = [window[0], window[1]];
 
         Ok(Self {
-            data: bytes,
+            source,
             hint_ext: hint_ext.map(str::to_owned),
             detected,
             limits,
@@ -287,10 +311,10 @@ impl AudioStream {
         self.detected
     }
 
-    /// Size of the compressed audio payload retained by this stream in bytes.
+    /// Logical length of the underlying encoded audio source in bytes.
     #[inline]
     pub fn compressed_len(&self) -> usize {
-        self.data.len()
+        usize::try_from(self.source.len()).unwrap_or(usize::MAX)
     }
 
     /// Optional loop start frame parsed from Vorbis comments or WAV `smpl`.
@@ -539,8 +563,8 @@ impl AudioStream {
     }
 
     fn reopen_at_start(&mut self) -> Result<(), MediaError> {
-        let probed = probe_arc_stream(
-            Arc::clone(&self.data),
+        let probed = probe_byte_source(
+            Arc::clone(&self.source),
             self.hint_ext.as_deref(),
             self.detected,
         )?;

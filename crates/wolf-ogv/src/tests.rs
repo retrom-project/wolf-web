@@ -202,3 +202,102 @@ fn yuv_to_rgba_supports_negative_stride_and_crop() {
     assert_eq!(&out[0..4], &[255, 255, 255, 255]);
     assert_eq!(&out[8..12], &[0, 0, 0, 255]);
 }
+
+#[test]
+fn reserved_pixel_format_is_rejected_defensively() {
+    let y_plane = ImgPlane {
+        width: 4,
+        height: 2,
+        stride: 4,
+        data: vec![128; 8],
+        data_offset: 0,
+    };
+    let planes = [y_plane.as_ref(), y_plane.as_ref(), y_plane.as_ref()];
+    let mut out = vec![0u8; 4 * 2 * 4];
+    let err = yuv::ycbcr_to_rgba(
+        &planes,
+        PixelFmt::Reserved,
+        Colorspace::Unspecified,
+        yuv::FrameRect {
+            crop_x: 0,
+            crop_y: 0,
+            width: 4,
+            height: 2,
+        },
+        &mut out,
+    )
+    .expect_err("reserved pixel format must fail");
+    assert!(err.contains("reserved"));
+    assert_eq!(registry::pixel_fmt_to_abi_code(PixelFmt::Reserved), 0);
+    assert_eq!(registry::pixel_fmt_to_abi_code(PixelFmt::Pf420), 420);
+    assert_eq!(registry::pixel_fmt_to_abi_code(PixelFmt::Pf422), 422);
+    assert_eq!(registry::pixel_fmt_to_abi_code(PixelFmt::Pf444), 444);
+}
+
+#[test]
+fn registry_staging_buffers_are_oom_safe_and_anti_aba() {
+    let mut reg = registry::Registry::new();
+
+    // Zero-length and oversized allocations fail cleanly with handle 0 (no panic).
+    assert_eq!(reg.buf_alloc(0), 0);
+    assert!(!reg.last_error().is_empty());
+    assert_eq!(
+        reg.buf_alloc((registry::MAX_OGV_BUFFER_BYTES as u32) + 1),
+        0
+    );
+    assert!(reg.last_error().contains("invalid OGV buffer size"));
+
+    // Staging buffer IDs are monotonic and never reused (anti-ABA).
+    let b1 = reg.buf_alloc(16);
+    assert_eq!(b1, 1);
+    assert_eq!(reg.buf_slice(b1).map(<[u8]>::len), Some(16));
+    assert!(reg.buf_free(b1));
+    // Double-free and freeing invalid handle 0 are safe no-ops.
+    assert!(!reg.buf_free(b1));
+    assert!(!reg.buf_free(0));
+    assert!(reg.buf_slice(b1).is_none());
+
+    let b2 = reg.buf_alloc(16);
+    assert_eq!(b2, 2);
+    assert_ne!(b2, b1);
+    assert_eq!(reg.open_buf(b1), 0);
+}
+
+#[test]
+fn registry_players_clamp_audio_and_prevent_aba_reuse() {
+    let mut reg = registry::Registry::new();
+
+    let b1 = reg.buf_alloc(TINY_420_VORBIS_OGV.len() as u32);
+    reg.buf_slice_mut(b1)
+        .unwrap()
+        .copy_from_slice(TINY_420_VORBIS_OGV);
+
+    // Opening consumes staging buffer and produces monotonic player handle 1.
+    let h1 = reg.open_buf(b1);
+    assert_eq!(h1, 1);
+    assert!(reg.buf_slice(b1).is_none());
+    assert_eq!(reg.open_buf(b1), 0);
+
+    // Extreme max_frames is clamped and never overflows i32.
+    let decoded_frames = reg.decode_audio(h1, u32::MAX);
+    assert!(decoded_frames > 0);
+    assert!(decoded_frames <= registry::MAX_AUDIO_DECODE_FRAMES as i32);
+    assert_eq!(reg.seek_video_ms(h1, 200.0), 1);
+    assert_eq!(reg.seek_audio_ms(h1, 100.0), 0);
+
+    // Closing player handle 1 invalidates it and next open gets monotonic handle 2 (anti-ABA).
+    assert!(reg.close_player(h1));
+    assert!(!reg.close_player(h1));
+    assert_eq!(reg.decode_video_frame(h1, false), -1);
+    assert_eq!(reg.decode_audio(h1, 256), -1);
+    assert_eq!(reg.seek_video_ms(h1, 0.0), -1);
+    assert_eq!(reg.seek_audio_ms(h1, 0.0), -1);
+    assert_eq!(reg.pixel_format_code(h1), 0);
+
+    let b2 = reg.buf_alloc(TINY_444_OGV.len() as u32);
+    reg.buf_slice_mut(b2).unwrap().copy_from_slice(TINY_444_OGV);
+    let h2 = reg.open_buf(b2);
+    assert_eq!(h2, 2);
+    assert_eq!(reg.pixel_format_code(h2), 444);
+    assert_eq!(reg.pixel_format_code(h1), 0);
+}

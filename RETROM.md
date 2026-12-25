@@ -15,7 +15,7 @@ Authoritative repository metadata, ABI identifier, tag rules, and distribution a
 
 ## `wolf-host-v1` Browser ABI
 
-`wolf.mjs` exports `{ abi: "wolf-host-v1", create, mapStandardGamepad }` and registers `globalThis.retromWolf = Object.freeze({ abi, create })`. Both `wolf.mjs` and `wolf-worker.mjs` are self-contained ESM bundles with zero relative imports so `retrom-runtime` can load them from `blob:` URLs.
+`wolf.mjs` exports `{ abi: "wolf-host-v1", create, mapStandardGamepad }` and registers `globalThis.retromWolf = Object.freeze({ abi, create })`. In the source tree, `platform/web/wolf-worker.mjs` imports pure-ESM helpers under `platform/web/worker/` (`sab-content-io.mjs`, `audio-ring-pump.mjs`, `host-command-dispatch.mjs`, `asset-bootstrap.mjs`) for direct HTTP serving and unit testing; `scripts/build_retrom_candidate.py` deterministically inlines them (along with `dialogs.mjs`, `ogv-worker.mjs`, and `wolf_web.js`) so packaged `wolf.mjs` and `wolf-worker.mjs` in `wolf-web.tar.gz` remain self-contained ESM bundles with zero relative imports for `blob:` URL loading in `retrom-runtime`.
 
 - **Required `create(config)` fields**: `canvas`, `files: [{ path, sizeBytes }]`, `readFile(path, offset, length)`
 - **Asset URLs / lazy SoundFont**: `wasmURL` (`wolf_bg.wasm`), `workerURL` (`wolf-worker.mjs`), `fontURL` (`font.ttf`), `audioWorkletURL` (`audio-worklet.mjs`), plus optional lazy MIDI loader `loadSoundfont: () => Promise<Uint8Array>` (preferred in `retrom-runtime` for verified Content I/O) or `soundfontURL` (`soundfont.sf2`)

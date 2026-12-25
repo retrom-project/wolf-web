@@ -324,10 +324,57 @@ def bundle_wolf_mjs(out_path: Path) -> None:
     run("node", "--check", str(out_path))
 
 
+WORKER_HELPER_IMPORT_RE = re.compile(
+    r'^import\s*\{([^}]+)\}\s*from\s*"(\./worker/[a-z0-9_-]+\.mjs)";\s*$',
+    re.MULTILINE,
+)
+WORKER_EXPORT_DECL_RE = re.compile(
+    r"^export\s+((?:async\s+)?function|const|let|var|class)\b",
+    re.MULTILINE,
+)
+
+
+def _inline_worker_helper_imports(worker_src: str) -> str:
+    """Deterministically inline pure-ESM `./worker/*.mjs` imports into isolated IIFE bindings."""
+    inlined_count = 0
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal inlined_count
+        names = [part.strip() for part in match.group(1).split(",") if part.strip()]
+        rel_path = match.group(2)
+        if not names or any(not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", name) for name in names):
+            raise ValueError(f"WOLF_BUNDLE_INVALID_WORKER_IMPORT_NAMES: {match.group(0)}")
+        helper_path = ROOT / "platform/web" / rel_path.removeprefix("./")
+        if not helper_path.is_file():
+            raise ValueError(f"WOLF_BUNDLE_MISSING_WORKER_HELPER: {rel_path}")
+        run("node", "--check", str(helper_path))
+        helper_src = helper_path.read_text(encoding="utf-8")
+        if re.search(r"^\s*import\b", helper_src, re.MULTILINE):
+            raise ValueError(f"WOLF_BUNDLE_NESTED_WORKER_IMPORT: {rel_path}")
+        stripped = WORKER_EXPORT_DECL_RE.sub(r"\1", helper_src)
+        if re.search(r"^\s*(?:import|export)\b", stripped, re.MULTILINE):
+            raise ValueError(f"WOLF_BUNDLE_RESIDUAL_HELPER_SYNTAX: {rel_path}")
+        binding_list = ", ".join(names)
+        inlined_count += 1
+        return (
+            f"// Bundled helper: {rel_path}\n"
+            f"const {{{binding_list}}} = (() => {{\n"
+            f"{stripped.rstrip()}\n"
+            f"  return {{{binding_list}}};\n"
+            f"}})();"
+        )
+
+    result = WORKER_HELPER_IMPORT_RE.sub(repl, worker_src)
+    if inlined_count == 0:
+        raise ValueError("WOLF_BUNDLE_MISSING_WORKER_IMPORTS")
+    return result
+
+
 def bundle_wolf_worker_mjs(bindgen_js: Path, out_path: Path) -> None:
-    """Bundle wasm-bindgen's wolf_web.js directly into platform/web/wolf-worker.mjs (zero relative imports)."""
+    """Bundle wasm-bindgen's wolf_web.js and `./worker/*.mjs` helpers into `wolf-worker.mjs`."""
     glue_src = bindgen_js.read_text(encoding="utf-8")
     worker_src = (ROOT / "platform/web/wolf-worker.mjs").read_text(encoding="utf-8")
+    inlined_worker_src = _inline_worker_helper_imports(worker_src)
 
     if "export class WolfWebSession" not in glue_src or "export { initSync, __wbg_init as default };" not in glue_src:
         raise ValueError("WOLF_BINDGEN_GLUE_UNEXPECTED_EXPORTS")
@@ -350,10 +397,10 @@ def bundle_wolf_worker_mjs(bindgen_js: Path, out_path: Path) -> None:
         + "(() => {\n"
         + inlined_glue.rstrip()
         + "\n})();\n\n"
-        + worker_src
+        + inlined_worker_src
     )
-    if re.search(r"^\s*import\b", bundled, re.MULTILINE):
-        raise ValueError("WOLF_BUNDLE_CONTAINS_RESIDUAL_IMPORT: wolf-worker.mjs")
+    if re.search(r"^\s*(?:import|export)\b", bundled, re.MULTILINE):
+        raise ValueError("WOLF_BUNDLE_CONTAINS_RESIDUAL_MODULE_SYNTAX: wolf-worker.mjs")
     out_path.write_text(bundled, encoding="utf-8", newline="\n")
     run("node", "--check", str(out_path))
 

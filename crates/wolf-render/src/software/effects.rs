@@ -187,11 +187,15 @@ pub(super) fn apply_transition(
             let (mw, mh) = (mask.width, mask.height);
             let (cw, ch) = (captured.width, captured.height);
             for y in 0..th {
-                let my = (u64::from(y) * u64::from(mh) / u64::from(th)) as u32;
-                let cy = (u64::from(y) * u64::from(ch) / u64::from(th)) as u32;
+                let my = ((u64::from(y) * 2 + 1) * u64::from(mh) / (u64::from(th) * 2))
+                    .min(u64::from(mh - 1)) as u32;
+                let cy = ((u64::from(y) * 2 + 1) * u64::from(ch) / (u64::from(th) * 2))
+                    .min(u64::from(ch - 1)) as u32;
                 for x in 0..tw {
-                    let mx = (u64::from(x) * u64::from(mw) / u64::from(tw)) as u32;
-                    let cx = (u64::from(x) * u64::from(cw) / u64::from(tw)) as u32;
+                    let mx = ((u64::from(x) * 2 + 1) * u64::from(mw) / (u64::from(tw) * 2))
+                        .min(u64::from(mw - 1)) as u32;
+                    let cx = ((u64::from(x) * 2 + 1) * u64::from(cw) / (u64::from(tw) * 2))
+                        .min(u64::from(cw - 1)) as u32;
                     let mask_red = mask.pixel(mx, my)[0];
                     let alpha =
                         TransitionState::evaluate_mask_alpha(mask_red, transition.ink_offset);

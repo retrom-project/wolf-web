@@ -54,9 +54,9 @@ impl DiffTolerance {
     /// Tolerance for multi-stage combined pipelines where subpixel geometry edges feed into
     /// full-screen blur/HSB post-filters.
     const COMBINED_PIPELINE: Self = Self {
-        max_rmse: 2.0,
+        max_rmse: 1.25,
         lsb_tol: 3,
-        max_mismatch_ratio: 0.01,
+        max_mismatch_ratio: 0.005,
         max_channel_diff: None,
     };
 }
@@ -1147,8 +1147,9 @@ fn diff_combined_complex_compositing_pipeline() {
     let mut scene = RenderScene::new(96, 72);
     scene.scene_zoom = Some(SceneZoom {
         center: [48.0, 36.0],
-        scale_percent: 50.0,
+        scale_percent: 75.0,
     });
+    scene.map_blur_radius = 2;
     scene.map_hsb_filter = [20.0, 35.0, -10.0];
     scene.screen_tone = [-40, 10, 30, 0];
     scene.screen_flash = Some(ScreenFlash {
@@ -1196,7 +1197,7 @@ fn diff_combined_complex_compositing_pipeline() {
     conv.push(ConversionFilterOp::GaussianBlur { radius: 2 });
     scene.picture_conversion_filters.insert(20, conv);
 
-    // Map pass (zoomed 50%, map HSB; screen blur + HSB applied globally)
+    // Map pass (zoomed 75%, map blur + HSB; screen blur + HSB applied globally)
     scene.quads.push(plain_quad(
         RenderLayer::MapTilePriority0,
         tiles,
@@ -1274,6 +1275,158 @@ fn diff_combined_complex_compositing_pipeline() {
         "combined_complex_compositing_pipeline",
         &scene,
         DiffTolerance::COMBINED_PIPELINE,
+    );
+}
+
+#[test]
+fn diff_non_integer_zoom_blurred_letterbox_and_downscaled_picture_parity() {
+    let mut fx = TestFixture::new();
+    let tiles = fx.insert_image("p_tiles.png", 96, 72, make_checker_backdrop(96, 72));
+    let bg_tex = fx.insert_image(
+        "p_bg.png",
+        64,
+        48,
+        make_rgba(64, 48, |_, _| [20, 60, 180, 255]),
+    );
+    let red_map = fx.insert_image(
+        "p_red.png",
+        64,
+        48,
+        make_rgba(64, 48, |_, _| [240, 40, 40, 255]),
+    );
+    // High-frequency 2x2 checker CG (64x48) to distinguish bilinear vs nearest downscaling.
+    let hires_cg = fx.insert_image(
+        "p_hires_cg.png",
+        64,
+        48,
+        make_rgba(64, 48, |x, y| {
+            let v = if (x / 2 + y / 2) % 2 == 0 { 240 } else { 20 };
+            [v, 255 - v / 2, (x * 4) as u8, 255]
+        }),
+    );
+
+    // 1. Non-integer 75% nearest-neighbor map zoom (pixel-center sampling parity).
+    let mut z75 = RenderScene::new(96, 72);
+    z75.scene_zoom = Some(SceneZoom {
+        center: [48.0, 36.0],
+        scale_percent: 75.0,
+    });
+    z75.quads.push(plain_quad(
+        RenderLayer::MapTilePriority0,
+        tiles,
+        QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 96.0,
+            height: 72.0,
+        },
+    ));
+    let z75_surf = fx.verify_diff("map_zoom_75pct_nearest_center", &z75, DiffTolerance::STRICT);
+    assert_eq!(z75_surf.pixel(2, 2), [0, 0, 0, 255]);
+    assert_ne!(z75_surf.pixel(48, 36), [0, 0, 0, 255]);
+
+    // 2. map_blur_radius > 0 + map_hsb_filter + 50% zoom letterbox over non-black BackgroundPicture.
+    let mut blur_lb = RenderScene::new(64, 48);
+    blur_lb.scene_zoom = Some(SceneZoom {
+        center: [32.0, 24.0],
+        scale_percent: 50.0,
+    });
+    blur_lb.map_blur_radius = 3;
+    blur_lb.map_hsb_filter = [30.0, 40.0, 15.0];
+    blur_lb.quads.push(plain_quad(
+        RenderLayer::BackgroundPicture(-100),
+        bg_tex,
+        QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 48.0,
+        },
+    ));
+    blur_lb.quads.push(plain_quad(
+        RenderLayer::MapTilePriority0,
+        red_map,
+        QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 48.0,
+        },
+    ));
+    let blur_lb_surf = fx.verify_diff(
+        "map_blur_hsb_50pct_letterbox_premul",
+        &blur_lb,
+        DiffTolerance::STRICT,
+    );
+    // Border pixel at x=16,y=24 (50% blurred map edge over blue backdrop) must blend cleanly without double-premul.
+    let border = blur_lb_surf.pixel(16, 24);
+    assert!(
+        border[0] > 100 && border[2] > 40,
+        "expected blended blurred map edge over blue backdrop, got {border:?}"
+    );
+
+    // 3. Downscaled full-UV ImagePath pictures auto-select bilinear on BOTH GPU & Software even with smooth_scaling=false,
+    //    while sub-UV downscaled sprite sheets stay crisp nearest.
+    let mut ds = RenderScene::new(64, 48);
+    ds.quads.push(plain_quad(
+        RenderLayer::UiPicture(1),
+        hires_cg.clone(),
+        QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 30.0,
+            height: 22.0,
+        },
+    ));
+    ds.quads.push(plain_quad(
+        RenderLayer::MapPicture(2),
+        hires_cg.clone(),
+        QuadGeometry::Rect {
+            x: 34.0,
+            y: 0.0,
+            width: 28.0,
+            height: 22.0,
+        },
+    ));
+    ds.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(3),
+        texture: hires_cg,
+        uv: UvRect {
+            u_min: 0.0,
+            v_min: 0.0,
+            u_max: 0.5,
+            v_max: 0.5,
+        },
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 26.0,
+            width: 16.0,
+            height: 12.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    let ds_surf = fx.verify_diff(
+        "downscaled_full_uv_picture_bilinear_and_sub_uv_nearest",
+        &ds,
+        DiffTolerance::STRICT,
+    );
+    // Full-UV downscaled picture must contain smooth intermediate values (not only 20/240 spikes).
+    let has_smooth = (1..29).any(|x| {
+        let r = ds_surf.pixel(x, 10)[0];
+        r > 40 && r < 220
+    });
+    assert!(
+        has_smooth,
+        "downscaled full-UV ImagePath picture should bilinearly anti-alias"
+    );
+    // Sub-UV downscaled sprite sheet must remain crisp nearest (only 20 or 240 in red channel).
+    assert!(
+        (0..16).all(|x| matches!(ds_surf.pixel(x, 30)[0], 20 | 240)),
+        "sub-UV downscaled sprite sheet must stay crisp nearest"
     );
 }
 

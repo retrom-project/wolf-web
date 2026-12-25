@@ -537,9 +537,11 @@ pub(super) fn rasterize_axis_aligned(
     let bounds = [sx0, sy0, sx0 + sw - 1, sy0 + sh - 1];
 
     for py in top..bottom {
+        // Pixel-center nearest sampling `floor(((py - dy0) + 0.5) * sh / dh)` matches GPU
+        // `nearest_sampler`, `rasterize_rotated_rect`, and `rasterize_triangle`.
         let sy_nearest = sy0
-            + ((py - i64::from(dy0)) as u64 * u64::from(sh) / dh as u64).min(u64::from(sh - 1))
-                as u32;
+            + (((py - i64::from(dy0)) as u64 * 2 + 1) * u64::from(sh) / (dh as u64 * 2))
+                .min(u64::from(sh - 1)) as u32;
         let fy_linear = f64::from(sy0)
             + ((py - i64::from(dy0)) as f64 + 0.5) * f64::from(sh) / f64::from(dh)
             - 0.5;
@@ -555,7 +557,7 @@ pub(super) fn rasterize_axis_aligned(
                 sample_bilinear(source, fx_linear, fy_linear, bounds)
             } else {
                 let sx = sx0
-                    + ((px - i64::from(dx0)) as u64 * u64::from(sw) / dw as u64)
+                    + (((px - i64::from(dx0)) as u64 * 2 + 1) * u64::from(sw) / (dw as u64 * 2))
                         .min(u64::from(sw - 1)) as u32;
                 source.pixel(sx, sy_nearest)
             };

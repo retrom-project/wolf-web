@@ -9,6 +9,7 @@ mod command_150;
 mod command_150_ops;
 mod effects_290;
 mod entry;
+mod native_export;
 mod native_io;
 mod queries;
 mod render;

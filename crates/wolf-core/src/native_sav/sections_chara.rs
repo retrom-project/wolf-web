@@ -1,8 +1,11 @@
-//! Native WOLF `.sav` character (`Chara::Load` `0x9f9bd0`) and custom move route
-//! (`CMoveRoute::Load` `0x575150`) binary parsers.
+//! Native WOLF `.sav` character (`Chara::Load` `0x9f9bd0` / `Chara::Save` `0x9f88d0`) and
+//! custom move route (`CMoveRoute::Load` `0x575150` / `CMoveRoute::Save` `0x574db0`) binary
+//! parsers and serializers.
 
 use super::reader::SavReader;
 use super::types::{NativeChara, NativeMoveRoute, NativeRouteCommand};
+use super::writer::SavWriter;
+use crate::save::SaveError;
 
 /// Hard cap on route commands per character move route.
 const MAX_ROUTE_COMMANDS: usize = 65_536;
@@ -143,4 +146,102 @@ pub(super) fn read_chara(r: &mut SavReader<'_>, sver: u16) -> Option<NativeChara
         standing_frame,
         route_wait_frames,
     })
+}
+
+pub(super) fn write_move_route(
+    w: &mut SavWriter,
+    route: &NativeMoveRoute,
+) -> Result<(), SaveError> {
+    w.bytes(&route.header);
+    let cnt = i32::try_from(route.commands.len()).map_err(|_| {
+        SaveError::CorruptSnapshot("move route command count exceeds i32::MAX".into())
+    })?;
+    w.i32(cnt);
+    for cmd in &route.commands {
+        let na = u8::try_from(cmd.args.len()).map_err(|_| {
+            SaveError::CorruptSnapshot("move route command arg count exceeds u8::MAX".into())
+        })?;
+        let ns = u8::try_from(cmd.raw_tail.len()).map_err(|_| {
+            SaveError::CorruptSnapshot("move route command raw tail exceeds u8::MAX".into())
+        })?;
+        w.u8(cmd.opcode);
+        w.u8(na);
+        for &arg in &cmd.args {
+            w.i32(arg);
+        }
+        w.u8(ns);
+        w.bytes(&cmd.raw_tail);
+    }
+    Ok(())
+}
+
+pub(super) fn write_chara(w: &mut SavWriter, sver: u16, ch: &NativeChara) -> Result<(), SaveError> {
+    w.i32(ch.id);
+    w.i32(ch.half_pos[0]);
+    w.i32(ch.half_pos[1]);
+    w.i32(ch.height_offset);
+    w.u8(ch.hidden_flag);
+    if sver >= 158 {
+        w.zeros(8);
+    }
+    w.i32(ch.tile_id);
+    w.path_u16(&ch.graphic)?;
+    w.i16(ch.opacity);
+    w.i16(ch.blend);
+    w.i16(ch.direction);
+    w.i16(ch.frame);
+    w.u8(u8::from(ch.forced_route_active));
+    w.u8(u8::from(ch.through));
+    write_move_route(w, &ch.active_route)?;
+    write_move_route(w, &ch.saved_page_route)?;
+    w.i16(ch.move_type);
+    w.i16(ch.move_speed);
+    w.i16(ch.move_frequency);
+    w.i16(ch.anim_speed);
+    w.i16(ch.active_route_cursor);
+    w.i16(ch.saved_page_route_cursor);
+    w.u8(u8::from(ch.direction_fix));
+    w.u8(u8::from(ch.above_player));
+    w.u8(u8::from(ch.walk_anim_off));
+    w.i32(0); // n_move
+    if sver >= 112 {
+        let walk_anim = ch.walk_anim_flag.unwrap_or(!ch.walk_anim_off);
+        w.u8(u8::from(walk_anim));
+        w.u8(u8::from(ch.step_anim));
+    }
+    if sver >= 115 {
+        w.zeros(16);
+    }
+    if sver >= 120 {
+        w.i32(ch.step_width.unwrap_or(2));
+    }
+    if sver >= 133 {
+        w.zeros(12);
+    }
+    if sver >= 138 {
+        w.i16(0); // n_route
+        w.zeros(4 + 1 + 4 + 4);
+    }
+    if sver >= 139 {
+        w.zeros(4);
+    }
+    if sver >= 140 {
+        w.i32(i32::from(ch.standing_frame.unwrap_or(1)));
+    }
+    if sver >= 147 {
+        w.i32(0); // n1
+    }
+    if sver >= 148 {
+        w.i32(ch.route_wait_frames);
+    }
+    if sver >= 150 {
+        w.i32(0);
+    }
+    if sver >= 152 {
+        w.zeros(4);
+    }
+    if sver >= 157 {
+        w.u8(0);
+    }
+    Ok(())
 }

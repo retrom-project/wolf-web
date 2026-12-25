@@ -1737,6 +1737,7 @@ dependencies = [
 name = "wolf-core"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "flate2",
  "serde",
  "serde_json",

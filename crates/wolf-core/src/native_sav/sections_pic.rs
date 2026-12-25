@@ -1,6 +1,7 @@
-//! Native WOLF `.sav` Section 6 picture (`Pic::Load` `0x98a040`) and ScreenMask history
-//! (`0x9877d0`) binary parsers covering in-flight `op=150`/`op=290` tweens, free deformation,
-//! conversion filters, video playback, and `sver >= 160` string length upgrades.
+//! Native WOLF `.sav` Section 6 picture (`Pic::Load` `0x98a040` / `Pic::Save` `0x987e80`) and
+//! ScreenMask history (`0x9877d0` / `0x9875c0`) binary parsers and serializers covering in-flight
+//! `op=150`/`op=290` tweens, free deformation, conversion filters, video playback, and `sver >= 160`
+//! string length upgrades.
 
 use super::reader::SavReader;
 use super::types::{
@@ -8,6 +9,8 @@ use super::types::{
     NativePatternAnim, NativePicture, NativeScalarTween, NativeScalePulse, NativeScreenMaskEntry,
     NativeSwing, NativeVideoState, NativeZoomTween,
 };
+use super::writer::SavWriter;
+use crate::save::SaveError;
 
 /// Hard cap on imported picture entries per save file.
 const MAX_SAV_PICTURES: usize = 65_536;
@@ -16,6 +19,31 @@ const MAX_PIC_FILTERS: usize = 256;
 
 const fn unpack_rgb(packed: i32) -> [i32; 3] {
     [(packed >> 16) & 0xFF, (packed >> 8) & 0xFF, packed & 0xFF]
+}
+
+const fn pack_rgb(rgb: [i32; 3]) -> i32 {
+    let r = if rgb[0] < 0 {
+        0
+    } else if rgb[0] > 255 {
+        255
+    } else {
+        rgb[0]
+    };
+    let g = if rgb[1] < 0 {
+        0
+    } else if rgb[1] > 255 {
+        255
+    } else {
+        rgb[1]
+    };
+    let b = if rgb[2] < 0 {
+        0
+    } else if rgb[2] > 255 {
+        255
+    } else {
+        rgb[2]
+    };
+    (r << 16) | (g << 8) | b
 }
 
 fn read_pic_v105_effects(
@@ -527,4 +555,300 @@ pub(super) fn read_sec6_pictures(
         }
     }
     Some((pictures, mask_entries))
+}
+
+fn write_pic_v105_effects(w: &mut SavWriter, pic: &NativePicture) {
+    let ct = pic.color_transition;
+    w.i32(pack_rgb(ct.to_rgb));
+    w.i32(pack_rgb(ct.from_rgb));
+    w.i32(ct.remaining);
+    w.i32(ct.duration);
+
+    let off = pic.offset_effect;
+    w.i32(off.to[0]);
+    w.i32(off.to[1]);
+    w.i32(off.from[0]);
+    w.i32(off.from[1]);
+    w.i32(off.remaining);
+    w.i32(off.duration);
+
+    let zm = pic.zoom;
+    w.i32(zm.to[0]);
+    w.i32(zm.from[0]);
+    w.i32(zm.to[1]);
+    w.i32(zm.from[1]);
+    w.i32(zm.remaining);
+    w.i32(zm.duration);
+    w.i32(zm.to[2]);
+    w.i32(zm.from[2]);
+}
+
+fn write_pic_v114_free_deform(w: &mut SavWriter, sver: u16, pic: &NativePicture) {
+    w.u8(u8::from(pic.sharp));
+    if let Some(fd) = pic.free_deform {
+        w.u8(u8::from(fd.active));
+        for c in fd.to_corners {
+            w.i32(c[0]);
+        }
+        for c in fd.to_corners {
+            w.i32(c[1]);
+        }
+        if sver >= 154 {
+            let from = fd.from_corners.unwrap_or(fd.to_corners);
+            for c in from {
+                w.i32(c[0]);
+            }
+            for c in from {
+                w.i32(c[1]);
+            }
+        }
+    } else {
+        w.u8(0);
+        w.zeros(8 * 4);
+        if sver >= 154 {
+            w.zeros(8 * 4);
+        }
+    }
+}
+
+fn write_pic_v129_effects(w: &mut SavWriter, pic: &NativePicture) {
+    let rso = pic.rot_scale_offset;
+    w.i32(rso.to[0]);
+    w.i32(rso.from[0]);
+    w.i32(rso.to[1]);
+    w.i32(rso.from[1]);
+    w.i32(rso.duration);
+    w.i32(rso.remaining);
+
+    let sc = pic.scale_effect;
+    w.i32(sc.to[0]);
+    w.i32(sc.from[0]);
+    w.i32(sc.to[1]);
+    w.i32(sc.from[1]);
+    w.i32(sc.duration);
+    w.i32(sc.remaining);
+
+    let rot = pic.rotation_effect;
+    w.i32(rot.to);
+    w.i32(rot.from);
+    w.i32(rot.duration);
+    w.i32(rot.remaining);
+
+    w.i32(0); // _misc_4ec
+
+    let op = pic.opacity_effect;
+    w.i32(op.to);
+    w.i32(op.from);
+    w.i32(op.duration);
+    w.i32(op.remaining);
+}
+
+fn write_pic_versioned_tail(w: &mut SavWriter, sver: u16, pic: &NativePicture) {
+    if sver >= 115 {
+        if let Some(ce) = pic.color_effect {
+            w.i32(pack_rgb(ce.rgb));
+            w.i32(ce.duration);
+            w.i32(ce.phase);
+            w.i32(i32::from(ce.sawtooth));
+        } else {
+            w.zeros(4 * 4);
+        }
+    }
+    if sver >= 116 {
+        if let Some(sp) = pic.scale_pulse {
+            w.i32(sp.amount[0]);
+            w.i32(sp.amount[1]);
+            w.i32(sp.remaining);
+            w.i32(sp.duration);
+            w.i32(sp.pause);
+        } else {
+            w.zeros(5 * 4);
+        }
+    }
+    if sver >= 117 {
+        if let Some(pa) = pic.pattern_anim {
+            w.i32(pa.first);
+            w.i32(pa.last);
+            w.i32(pa.duration);
+            w.i32(pa.remaining);
+            w.i32(pa.mode);
+            w.i32(pa.current);
+        } else {
+            w.zeros(6 * 4);
+        }
+        for _ in 0..6 {
+            w.i32(-1);
+        }
+    }
+    if sver >= 118 {
+        w.i32(-1);
+        w.i32(-1);
+        w.i32(1);
+    }
+    if sver >= 129 {
+        write_pic_v129_effects(w, pic);
+    }
+    if sver >= 135 {
+        if let Some(v) = pic.video {
+            w.i32(v.position_ms);
+            w.i32(v.speed_pct);
+            w.i32(v.reserved);
+            w.i32(v.volume_pct);
+            w.i32(v.playing);
+        } else {
+            w.i32(-1);
+            w.i32(-1);
+            w.i32(0);
+            w.i32(100);
+            w.i32(0);
+        }
+    }
+    if sver >= 137 {
+        let filters = &pic.conversion_filters[..pic.conversion_filters.len().min(MAX_PIC_FILTERS)];
+        w.i32(filters.len() as i32);
+        for item in filters {
+            let params = &item[..item.len().min(16)];
+            w.i32(params.len() as i32);
+            for &v in params {
+                w.i32(v);
+            }
+        }
+        w.i32(i32::from(pic.sharp));
+        w.i32(0); // flags_55c
+        if let Some([cx, cy, cw, ch]) = pic.crop_rect {
+            w.i32(1);
+            w.i32(cx);
+            w.i32(cw);
+            w.i32(cy);
+            w.i32(ch);
+        } else {
+            w.zeros(5 * 4);
+        }
+    }
+    if sver >= 143 {
+        w.i32(pic.draw_priority);
+    }
+    if sver >= 145 {
+        w.i32(pic.line_thickness.max(1));
+    }
+    if sver >= 157 {
+        let has_transients =
+            pic.color_overlay.is_some() || pic.color_flash.is_some() || pic.swing.is_some();
+        if has_transients {
+            w.u8(1);
+            if let Some(ov) = pic.color_overlay {
+                w.i32(pack_rgb(ov.rgb));
+                w.i32(ov.duration);
+                w.i32(ov.remaining);
+            } else {
+                w.zeros(3 * 4);
+            }
+            if let Some(fl) = pic.color_flash {
+                w.i32(pack_rgb(fl.rgb));
+                w.i32(fl.duration);
+                w.i32(fl.remaining);
+            } else {
+                w.zeros(3 * 4);
+            }
+            if let Some(sw) = pic.swing {
+                w.i32(sw.x);
+                w.i32(sw.y);
+                w.i32(sw.cur_x);
+                w.i32(sw.cur_y);
+                w.i32(sw.count);
+                w.i32(sw.leg);
+                w.i32(sw.remaining);
+            } else {
+                w.zeros(7 * 4);
+            }
+        } else {
+            w.u8(0);
+        }
+    }
+}
+
+fn write_pic(w: &mut SavWriter, sver: u16, pic: &NativePicture) -> Result<(), SaveError> {
+    w.i32(pic.id);
+    w.u8(u8::from(pic.map_relative));
+    w.u8(u8::from(pic.deleted));
+    w.u16(pic.anchor);
+    w.u8(pic.pic_type);
+    w.u8(pic.special_flag);
+    w.pic_content(sver, pic.pic_type, &pic.content)?;
+    w.i32(pic.position[0]);
+    w.i32(pic.position[1]);
+    if sver >= 154 {
+        let from = pic.from_position.unwrap_or(pic.position);
+        w.i32(from[0]);
+        w.i32(from[1]);
+    }
+    w.i32(pic.div_x);
+    w.i32(pic.div_y);
+    w.i32(pic.pattern);
+    w.i32(pic.opacity);
+    if sver >= 155 {
+        w.i32(pic.from_opacity.unwrap_or(pic.opacity));
+    }
+    w.i32(pic.blend);
+    w.i32(pic.remaining);
+    w.i32(pic.duration);
+    w.i32(pic.scale_x);
+    w.i32(pic.scale_y);
+    if sver >= 155 {
+        let from_sc = pic.from_scale.unwrap_or([pic.scale_x, pic.scale_y]);
+        w.i32(from_sc[0]);
+        w.i32(from_sc[1]);
+    }
+    w.i32(pic.angle);
+    if sver >= 155 {
+        w.i32(pic.from_angle.unwrap_or(pic.angle));
+    }
+    for v in pic.base_color_to {
+        w.i32(v);
+    }
+    for v in pic.base_color_from {
+        w.i32(v);
+    }
+    if sver >= 105 {
+        write_pic_v105_effects(w, pic);
+    }
+    if sver >= 107 {
+        w.u8(u8::from(pic.masked));
+    }
+    if sver >= 114 {
+        write_pic_v114_free_deform(w, sver, pic);
+    }
+    write_pic_versioned_tail(w, sver, pic);
+    Ok(())
+}
+
+pub(super) fn write_sec6_pictures(
+    w: &mut SavWriter,
+    sver: u16,
+    pictures: &[NativePicture],
+    screen_mask_ops: &[NativeScreenMaskEntry],
+) -> Result<(), SaveError> {
+    let count = i16::try_from(pictures.len()).map_err(|_| {
+        SaveError::CorruptSnapshot(format!(
+            "picture count {} exceeds native i16::MAX",
+            pictures.len()
+        ))
+    })?;
+    w.i16(count);
+    for pic in pictures {
+        write_pic(w, sver, pic)?;
+    }
+    if sver >= 147 {
+        let n_mask = i32::try_from(screen_mask_ops.len()).map_err(|_| {
+            SaveError::CorruptSnapshot("screen mask op count exceeds i32::MAX".into())
+        })?;
+        w.i32(n_mask);
+        for entry in screen_mask_ops {
+            w.path_u32(&entry.path)?;
+            w.i32(entry.x);
+            w.i32(entry.y);
+            w.i32(entry.mode);
+        }
+    }
+    Ok(())
 }

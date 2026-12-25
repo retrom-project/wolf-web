@@ -29,6 +29,14 @@ struct DatabaseBankWireRef<'a> {
     static_overlays: Vec<((DatabaseKind, usize), &'a DatabaseTable)>,
 }
 
+/// Read-only native WOLF Section 7 (`CDataBase`) table projection for bidirectional `.sav` export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NativeCdbTableExport {
+    pub tag: u32,
+    pub fields: Vec<u32>,
+    pub rows: Vec<(Vec<i32>, Vec<String>)>,
+}
+
 /// Collection of WOLF's three runtime database banks (`User`, `Mutable`/Changeable, `System`).
 #[derive(Debug, Default, Clone)]
 pub struct DatabaseBank {
@@ -296,6 +304,56 @@ impl DatabaseBank {
     /// Returns `true` if `(kind, type_id)` is currently marked dirty for snapshot persistence.
     pub fn is_static_table_dirty(&self, kind: DatabaseKind, type_id: usize) -> bool {
         self.dirty_static_tables.contains(&(kind, type_id))
+    }
+
+    /// Read-only export of all `Mutable` (`CDataBase`) tables in native WOLF Section 7 layout
+    /// (`tag`, `fields` codes `1000+i`/`2000+i`/`0`, and padded integer/string rows).
+    pub(crate) fn export_mutable_native_tables(&self) -> Vec<NativeCdbTableExport> {
+        let Some(tables) = self.tables.get(&DatabaseKind::Mutable) else {
+            return Vec::new();
+        };
+        tables
+            .iter()
+            .map(|t| {
+                let fields: Vec<u32> = t
+                    .fields
+                    .iter()
+                    .map(|f| match *f {
+                        FieldDescriptor::Integer(slot) => 1000u32.saturating_add(slot as u32),
+                        FieldDescriptor::String(slot) => 2000u32.saturating_add(slot as u32),
+                        FieldDescriptor::Unused => 0,
+                    })
+                    .collect();
+                let n_int = fields
+                    .iter()
+                    .filter(|&&c| (1000..2000).contains(&c))
+                    .count();
+                let n_str = fields
+                    .iter()
+                    .filter(|&&c| (2000..3000).contains(&c))
+                    .count();
+                let rows = t
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        let mut ints = Vec::with_capacity(n_int);
+                        for i in 0..n_int {
+                            ints.push(r.integers.get(i).copied().unwrap_or(0));
+                        }
+                        let mut strs = Vec::with_capacity(n_str);
+                        for i in 0..n_str {
+                            strs.push(r.strings.get(i).cloned().unwrap_or_default());
+                        }
+                        (ints, strs)
+                    })
+                    .collect();
+                NativeCdbTableExport {
+                    tag: t.tag,
+                    fields,
+                    rows,
+                }
+            })
+            .collect()
     }
 
     /// Returns `true` if the given database bank has been loaded (or has a boot static baseline).

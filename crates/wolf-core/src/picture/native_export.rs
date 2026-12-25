@@ -1,0 +1,434 @@
+//! Minimal read-only `pub(crate)` export hooks for PC native `.sav` Section 2/6
+//! (`PictureManager` -> [`crate::native_sav::NativePicture`] / [`NativeZoomTween`] /
+//! [`NativeScreenMaskEntry`]).
+
+use super::entry::PictureEntry;
+use super::tweens::{AxisTween, FrameAnimation};
+use super::{PictureManager, PictureSource, ShapeKind};
+use crate::native_sav::{
+    NativeAxisTween, NativeColorEffect, NativeColorFlash, NativeColorTransition, NativeFreeDeform,
+    NativePatternAnim, NativePicture, NativeSavPath, NativeScalarTween, NativeScalePulse,
+    NativeScreenMaskEntry, NativeSwing, NativeVideoState, NativeZoomTween,
+};
+use crate::render_scene::{BlendMode, ConversionFilterOp, PictureFilter, ScreenMaskOp, TextureRef};
+
+fn encode_conversion_filters(filter: &PictureFilter) -> Vec<Vec<i32>> {
+    filter
+        .ops
+        .iter()
+        .map(|op| match *op {
+            ConversionFilterOp::HsbRelative {
+                hue_deg,
+                sat_delta,
+                bright_delta,
+            } => vec![21, hue_deg, sat_delta, bright_delta, 0],
+            ConversionFilterOp::HsbAbsolute {
+                hue_deg,
+                sat_delta,
+                bright_delta,
+            } => vec![22, hue_deg, sat_delta, bright_delta, 0],
+            ConversionFilterOp::GaussianBlur { radius } => vec![23, i32::from(radius), 0, 0, 0],
+            ConversionFilterOp::Invert => vec![24, 0, 0, 0, 0],
+            ConversionFilterOp::Level {
+                min,
+                max,
+                after_min,
+                after_max,
+            } => vec![
+                26,
+                i32::from(min),
+                i32::from(max),
+                i32::from(after_min),
+                i32::from(after_max),
+            ],
+        })
+        .collect()
+}
+
+const fn blend_to_native(blend: BlendMode) -> i32 {
+    match blend {
+        BlendMode::Normal => 0,
+        BlendMode::Add => 1,
+        BlendMode::Sub => 2,
+        BlendMode::Multiply => 3,
+    }
+}
+
+const fn axis_to_native(t: AxisTween) -> NativeAxisTween {
+    NativeAxisTween {
+        from: t.from,
+        to: t.to,
+        duration: t.duration,
+        remaining: t.remaining,
+    }
+}
+
+const fn shape_kind_to_spec(kind: ShapeKind) -> &'static str {
+    match kind {
+        ShapeKind::Square => "<SQUARE>",
+        ShapeKind::SquareFrame => "<SQUARE/FRAME>",
+        ShapeKind::Circle => "<CIRCLE>",
+        ShapeKind::CircleFrame => "<CIRCLE/FRAME>",
+        ShapeKind::TriUp => "<TRI-UP>",
+        ShapeKind::TriUpFrame => "<TRI-UP/FRAME>",
+        ShapeKind::TriDown => "<TRI-DOWN>",
+        ShapeKind::TriDownFrame => "<TRI-DOWN/FRAME>",
+        ShapeKind::TriLeft => "<TRI-LEFT>",
+        ShapeKind::TriLeftFrame => "<TRI-LEFT/FRAME>",
+        ShapeKind::TriRight => "<TRI-RIGHT>",
+        ShapeKind::TriRightFrame => "<TRI-RIGHT/FRAME>",
+        ShapeKind::Line => "<LINE>",
+    }
+}
+
+struct ExportedSourceMeta {
+    pic_type: u8,
+    special_flag: u8,
+    content_text: String,
+    div_x: i32,
+    div_y: i32,
+    crop_rect: Option<[i32; 4]>,
+    video: Option<NativeVideoState>,
+    line_thickness: i32,
+}
+
+fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
+    let meta = match &entry.source {
+        PictureSource::Image { path, crop, .. } => {
+            let (div_x, div_y) = entry
+                .frames
+                .as_ref()
+                .map_or((1, 1), |f| (f.columns, f.rows));
+            let content_text = if let Some([cx, cy, cw, ch]) = crop {
+                format!("<CUT/X{cx}-{}/Y{cy}-{}>{path}", cx + cw, cy + ch)
+            } else {
+                path.clone()
+            };
+            let crop_rect =
+                crop.map(|[cx, cy, cw, ch]| [cx as i32, cy as i32, cw as i32, ch as i32]);
+            ExportedSourceMeta {
+                pic_type: 0,
+                special_flag: 0,
+                content_text,
+                div_x,
+                div_y,
+                crop_rect,
+                video: None,
+                line_thickness: 1,
+            }
+        }
+        PictureSource::DynamicText { source_text, .. } => ExportedSourceMeta {
+            pic_type: 1,
+            special_flag: 0,
+            content_text: source_text.clone(),
+            div_x: 1,
+            div_y: 1,
+            crop_rect: None,
+            video: None,
+            line_thickness: 1,
+        },
+        PictureSource::NineSlice(ns) => ExportedSourceMeta {
+            pic_type: 0,
+            special_flag: 1,
+            content_text: ns.skin_path.clone(),
+            div_x: ns.width as i32,
+            div_y: ns.height as i32,
+            crop_rect: None,
+            video: None,
+            line_thickness: 1,
+        },
+        PictureSource::Shape {
+            kind,
+            width,
+            height,
+            thickness,
+            ..
+        } => {
+            let content_text = if entry.path.trim_start().starts_with('<') {
+                entry.path.clone()
+            } else {
+                shape_kind_to_spec(*kind).to_owned()
+            };
+            ExportedSourceMeta {
+                pic_type: 0,
+                special_flag: 1,
+                content_text,
+                div_x: *width as i32,
+                div_y: *height as i32,
+                crop_rect: None,
+                video: None,
+                line_thickness: (*thickness).max(1) as i32,
+            }
+        }
+        PictureSource::Gradient(g) => {
+            let content_text = if entry.path.trim_start().starts_with('<') {
+                entry.path.clone()
+            } else {
+                "<GRADX/0/255>".to_owned()
+            };
+            ExportedSourceMeta {
+                pic_type: 0,
+                special_flag: 1,
+                content_text,
+                div_x: g.width as i32,
+                div_y: g.height as i32,
+                crop_rect: None,
+                video: None,
+                line_thickness: 1,
+            }
+        }
+        PictureSource::Video {
+            path,
+            speed_pct,
+            paused,
+            volume_pct,
+            position_ms,
+            ..
+        } => ExportedSourceMeta {
+            pic_type: 0,
+            special_flag: 0,
+            content_text: path.clone(),
+            div_x: 1,
+            div_y: 1,
+            crop_rect: None,
+            video: Some(NativeVideoState {
+                position_ms: *position_ms,
+                speed_pct: *speed_pct,
+                reserved: 0,
+                volume_pct: *volume_pct,
+                playing: i32::from(!*paused),
+            }),
+            line_thickness: 1,
+        },
+        PictureSource::Screenshot { .. } | PictureSource::DynamicRgba { .. } => {
+            return None;
+        }
+    };
+    Some(meta)
+}
+
+fn export_single_picture(
+    id: i32,
+    entry: &PictureEntry,
+    encode_str: &dyn Fn(&str) -> Vec<u8>,
+    is_utf8: bool,
+) -> Option<NativePicture> {
+    let meta = export_source_meta(entry)?;
+    let pattern = entry
+        .frames
+        .as_ref()
+        .map_or(1, FrameAnimation::active_cell_one_based);
+    let pattern_anim =
+        entry
+            .frames
+            .as_ref()
+            .filter(|f| f.duration > 0)
+            .map(|f| NativePatternAnim {
+                first: f.first,
+                last: f.last,
+                duration: f.duration,
+                remaining: f.remaining,
+                mode: f.mode,
+                current: f.current,
+            });
+
+    let active_base = entry.duration > 0 && entry.remaining > 0;
+    let remaining = if active_base { entry.remaining } else { -1 };
+    let duration = if active_base { entry.duration } else { 1 };
+    let ct = NativeColorTransition {
+        from_rgb: entry.color_transition.from,
+        to_rgb: entry.color_transition.to,
+        duration: entry.color_transition.duration,
+        remaining: entry.color_transition.remaining,
+    };
+
+    Some(NativePicture {
+        id,
+        map_relative: entry.map_relative,
+        deleted: entry.deleting && entry.remaining <= 0,
+        anchor: entry.anchor as u16,
+        pic_type: meta.pic_type,
+        special_flag: meta.special_flag,
+        content: NativeSavPath {
+            raw: encode_str(&meta.content_text),
+            is_utf8,
+        },
+        position: [entry.to.x, entry.to.y],
+        from_position: Some([entry.from.x, entry.from.y]),
+        div_x: meta.div_x,
+        div_y: meta.div_y,
+        pattern,
+        opacity: entry.to.opacity,
+        from_opacity: Some(entry.from.opacity),
+        blend: blend_to_native(entry.blend),
+        remaining,
+        duration,
+        scale_x: entry.to.scale,
+        scale_y: entry.to.scale_y,
+        from_scale: Some([entry.from.scale, entry.from.scale_y]),
+        angle: entry.to.rotation,
+        from_angle: Some(entry.from.rotation),
+        base_color_to: entry.to.color,
+        base_color_from: entry.from.color,
+        color_rgb: ct.to_rgb,
+        color_transition: ct,
+        offset_effect: axis_to_native(entry.offset_effect),
+        zoom: NativeZoomTween {
+            from: entry.zoom.from,
+            to: entry.zoom.to,
+            duration: entry.zoom.duration,
+            remaining: entry.zoom.remaining,
+        },
+        masked: entry.masked,
+        sharp: entry.sharp,
+        free_deform: entry.to_corners.map(|to_c| NativeFreeDeform {
+            active: true,
+            to_corners: to_c,
+            from_corners: entry.from_corners.or(Some(to_c)),
+        }),
+        color_effect: entry.color_effect.map(|ce| NativeColorEffect {
+            rgb: ce.channels,
+            duration: ce.duration,
+            phase: ce.phase,
+            sawtooth: ce.sawtooth,
+        }),
+        scale_pulse: entry.scale_pulse.map(|sp| NativeScalePulse {
+            amount: sp.amount,
+            duration: sp.duration,
+            remaining: sp.remaining,
+            pause: sp.pause,
+        }),
+        pattern_anim,
+        rot_scale_offset: axis_to_native(entry.rot_scale_offset),
+        scale_effect: axis_to_native(entry.scale_effect),
+        rotation_effect: NativeScalarTween {
+            from: entry.rotation_effect.from[0],
+            to: entry.rotation_effect.to[0],
+            duration: entry.rotation_effect.duration,
+            remaining: entry.rotation_effect.remaining,
+        },
+        opacity_effect: NativeScalarTween {
+            from: entry.opacity_effect.from[0],
+            to: entry.opacity_effect.to[0],
+            duration: entry.opacity_effect.duration,
+            remaining: entry.opacity_effect.remaining,
+        },
+        video: meta.video,
+        conversion_filters: encode_conversion_filters(&entry.conversion_filters),
+        crop_rect: meta.crop_rect,
+        draw_priority: entry.draw_priority,
+        line_thickness: meta.line_thickness,
+        color_overlay: entry.color_overlay.map(|ov| NativeColorFlash {
+            rgb: ov.channels,
+            duration: ov.duration,
+            remaining: ov.remaining,
+        }),
+        color_flash: entry.color_flash.map(|fl| NativeColorFlash {
+            rgb: fl.channels,
+            duration: fl.duration,
+            remaining: fl.remaining,
+        }),
+        swing: entry.swing.map(|sw| NativeSwing {
+            x: sw.x,
+            y: sw.y,
+            cur_x: 0,
+            cur_y: 0,
+            count: sw.count,
+            leg: sw.leg,
+            remaining: sw.remaining,
+        }),
+    })
+}
+
+impl PictureManager {
+    /// Exports the active `scene_zoom` tween for Section 2 native `.sav` serialization.
+    pub(crate) fn export_native_scene_zoom(&self) -> Option<NativeZoomTween> {
+        if self.scene_zoom.is_neutral() {
+            return None;
+        }
+        Some(NativeZoomTween {
+            from: self.scene_zoom.from,
+            to: self.scene_zoom.to,
+            duration: self.scene_zoom.duration,
+            remaining: self.scene_zoom.remaining,
+        })
+    }
+
+    /// Exports active ScreenMask operations as Section 6 `sver >= 147` entries.
+    pub(crate) fn export_native_screen_mask_ops(
+        &self,
+        encode_str: &dyn Fn(&str) -> Vec<u8>,
+        is_utf8: bool,
+    ) -> Vec<NativeScreenMaskEntry> {
+        self.screen_mask_ops
+            .iter()
+            .filter_map(|op| match op {
+                ScreenMaskOp::Clear => Some(NativeScreenMaskEntry {
+                    path: NativeSavPath {
+                        raw: Vec::new(),
+                        is_utf8,
+                    },
+                    x: -1,
+                    y: -1,
+                    mode: 0,
+                }),
+                ScreenMaskOp::Fill => Some(NativeScreenMaskEntry {
+                    path: NativeSavPath {
+                        raw: Vec::new(),
+                        is_utf8,
+                    },
+                    x: -1,
+                    y: -1,
+                    mode: 1,
+                }),
+                ScreenMaskOp::AndImage {
+                    texture: TextureRef::ImagePath(p),
+                    x,
+                    y,
+                    centered,
+                } => Some(NativeScreenMaskEntry {
+                    path: NativeSavPath {
+                        raw: encode_str(p),
+                        is_utf8,
+                    },
+                    x: *x,
+                    y: *y,
+                    mode: if *centered { 2 } else { 0 },
+                }),
+                ScreenMaskOp::OrImage {
+                    texture: TextureRef::ImagePath(p),
+                    x,
+                    y,
+                    centered,
+                } => Some(NativeScreenMaskEntry {
+                    path: NativeSavPath {
+                        raw: encode_str(p),
+                        is_utf8,
+                    },
+                    x: *x,
+                    y: *y,
+                    mode: if *centered { 3 } else { 1 },
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Exports all active pictures as Section 6 [`NativePicture`] records for PC `.sav` export.
+    pub(crate) fn export_native_pictures(
+        &self,
+        encode_str: &dyn Fn(&str) -> Vec<u8>,
+        is_utf8: bool,
+    ) -> Vec<NativePicture> {
+        let mut out = Vec::with_capacity(self.pictures.len());
+        for (&id, entry) in &self.pictures {
+            if entry.deleted() {
+                continue;
+            }
+            if let Some(native) = export_single_picture(id, entry, encode_str, is_utf8) {
+                out.push(native);
+            }
+        }
+        out
+    }
+}

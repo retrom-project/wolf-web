@@ -1,22 +1,28 @@
-//! Native WOLF RPG Editor 2.x & 3.x `.sav` binary decryption, checksum verification,
-//! full section parsing (`sub_99A710` / `sub_998350` / `woditor.wasm:f6382`), and one-way
-//! full import into deterministic [`crate::save::EngineSnapshot`].
+//! Native WOLF RPG Editor 2.x & 3.x `.sav` binary decryption/encryption, checksum
+//! verification, full section parsing/serialization (`sub_99A710` / `sub_998350` / `0x9bb0c0`),
+//! and bidirectional [`crate::save::EngineSnapshot`] <-> PC native `.sav` conversion.
 //!
-//! Enables read-only `op=221` inspection, `op=222` copy-on-write patching, and full `op=220`
-//! gameplay loading of PC native WOLF `.sav` files (e.g. `Save/SaveData01.sav`,
-//! `Save/SaveData99.sav`, `Save/System.sav`, `Save/SaveData`) across modes `0x00` (2.x LCG),
+//! Enables read-only `op=221` inspection, `op=222` copy-on-write patching, full `op=220`
+//! gameplay loading, and clean-room PC native `.sav` export across modes `0x00` (2.x LCG),
 //! `0x01` (MT19937 raw), `0x02` (3.31+ MT19937 + LZ4), and `0x03` (3.5+ 20-byte swap + MT19937
 //! + LZ4).
 
 mod crypto;
+mod export;
+mod export_sections;
 mod import;
 mod reader;
 mod sections;
 mod sections_chara;
 mod sections_pic;
 mod types;
+mod writer;
 
-pub use crypto::decrypt_native_sav;
+pub use crypto::{decrypt_native_sav, encrypt_native_sav};
+pub use export::{
+    DEFAULT_EXPORT_ENCRYPTION_MODE, DEFAULT_EXPORT_SAVE_VERSION, NativeSavExportOptions,
+    encode_native_sav, export_snapshot_to_native_sav, snapshot_to_decoded_native_sav,
+};
 pub(crate) use import::{
     NativeSavImportCtx, NativeSavImportOutcome, import_decoded_native_sav_to_snapshot,
     import_native_sav_to_snapshot,

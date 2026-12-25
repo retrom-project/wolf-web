@@ -174,7 +174,7 @@ type FontRefDependent<'a> = FontRef<'a>;
 
 self_cell! {
     struct SharedFontFace {
-        owner: Arc<[u8]>,
+        owner: Arc<Vec<u8>>,
         #[covariant]
         dependent: FontRefDependent,
     }
@@ -284,7 +284,7 @@ impl FontBank {
             )));
         }
 
-        let shared: Arc<[u8]> = Arc::from(data);
+        let shared: Arc<Vec<u8>> = Arc::new(data);
         let mut ids = Vec::with_capacity(count as usize);
         for index in 0..count {
             let id = self.register_face_internal(Arc::clone(&shared), index, None)?;
@@ -312,7 +312,7 @@ impl FontBank {
                 "font face index {face_index} exceeds limit {MAX_COLLECTION_FACES}"
             )));
         }
-        self.register_face_internal(Arc::from(data), face_index, Some(alias.into()))
+        self.register_face_internal(Arc::new(data), face_index, Some(alias.into()))
     }
 
     /// Bind a registered [`FontId`] to a numbered WOLF font slot (e.g. `0..=3`).
@@ -611,14 +611,15 @@ impl FontBank {
 
     fn register_face_internal(
         &mut self,
-        data: Arc<[u8]>,
+        data: Arc<Vec<u8>>,
         face_index: u32,
         explicit_alias: Option<String>,
     ) -> Result<FontId, MediaError> {
-        let (mut extracted_names, vertical_metrics) = extract_face_metadata(&data, face_index)?;
+        let (mut extracted_names, vertical_metrics) =
+            extract_face_metadata(data.as_slice(), face_index)?;
         let font = SharedFontFace::try_new(data, |bytes| {
-            let mut font_ref =
-                FontRef::try_from_slice_and_index(bytes, face_index).map_err(|_| {
+            let mut font_ref = FontRef::try_from_slice_and_index(bytes.as_slice(), face_index)
+                .map_err(|_| {
                     MediaError::FontLoad(format!("invalid font face at index {face_index}"))
                 })?;
             if let Some(target_wght) = font_ref
@@ -655,7 +656,7 @@ impl FontBank {
     }
 
     #[cfg(test)]
-    pub(crate) fn face_backing_arc(&self, id: FontId) -> Option<&Arc<[u8]>> {
+    pub(crate) fn face_backing_arc(&self, id: FontId) -> Option<&Arc<Vec<u8>>> {
         self.faces.get(id.0).map(|f| f.font.borrow_owner())
     }
 

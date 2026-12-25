@@ -568,6 +568,10 @@ impl WebHostBridge {
         populate_scene_textures(&scene, &mut self.renderer, &mut ctx)?;
         self.prune_inactive_text_caches(&scene, is_gpu);
 
+        // Release the prior frame's shared surface handle before software rendering so
+        // `SoftwareTarget::render_scene` sees `Arc::strong_count == 1` and reuses the RGBA
+        // framebuffer allocation in place across frames.
+        self.assets.set_pixel_surface(None, 1);
         self.renderer.render_scene(&scene)?;
         let render_scale = scene.effective_render_scale();
         self.assets

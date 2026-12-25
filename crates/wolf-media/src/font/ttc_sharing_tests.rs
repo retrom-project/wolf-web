@@ -11,15 +11,21 @@ fn ttc_collection_faces_share_single_arc_allocation_zero_copy() {
         ("SharedSans Display", 'D'),
     ]);
 
+    let orig_ptr = ttc.as_ptr();
     let mut bank = FontBank::new();
     let ids = bank.register_font_bytes(ttc).expect("register 4-face ttc");
     assert_eq!(ids.len(), 4);
 
     let first_arc = bank.face_backing_arc(ids[0]).expect("face 0 arc");
     assert_eq!(
+        first_arc.as_ptr(),
+        orig_ptr,
+        "register_font_bytes must move Vec<u8> into Arc<Vec<u8>> without copying bytes (1x peak)"
+    );
+    assert_eq!(
         Arc::strong_count(first_arc),
         4,
-        "all 4 TTC faces must share one single Arc<[u8]> backing buffer"
+        "all 4 TTC faces must share one single Arc<Vec<u8>> backing buffer"
     );
     for &id in &ids[1..] {
         let arc = bank.face_backing_arc(id).expect("face arc");

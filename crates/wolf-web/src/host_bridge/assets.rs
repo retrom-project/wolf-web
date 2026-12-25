@@ -221,7 +221,7 @@ impl TickAssetHost<'_> {
         }
         let mut upload_if_needed = |tex_ref: &TextureRef| match tex_ref {
             TextureRef::ImagePath(path) if !sw.has_texture(tex_ref) => {
-                if let Some(raw) = vfs.and_then(|v| v.read_bytes(path).ok())
+                if let Some(raw) = vfs.and_then(|v| v.read_wolfx(path, &[]).ok())
                     && let Ok(img) = decode_image(&raw)
                 {
                     let _ = sw.upload_rgba_texture(

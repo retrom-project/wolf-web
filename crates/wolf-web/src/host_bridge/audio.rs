@@ -551,8 +551,19 @@ impl WebHostBridge {
         let source = self.open_audio_byte_source(path)?;
         let len = source.len();
         let source = if len <= MAX_CACHED_SE_PCM_BYTES as u64 {
-            let raw = self.load_encoded_audio(path)?;
-            Arc::new(raw) as Arc<dyn AudioByteSource>
+            let key = path.to_ascii_lowercase();
+            if let Some(cached) = self.encoded_audio_cache.get(&key) {
+                Arc::new(Arc::clone(cached)) as Arc<dyn AudioByteSource>
+            } else {
+                // Read from the already-opened (WOLFX-decrypted) streaming source so encrypted
+                // `.wolfx` assets are cached in plaintext and never poison `encoded_audio_cache`.
+                let raw = read_audio_source_bytes(source.as_ref(), MAX_CACHED_SE_PCM_BYTES)?;
+                let raw_len = raw.len();
+                let arc: Arc<[u8]> = Arc::from(raw);
+                self.encoded_audio_cache
+                    .insert(key, Arc::clone(&arc), raw_len);
+                Arc::new(arc) as Arc<dyn AudioByteSource>
+            }
         } else {
             source
         };
@@ -613,18 +624,6 @@ impl WebHostBridge {
         }
         let vfs_src = self.assets.open_vfs_source(path)?;
         Ok(Arc::new(VfsAudioByteSource(vfs_src)))
-    }
-
-    fn load_encoded_audio(&mut self, path: &str) -> Result<Arc<[u8]>, WebHostError> {
-        let key = path.to_ascii_lowercase();
-        if let Some(cached) = self.encoded_audio_cache.get(&key) {
-            return Ok(Arc::clone(cached));
-        }
-        let raw = self.assets.read_vfs_bytes(path)?;
-        let len = raw.len();
-        let arc: Arc<[u8]> = Arc::from(raw);
-        self.encoded_audio_cache.insert(key, Arc::clone(&arc), len);
-        Ok(arc)
     }
 
     fn load_se_clip_or_stream_from_source(

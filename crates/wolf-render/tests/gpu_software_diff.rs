@@ -57,8 +57,21 @@ impl DiffTolerance {
         max_rmse: 1.25,
         lsb_tol: 3,
         max_mismatch_ratio: 0.005,
-        max_channel_diff: None,
+        max_channel_diff: Some(24),
     };
+}
+
+fn parse_truthy_env(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn gpu_diff_required() -> bool {
+    std::env::var("WOLF_REQUIRE_GPU_DIFF")
+        .ok()
+        .is_some_and(|v| parse_truthy_env(&v))
 }
 
 fn compute_diff_metrics(
@@ -386,13 +399,23 @@ impl TestFixture {
             }
         } else {
             let _ = tol;
+            assert!(
+                !gpu_diff_required(),
+                "[{label}] WOLF_REQUIRE_GPU_DIFF is set, but no wgpu GPU adapter is available"
+            );
             eprintln!(
                 "[gpu_software_diff] {label}: no wgpu adapter on host; verified SoftwareRenderer determinism only"
             );
         }
 
         #[cfg(not(all(not(target_arch = "wasm32"), feature = "wgpu-backend")))]
-        let _ = tol;
+        {
+            let _ = tol;
+            assert!(
+                !gpu_diff_required(),
+                "[{label}] WOLF_REQUIRE_GPU_DIFF is set, but wolf-render was compiled without wgpu-backend"
+            );
+        }
 
         sw_first
     }
@@ -1444,4 +1467,11 @@ fn diff_metrics_calculator_reports_exact_rmse_and_worst_pixel() {
     );
     // sqrt(4^2 / 8) = sqrt(2)
     assert!((m.rmse - 2.0_f64.sqrt()).abs() < 1e-6);
+
+    assert!(parse_truthy_env("1"));
+    assert!(parse_truthy_env(" true "));
+    assert!(parse_truthy_env("YES"));
+    assert!(!parse_truthy_env("0"));
+    assert!(!parse_truthy_env("false"));
+    assert!(!parse_truthy_env(""));
 }

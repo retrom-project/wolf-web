@@ -189,6 +189,67 @@ impl WgpuCompositor {
         let passes = build_bake_passes(&key.ops);
         debug_assert!(!passes.is_empty());
 
+        // When the source texture lives inside a dynamic atlas page, extract its exact `[w × h]`
+        // sub-rect via GPU-to-GPU copy first so fullscreen filter/blur passes clamp cleanly to
+        // the source texture's own bounds and never sample neighboring atlas slots.
+        let extracted_atlas_src = if let Some(placement) = src_entry.atlas {
+            let Some(page) = self.atlas.page(placement.page_index) else {
+                return Err(RenderError::MissingTexture(format!("{:?}", key.texture)));
+            };
+            let w = placement.width.max(1);
+            let h = placement.height.max(1);
+            let temp_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wolf bake atlas extract"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            ctx.encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &page.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: placement.content_x,
+                        y: placement.content_y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &temp_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let temp_view = temp_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            Some((
+                temp_tex,
+                temp_view,
+                super::tiling::TextureTileRect {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                },
+            ))
+        } else {
+            None
+        };
+
         let mut runner = BakeRunner {
             post_uniform_buffers: &mut self.post_uniform_buffers,
             layouts: &self.layouts,
@@ -197,19 +258,18 @@ impl WgpuCompositor {
             post_slot,
         };
 
-        let mut baked_tiles = Vec::with_capacity(src_entry.tiles.len());
-        let mut total_bytes = 0usize;
-        for src_tile in &src_entry.tiles {
-            let tw = src_tile.rect.width.max(1);
-            let th = src_tile.rect.height.max(1);
-            total_bytes = total_bytes
-                .saturating_add((tw as usize).saturating_mul(th as usize).saturating_mul(4));
+        let mut bake_one_tile = |rect: super::tiling::TextureTileRect,
+                                 src_view_0: &wgpu::TextureView|
+         -> (GpuTextureTile, usize) {
+            let tw = rect.width.max(1);
+            let th = rect.height.max(1);
+            let tile_bytes = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
 
             let target_a =
                 create_baked_render_target(ctx.device, tw, th, "wolf baked filter target A");
             if passes.len() <= 1 {
                 if let Some(step) = passes.first() {
-                    runner.run_step(ctx, step, &src_tile.view, &target_a.view);
+                    runner.run_step(ctx, step, src_view_0, &target_a.view);
                 }
             } else {
                 let target_b =
@@ -218,7 +278,7 @@ impl WgpuCompositor {
                 let mut dst_is_a = (passes.len() % 2) == 1;
                 for (pass_idx, step) in passes.iter().enumerate() {
                     let src_view = if pass_idx == 0 {
-                        &src_tile.view
+                        src_view_0
                     } else if dst_is_a {
                         &target_b.view
                     } else {
@@ -241,13 +301,30 @@ impl WgpuCompositor {
                 "wolf baked filter bind group",
                 "wolf baked filter linear bind group",
             );
-            baked_tiles.push(GpuTextureTile {
-                rect: src_tile.rect,
-                _texture: target_a.texture,
-                view: target_a.view,
-                bind_group,
-                linear_bind_group,
-            });
+            (
+                GpuTextureTile {
+                    rect,
+                    _texture: target_a.texture,
+                    view: target_a.view,
+                    bind_group,
+                    linear_bind_group,
+                },
+                tile_bytes,
+            )
+        };
+
+        let mut baked_tiles = Vec::with_capacity(tile_rects.len().max(1));
+        let mut total_bytes = 0usize;
+        if let Some((_temp_tex, ref temp_view, rect)) = extracted_atlas_src {
+            let (tile, bytes) = bake_one_tile(rect, temp_view);
+            total_bytes = total_bytes.saturating_add(bytes);
+            baked_tiles.push(tile);
+        } else {
+            for src_tile in &src_entry.tiles {
+                let (tile, bytes) = bake_one_tile(src_tile.rect, &src_tile.view);
+                total_bytes = total_bytes.saturating_add(bytes);
+                baked_tiles.push(tile);
+            }
         }
 
         Ok((
@@ -258,6 +335,7 @@ impl WgpuCompositor {
                 revision: key.source_revision,
                 tile_rects,
                 tiles: baked_tiles,
+                atlas: None,
             },
             total_bytes,
         ))

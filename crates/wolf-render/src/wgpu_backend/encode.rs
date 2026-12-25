@@ -1,11 +1,14 @@
 //! Scene quad partitioning, batch planning, staged pass orchestration, and quad pass recording.
 
 use super::WgpuCompositor;
+use super::atlas::uv_within_unit_bounds;
 use super::batch::{BatchPlanOptions, PlannedBatch, QuadPipelineKind, plan_draw_batches_refs_into};
 use super::pipelines::EncodeContext;
 use super::uniforms::{QuadInstance, SceneUniforms};
 use crate::RenderError;
-use wolf_core::render_scene::{DrawQuad, QuadGeometry, RenderLayer, RenderScene, TextureRef};
+use wolf_core::render_scene::{
+    DrawQuad, QuadGeometry, RenderLayer, RenderScene, TextureRef, TransitionKind,
+};
 
 type QuadRef<'a> = (&'a DrawQuad, QuadGeometry);
 pub(super) type PlannedMapSegments = Vec<(bool, Vec<PlannedBatch>)>;
@@ -232,17 +235,36 @@ impl WgpuCompositor {
             quads,
             &opts,
             |key| {
-                self.lookup_texture(key)
-                    .map(|t| ([t.width, t.height], t.tile_rects.as_slice(), t.revision))
+                self.lookup_texture(key).map(|t| {
+                    (
+                        [t.width, t.height],
+                        t.tile_rects.as_slice(),
+                        t.revision,
+                        t.atlas,
+                    )
+                })
             },
             all_instances,
         );
         for batch in &batches {
-            if self.lookup_texture(&batch.texture).is_none() {
+            if batch.atlas_page.is_none() && self.lookup_texture(&batch.texture).is_none() {
                 return Err(RenderError::MissingTexture(format!("{:?}", batch.texture)));
             }
         }
         Ok(batches)
+    }
+
+    fn record_planned_batch_metrics(&mut self, batches: &[PlannedBatch]) {
+        let mut atlas_batches = 0usize;
+        let mut atlas_instances = 0u32;
+        for b in batches {
+            if b.atlas_page.is_some() {
+                atlas_batches += 1;
+                atlas_instances = atlas_instances.saturating_add(b.instance_count);
+            }
+        }
+        self.atlas
+            .record_batch_metrics(batches.len(), atlas_batches, atlas_instances);
     }
 
     fn encode_scene_impl(
@@ -252,11 +274,13 @@ impl WgpuCompositor {
         scene: &RenderScene,
     ) -> Result<(), RenderError> {
         let result = self.encode_scene_passes(ctx, output_view, scene);
-        // Evict cold evictable textures (`last_used_frame < frame_generation`) at the end of
-        // every presented frame so active-frame textures stay resident while total VRAM stays
-        // within budget. Offscreen-only helper renders (e.g. map-only `<MAP_SCREENSHOT>`) skip
-        // eviction so UI textures used moments later in the same frame are not thrashed.
+        // Reclaim cold atlas pages and cold standalone textures at the end of every presented
+        // frame so active-frame textures stay resident while total VRAM stays within budget.
+        // Offscreen-only helper renders (e.g. map-only `<MAP_SCREENSHOT>`) skip eviction so UI
+        // textures used moments later in the same frame are not thrashed.
         if result.is_ok() && output_view.is_some() {
+            let min_pinned = self.frame_generation;
+            self.reclaim_cold_atlas_pages(ctx, min_pinned);
             self.evict_cold_textures();
         }
         result
@@ -269,6 +293,9 @@ impl WgpuCompositor {
         scene: &RenderScene,
     ) -> Result<(), RenderError> {
         let mut post_slot = 0usize;
+        if output_view.is_some() {
+            self.atlas.begin_frame_batch_metrics();
+        }
         self.prepare_frame_resources(ctx, scene, output_view.is_some(), &mut post_slot)?;
 
         let partitioned = PartitionedQuads::from_scene(scene);
@@ -289,6 +316,7 @@ impl WgpuCompositor {
             let combined = partitioned.into_all_combined();
             let mut all_instances = Vec::with_capacity(combined.len());
             let batches = self.plan_batches_into(&combined, scene, &mut all_instances)?;
+            self.record_planned_batch_metrics(&batches);
             self.ensure_instance_buffer(ctx.device, ctx.queue, &all_instances);
             self.record_quad_pass(ctx.encoder, out_view, Some(clear), &batches);
             self.offscreen_holds_last_scene = false;
@@ -305,6 +333,17 @@ impl WgpuCompositor {
             !flags.has_tone,
             &mut all_instances,
         )?;
+        if output_view.is_some() {
+            match &stage1_plan {
+                Stage1Plan::MapSegments(segments) => {
+                    for (_, seg_batches) in segments {
+                        self.record_planned_batch_metrics(seg_batches);
+                    }
+                }
+                Stage1Plan::Combined(batches) => self.record_planned_batch_metrics(batches),
+            }
+            self.record_planned_batch_metrics(&planned_post_tone);
+        }
         self.ensure_instance_buffer(ctx.device, ctx.queue, &all_instances);
 
         // Stage 1: render map + pre-tone (+ coalesced post-tone when `!has_tone`).
@@ -431,6 +470,33 @@ impl WgpuCompositor {
             self.sync_dynamic_images(ctx.device, ctx.queue, &scene.dynamic_images)?;
         }
 
+        // Promote any atlas-backed texture used as a full-screen `TransitionKind::Mask` or
+        // sampled with out-of-unit UVs (relying on hardware `ClampToEdge` beyond `[0, 1]`) to
+        // a standalone GPU texture via zero-readback GPU copy so edge semantics stay exact.
+        let mut to_promote: Vec<TextureRef> = Vec::new();
+        if let Some(tr) = &scene.transition
+            && let TransitionKind::Mask { texture } = &tr.kind
+            && self
+                .lookup_texture(texture)
+                .is_some_and(|e| e.atlas.is_some())
+        {
+            to_promote.push(texture.clone());
+        }
+        for quad in &scene.quads {
+            if quad.opacity != 0
+                && !uv_within_unit_bounds(quad.uv)
+                && self
+                    .lookup_texture(&quad.texture)
+                    .is_some_and(|e| e.atlas.is_some())
+                && !to_promote.contains(&quad.texture)
+            {
+                to_promote.push(quad.texture.clone());
+            }
+        }
+        for key in to_promote {
+            self.promote_atlas_texture_to_standalone(ctx, &key);
+        }
+
         // Bake any uncached ordered `290[pic]` conversion filter stacks ONCE on GPU before
         // drawing quads so filtered pictures hit the 1-tap `fs_normal_fast` path every frame.
         self.prepare_baked_filters(ctx, scene, post_slot)?;
@@ -547,19 +613,32 @@ impl WgpuCompositor {
                     pass.set_pipeline(pipeline);
                     last_pipeline = Some(pipe_key);
                 }
-                let Some(entry) = batch
-                    .baked_key
-                    .as_ref()
-                    .and_then(|bk| self.baked_filters.get(bk))
-                    .or_else(|| self.lookup_texture(&batch.texture))
-                else {
-                    continue;
-                };
-                let tile = &entry.tiles[batch.tile_index];
-                let tex_bg = if batch.linear_filter {
-                    &tile.linear_bind_group
+                let tex_bg = if let Some(page_idx) = batch.atlas_page {
+                    let Some(page) = self.atlas.page(page_idx) else {
+                        continue;
+                    };
+                    if batch.linear_filter {
+                        &page.linear_bind_group
+                    } else {
+                        &page.bind_group
+                    }
                 } else {
-                    &tile.bind_group
+                    let Some(entry) = batch
+                        .baked_key
+                        .as_ref()
+                        .and_then(|bk| self.baked_filters.get(bk))
+                        .or_else(|| self.lookup_texture(&batch.texture))
+                    else {
+                        continue;
+                    };
+                    let Some(tile) = entry.tiles.get(batch.tile_index) else {
+                        continue;
+                    };
+                    if batch.linear_filter {
+                        &tile.linear_bind_group
+                    } else {
+                        &tile.bind_group
+                    }
                 };
                 pass.set_bind_group(1, tex_bg, &[]);
                 pass.draw(

@@ -1,5 +1,6 @@
 //! `wgpu` bind group layouts, render pipelines, render targets, and post-pass submission helpers.
 
+use super::atlas::AtlasPlacement;
 use super::tiling::TextureTileRect;
 use super::uniforms::{PostUniforms, QuadInstance, SceneUniforms};
 use std::num::NonZeroU64;
@@ -19,6 +20,9 @@ pub(super) struct GpuTextureEntry {
     pub(super) revision: u64,
     pub(super) tile_rects: Vec<TextureTileRect>,
     pub(super) tiles: Vec<GpuTextureTile>,
+    /// When `Some`, pixel storage lives inside `WgpuCompositor::atlas` page `page_index` rather
+    /// than standalone `tiles` (which is empty).
+    pub(super) atlas: Option<AtlasPlacement>,
 }
 
 pub(super) struct RenderTarget {

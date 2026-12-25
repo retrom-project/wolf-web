@@ -1,5 +1,6 @@
 //! Painter's-order instanced draw batch planner for [`super::WgpuCompositor`].
 
+use super::atlas::AtlasPlacement;
 use super::filter_cache::BakedFilterKey;
 use super::tiling::{TextureTileRect, split_quad_across_tiles};
 use super::uniforms::QuadInstance;
@@ -10,7 +11,8 @@ use wolf_core::render_scene::{
     TextureRef,
 };
 
-pub(super) type TextureBatchInfo<'a> = ([u32; 2], &'a [TextureTileRect], u64);
+pub(super) type TextureBatchInfo<'a> =
+    ([u32; 2], &'a [TextureTileRect], u64, Option<AtlasPlacement>);
 
 /// Pipeline selector for a batched draw call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,6 +42,10 @@ pub struct PlannedBatch {
     /// When `Some`, this batch samples its GPU-baked filtered texture from [`super::BakedFilterCache`]
     /// instead of the raw source texture.
     pub baked_key: Option<BakedFilterKey>,
+    /// When `Some`, this batch binds dynamic texture atlas page `page_index` instead of a
+    /// standalone texture, allowing consecutive distinct small textures on the same page to
+    /// merge into a single instanced draw call.
+    pub atlas_page: Option<usize>,
     /// Tile index inside [`super::pipelines::GpuTextureEntry::tiles`] (`0` for all non-tiled textures).
     pub tile_index: usize,
     pub pipeline: QuadPipelineKind,
@@ -233,20 +239,29 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
         } else {
             Some(BakedFilterKey {
                 texture: quad.texture.clone(),
-                source_revision: info.map_or(0, |(_, _, rev)| rev),
+                source_revision: info.map_or(0, |(_, _, rev, _)| rev),
                 ops: ops.into_owned(),
             })
         };
+        let atlas_placement = if baked_key.is_none() {
+            info.and_then(|(_, _, _, atlas)| atlas)
+        } else {
+            None
+        };
+        let atlas_page = atlas_placement.map(|p| p.page_index);
         let linear_filter = crate::quad_uses_linear_filter(
             quad,
             geometry,
-            info.map(|(dims, _, _)| dims),
+            info.map(|(dims, _, _, _)| dims),
             opts.render_scale,
             opts.smooth_scaling,
             opts.map_smooth_zoom,
             opts.map_zoomed,
         );
-        let base_inst = QuadInstance::from_draw_quad_geometry(quad, geometry);
+        let mut base_inst = QuadInstance::from_draw_quad_geometry(quad, geometry);
+        if let Some(placement) = atlas_placement {
+            base_inst.uv_rect = placement.map_uv(quad.uv);
+        }
         let pass1 = QuadPipelineKind::from(quad.blend);
         // Conversion filters are pre-baked into cached textures, so unmasked Normal filtered quads
         // execute on `fs_normal_fast` (1 texture fetch/pixel, Early-Z preserved)!
@@ -260,6 +275,7 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
                 batches.push(PlannedBatch {
                     texture: quad.texture.clone(),
                     baked_key: baked_key.clone(),
+                    atlas_page,
                     tile_index,
                     pipeline: pass1,
                     instance_start: idx,
@@ -271,6 +287,7 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
                 batches.push(PlannedBatch {
                     texture: quad.texture.clone(),
                     baked_key: baked_key.clone(),
+                    atlas_page,
                     tile_index,
                     pipeline: QuadPipelineKind::PositiveTint,
                     instance_start: idx,
@@ -280,10 +297,16 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
                     clip_rect,
                 });
             } else if let Some(last) = batches.last_mut().filter(|b| {
-                b.pipeline == pass1
-                    && b.texture == quad.texture
-                    && b.baked_key == baked_key
-                    && b.tile_index == tile_index
+                let same_binding = if let Some(page) = atlas_page {
+                    b.atlas_page == Some(page) && b.baked_key.is_none()
+                } else {
+                    b.atlas_page.is_none()
+                        && b.texture == quad.texture
+                        && b.baked_key == baked_key
+                        && b.tile_index == tile_index
+                };
+                same_binding
+                    && b.pipeline == pass1
                     && b.linear_filter == linear_filter
                     && b.fast_shader == fast_shader
                     && b.clip_rect == clip_rect
@@ -294,6 +317,7 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
                 batches.push(PlannedBatch {
                     texture: quad.texture.clone(),
                     baked_key: baked_key.clone(),
+                    atlas_page,
                     tile_index,
                     pipeline: pass1,
                     instance_start: idx,
@@ -305,7 +329,7 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
             }
         };
 
-        if let Some((dims, tiles, _)) = info
+        if let Some((dims, tiles, _, None)) = info
             && tiles.len() > 1
         {
             let corners = [base_inst.c0, base_inst.c1, base_inst.c2, base_inst.c3];

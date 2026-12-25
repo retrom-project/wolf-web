@@ -1217,3 +1217,123 @@ fn video_picture_op150_emits_open_uploads_frames_and_closes_end_to_end() {
     // Late frame after close is safely ignored.
     assert!(!bridge.upload_video_frame(1, 160, 90, &green).unwrap());
 }
+
+#[test]
+fn pro_op1000_sub0_screenshot_and_sub1_mkdir_write_virtual_save_store() {
+    let mut auto_cmds = Vec::new();
+    // 1. Virtual mkdir (`sub=1`) on Save/shots (valid) + traversal path (rejected with warning).
+    push_cmd(&mut auto_cmds, 1000, &[1], 0, &["Save/shots"]);
+    push_cmd(&mut auto_cmds, 1000, &[1], 0, &["../escape_dir"]);
+    // 2. Virtual screenshot (`sub=0`) to PNG and JPEG inside Save/, plus rejected traversal & protected paths.
+    push_cmd(&mut auto_cmds, 1000, &[0], 0, &["Save/shots/cap.png"]);
+    push_cmd(&mut auto_cmds, 1000, &[0], 0, &["Save/shots/cap.jpg"]);
+    push_cmd(&mut auto_cmds, 1000, &[0], 0, &["../escape.png"]);
+    push_cmd(&mut auto_cmds, 1000, &[0], 0, &["BasicData/Game.dat"]);
+    // Set V[1] = 1 so autorun finishes cleanly after 1 pass.
+    push_cmd(&mut auto_cmds, 121, &[2_000_001, 1, 0, 0], 0, &[]);
+
+    let width = 10u32;
+    let height = 8u32;
+    let mut map = vec![0u8; 10];
+    map.extend_from_slice(b"WOLFM\0");
+    map.push(0x55);
+    map.extend_from_slice(&[0, 0, 0]);
+    push_u32(&mut map, 100);
+    map.push(0x66);
+    push_str(&mut map, "Pro1000Map");
+    push_u32(&mut map, 0);
+    push_u32(&mut map, width);
+    push_u32(&mut map, height);
+    push_u32(&mut map, 1);
+    let cells = (width * height) as usize;
+    for _ in 0..cells {
+        push_i32(&mut map, 0);
+    }
+    for _ in 0..(cells * 2) {
+        push_i32(&mut map, 100_000);
+    }
+    map.push(0x6F);
+    map.extend_from_slice(&[0x39, 0x30, 0x00, 0x00]);
+    push_u32(&mut map, 0);
+    push_str(&mut map, "AutoPro1000");
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 1);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x79);
+    push_i32(&mut map, -1);
+    push_str(&mut map, "");
+    map.extend_from_slice(&[2, 1, 255, 0]);
+    let mut cond0 = [0u8; 37];
+    cond0[0] = 1;
+    cond0[1] = (2 << 4) | 1;
+    cond0[5..9].copy_from_slice(&2_000_001i32.to_le_bytes());
+    map.extend_from_slice(&cond0);
+    map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
+    push_u32(&mut map, 0);
+    push_u32(&mut map, 7);
+    map.extend_from_slice(&auto_cmds);
+    push_u32(&mut map, 4);
+    map.extend_from_slice(&[0, 0, 0, 0]);
+    map.push(0x7A);
+    map.push(0x70);
+    map.push(0x66);
+
+    let mut files = synthetic_game_files();
+    for (path, data) in &mut files {
+        if path == "Data/MapData/Map000.mps" {
+            *data = map.clone();
+        }
+    }
+
+    let mut bridge = WebHostBridge::new("retrom:pro1000-e2e", 22050).unwrap();
+    let sources = wrap_sab_package(&bridge, files, Arc::new(AtomicU64::new(0)));
+    bridge.mount_sources(sources, &[]).unwrap();
+    bridge
+        .boot_engine(EngineConfig {
+            execution_mode: ExecutionMode::Strict,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+
+    bridge.step_engine_tick().unwrap();
+
+    // PNG screenshot must exist in virtual SaveStore and match the rendered framebuffer dimensions.
+    let png_bytes = bridge
+        .save_store()
+        .read_file("Save/shots/cap.png")
+        .unwrap()
+        .expect("op=1000 sub=0 must write PNG into SaveStore");
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let decoded = decode_image(png_bytes).unwrap();
+    let expected = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    assert_eq!(decoded.dimensions(), expected.dimensions());
+
+    // JPEG screenshot must exist with SOI header.
+    let jpg_bytes = bridge
+        .save_store()
+        .read_file("Save/shots/cap.jpg")
+        .unwrap()
+        .expect("op=1000 sub=0 must write JPEG when .jpg extension requested");
+    assert!(jpg_bytes.starts_with(&[0xFF, 0xD8]));
+
+    // Screenshots must NOT falsely flip gameplay progress status.
+    assert!(!bridge.save_store().status().progress);
+
+    // Rejected traversal/protected paths must not exist in SaveStore and must emit warnings.
+    let saved_names = bridge.save_store().list_named().unwrap();
+    assert_eq!(
+        saved_names,
+        vec![
+            "save/shots/cap.jpg".to_owned(),
+            "save/shots/cap.png".to_owned()
+        ]
+    );
+    let diags = bridge.drain_diagnostics();
+    assert!(diags.iter().any(|d| d.code == "PRO_1000_INVALID_PATH"));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "PRO_1000_SCREENSHOT_PROTECTED")
+    );
+}

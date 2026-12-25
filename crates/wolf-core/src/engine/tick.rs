@@ -59,6 +59,7 @@ impl WolfEngine {
                 return_to_title_requested: self.return_to_title_requested,
                 active_map_id: self.scene.as_ref().map(|s| s.map_id),
                 stuck_report: None,
+                pro_screenshot_paths: Vec::new(),
             });
         }
         let step_i32 = self.frame_step.max(1);
@@ -158,6 +159,8 @@ impl WolfEngine {
             }
         });
 
+        let pro_screenshot_paths = self.vm.take_pro_screenshots();
+
         Ok(TickOutput {
             tick: self.tick_count,
             render_scene,
@@ -168,6 +171,7 @@ impl WolfEngine {
             return_to_title_requested: self.return_to_title_requested,
             active_map_id,
             stuck_report,
+            pro_screenshot_paths,
         })
     }
 

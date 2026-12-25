@@ -314,6 +314,9 @@ pub struct Vm {
     /// Accumulated WOLF Pro `op=1000` `case 5` (`処理停止ウェイト`) freeze duration in ms.
     #[serde(skip)]
     pub(super) pending_pro_freeze_ms: i64,
+    /// Virtual `SaveStore` destination paths queued by WOLF Pro `op=1000` `sub=0` screenshot save.
+    #[serde(skip)]
+    pub(super) pending_pro_screenshots: Vec<String>,
 }
 
 /// Snapshot of a live VM fiber's execution location and wait condition for diagnostics (`--trace-waits`).
@@ -376,6 +379,7 @@ impl Vm {
             input_wait_resumed_this_tick: false,
             prev_input_before_tick: InputState::default(),
             pending_pro_freeze_ms: 0,
+            pending_pro_screenshots: Vec::new(),
         }
     }
 
@@ -412,7 +416,7 @@ impl Vm {
 
     fn record_stuck_event(&mut self, kind: &str, program: &ProgramId, pc: usize, detail: String) {
         let prog_str = format!("{program:?}");
-        if kind == "op123_edge"
+        if matches!(kind, "op123_edge" | "compat_logic_hazard")
             && let Some(last) = self.recent_stuck_events.back_mut()
             && last.kind == kind
             && last.program == prog_str
@@ -588,11 +592,17 @@ impl Vm {
         self.polled_input_device_mask_this_tick = 0;
         self.input_wait_resumed_this_tick = false;
         self.pending_pro_freeze_ms = 0;
+        self.pending_pro_screenshots.clear();
     }
 
     /// Takes any accumulated WOLF Pro `op=1000` `case 5` freeze wait (milliseconds) queued this tick.
     pub fn take_pro_freeze_ms(&mut self) -> i64 {
         std::mem::take(&mut self.pending_pro_freeze_ms)
+    }
+
+    /// Takes any virtual `SaveStore` screenshot paths queued by WOLF Pro `op=1000` `sub=0`.
+    pub fn take_pro_screenshots(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_pro_screenshots)
     }
 
     /// Takes any pending `220` save/load request queued during the tick.

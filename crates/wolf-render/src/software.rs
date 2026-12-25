@@ -23,9 +23,13 @@ use std::sync::Mutex;
 use wolf_core::render_scene::{DrawQuad, QuadGeometry, RenderLayer, RenderScene, TextureRef};
 
 /// Headless deterministic software renderer for [`RenderScene`].
+///
+/// Serves as the pixel-exact CPU test oracle, `screen_pixel_rgb` / software snapshot backend,
+/// and GPU-unavailable fallback; steady-state browser playback uses the `wgpu` GPU compositor.
 #[derive(Debug, Default)]
 pub struct SoftwareRenderer {
     baked_filter_cache: Mutex<BakedFilterCache>,
+    map_buffer_scratch: Mutex<Option<SoftwareSurface>>,
 }
 
 impl Clone for SoftwareRenderer {
@@ -38,6 +42,7 @@ impl SoftwareRenderer {
     pub fn new() -> Self {
         Self {
             baked_filter_cache: Mutex::new(BakedFilterCache::default()),
+            map_buffer_scratch: Mutex::new(None),
         }
     }
 
@@ -50,24 +55,42 @@ impl SoftwareRenderer {
         guard.stats()
     }
 
-    /// Rasterizes a complete [`RenderScene`] into a deterministic RGBA8 [`SoftwareSurface`].
+    /// Rasterizes a complete [`RenderScene`] into a newly allocated deterministic RGBA8 [`SoftwareSurface`].
     pub fn render_scene(
         &self,
         scene: &RenderScene,
         store: &SoftwareTextureStore,
     ) -> Result<SoftwareSurface, RenderError> {
+        let [w, h] = scene.backing_dimensions();
+        let mut target = SoftwareSurface {
+            width: w,
+            height: h,
+            rgba: Vec::new(),
+        };
+        self.render_scene_into(scene, store, &mut target)?;
+        Ok(target)
+    }
+
+    /// Rasterizes a complete [`RenderScene`] into an existing [`SoftwareSurface`], reusing its
+    /// RGBA backing allocation and internal map-filter scratch buffer across frames.
+    pub fn render_scene_into(
+        &self,
+        scene: &RenderScene,
+        store: &SoftwareTextureStore,
+        target: &mut SoftwareSurface,
+    ) -> Result<(), RenderError> {
         let scale = scene.effective_render_scale();
         let [w, h] = scene.backing_dimensions();
         let clear = scene
             .clear_color
             .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let mut target = SoftwareSurface::new(w, h, clear)?;
+        target.reset(w, h, clear)?;
         let screen_mask = build_screen_mask_scaled(w, h, scale, &scene.screen_mask_ops, store)?;
 
         // `scene_zoom` and `screen_shake` transform map-pass quad geometry directly and clip map
         // output to the zoomed `[0..vw, 0..vh]` viewport rect (`#106`) so `zoom < 100%` letterboxes
-        // with black borders matching native WOLF / Browser Woditor. Allocate `map_buffer` only
-        // when map HSB or blur filters are active.
+        // with black borders matching native WOLF / Browser Woditor. Allocate/reuse `map_buffer`
+        // only when map HSB or blur filters are active.
         let map_clip_px =
             crate::map_zoom_clip_rect(scene.viewport, scene.scene_zoom, scene.screen_shake).map(
                 |[x0, y0, x1, y1]| {
@@ -82,7 +105,18 @@ impl SoftwareRenderer {
             );
         let has_map_filter = scene.has_map_hsb_filter() || scene.has_map_blur_filter();
         let mut map_buffer = if has_map_filter {
-            Some(SoftwareSurface::new(w, h, [0, 0, 0, 0])?)
+            let mut reusable = self
+                .map_buffer_scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .unwrap_or(SoftwareSurface {
+                    width: 0,
+                    height: 0,
+                    rgba: Vec::new(),
+                });
+            reusable.reset(w, h, [0, 0, 0, 0])?;
+            Some(reusable)
         } else {
             None
         };
@@ -94,10 +128,6 @@ impl SoftwareRenderer {
             if quad.opacity == 0 {
                 continue;
             }
-            // If map quads (`MapParallax` or `MapTilePriority0`) rendered into `map_buffer` and
-            // an interleaved negative-ID picture layer (`BackgroundPicture` `<= -100_000` or
-            // `MapFloorPicture` `-99_999..=-1`) arrives next, flush the preceding map segment
-            // first so the picture composites cleanly in exact native order without double-zooming.
             let is_interleaved_map_pic = matches!(
                 quad.layer,
                 RenderLayer::BackgroundPicture(_)
@@ -108,28 +138,28 @@ impl SoftwareRenderer {
                 && map_buffer_dirty
                 && let Some(map_surf) = map_buffer.as_mut()
             {
-                blit_map_surface(&mut target, map_surf, scene);
+                blit_map_surface(target, map_surf, scene);
                 map_surf.rgba.fill(0);
                 map_buffer_dirty = false;
             }
             if !quad.layer.is_map_pass() && !map_flushed && !is_interleaved_map_pic {
-                if let Some(map_surf) = map_buffer.take()
+                if let Some(map_surf) = map_buffer.as_mut()
                     && map_buffer_dirty
                 {
-                    blit_map_surface(&mut target, &map_surf, scene);
+                    blit_map_surface(target, map_surf, scene);
                 }
                 map_buffer_dirty = false;
                 map_flushed = true;
             }
             if !quad.layer.affected_by_screen_tone() && !tone_applied {
-                if let Some(map_surf) = map_buffer.take()
+                if let Some(map_surf) = map_buffer.as_mut()
                     && map_buffer_dirty
                 {
-                    blit_map_surface(&mut target, &map_surf, scene);
+                    blit_map_surface(target, map_surf, scene);
                 }
                 map_buffer_dirty = false;
                 map_flushed = true;
-                apply_screen_tone(&mut target, scene.screen_tone);
+                apply_screen_tone(target, scene.screen_tone);
                 tone_applied = true;
             }
 
@@ -156,6 +186,7 @@ impl SoftwareRenderer {
                 style.clip_rect = map_clip_px;
             }
             if quad.layer.is_map_pass()
+                && !map_flushed
                 && let Some(map_surf) = map_buffer.as_mut()
             {
                 rasterize_quad(
@@ -169,7 +200,7 @@ impl SoftwareRenderer {
                 continue;
             }
             rasterize_quad(
-                &mut target,
+                target,
                 &tex,
                 &scaled_quad,
                 &style,
@@ -177,14 +208,18 @@ impl SoftwareRenderer {
             );
         }
 
-        if let Some(map_surf) = map_buffer.take()
-            && map_buffer_dirty
-        {
-            blit_map_surface(&mut target, &map_surf, scene);
+        if let Some(map_surf) = map_buffer.take() {
+            if map_buffer_dirty {
+                blit_map_surface(target, &map_surf, scene);
+            }
+            *self
+                .map_buffer_scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(map_surf);
         }
-        apply_post_effects(&mut target, scene, store, scale, tone_applied)?;
+        apply_post_effects(target, scene, store, scale, tone_applied)?;
 
-        Ok(target)
+        Ok(())
     }
 }
 

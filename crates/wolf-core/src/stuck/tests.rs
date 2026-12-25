@@ -1136,3 +1136,154 @@ fn issues_74_and_77_suppress_consumed_hold_irrelevant_keys_and_non_matching_para
         );
     }
 }
+
+#[test]
+fn p3_compat_logic_hazard_surfaces_in_stuck_recent_events_while_cosmetic_and_asset_missing_do_not()
+{
+    use crate::picture::PictureManager;
+
+    // 1. Cosmetic + AssetMissing degradations in Compat mode must NOT pollute recent_stuck_events.
+    {
+        struct MissingAssetHost;
+        impl crate::host::AssetHost for MissingAssetHost {
+            fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, crate::host::HostError> {
+                Err(crate::host::HostError::NotFound(path.to_owned()))
+            }
+            fn exists(&self, _path: &str) -> bool {
+                false
+            }
+            fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], crate::host::HostError> {
+                Err(crate::host::HostError::NotFound(path.to_owned()))
+            }
+        }
+
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("compat_cosmetic_and_asset".into());
+        lib.register_program(
+            prog.clone(),
+            "compat_cosmetic_and_asset",
+            vec![
+                // Cosmetic: optional external op=1000 submode=4
+                cmd(1000, vec![4], 0, vec![]),
+                // Cosmetic: invalid picture args
+                cmd(150, vec![0], 0, vec![]),
+                // AssetMissing: op=160 mask referencing nonexistent file
+                cmd(160, vec![0, 10], 0, vec!["Picture/missing_mask.png"]),
+                cmd(180, vec![1], 0, vec![]),
+            ],
+        );
+        let mut world = WorldState::new();
+        let mut pics = PictureManager::new(320, 240).unwrap();
+        let mut assets = MissingAssetHost;
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        let mut subs = VmSubsystems {
+            assets: Some(&mut assets),
+            pictures: Some(&mut pics),
+            ..VmSubsystems::default()
+        };
+        let report = vm
+            .tick(&lib, &mut world, &InputState::default(), &mut subs)
+            .unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "OPTIONAL_EXTERNAL_OPCODE"),
+            "cosmetic op=1000 sub=4 should emit diagnostic"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "INVALID_PICTURE_ARGS"),
+            "cosmetic op=150 invalid args should emit diagnostic"
+        );
+        assert!(
+            !vm.recent_stuck_events()
+                .iter()
+                .any(|e| e.kind == "compat_logic_hazard"),
+            "cosmetic & asset-missing degradations must not record compat_logic_hazard: {:?}",
+            vm.recent_stuck_events()
+        );
+    }
+
+    // 2. LogicHazard degradation (calling missing CommonEvent) MUST record `compat_logic_hazard`
+    //    (deduplicated across consecutive repeats) and surface inside `StuckReport.recent_events`.
+    {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::MapPage {
+            map_id: 0,
+            event_id: 0,
+            page_index: 0,
+        };
+        lib.register_program(
+            prog.clone(),
+            "compat_logic_hazard_stuck",
+            vec![
+                // 2-iteration loop executing the exact same failing op=210 PC twice -> deduplicated with repeat_count=2
+                cmd(179, vec![2], 0, vec![]),
+                cmd(210, vec![500_099, 0], 1, vec![]),
+                cmd(498, vec![], 0, vec![]),
+                // Then deadlock on disabled Choice so StuckDetector fires
+                cmd(126, vec![0x2F7], 0, vec![]),
+                cmd(102, vec![0x02], 0, vec!["WAIT_A", "WAIT_B"]),
+                cmd(401, vec![1], 0, vec![]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        let mut world = WorldState::new();
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: ExecutionMode::Compat,
+            ..VmConfig::default()
+        });
+        vm.spawn_main_if_idle(prog, VarContext::default(), &lib)
+            .unwrap();
+        let mut det = StuckDetector::new(120);
+        let scene = RenderScene::new(320, 240);
+        let inp = InputState::default();
+        let mut fired = None;
+        for tick in 1..=150u64 {
+            vm.tick(&lib, &mut world, &inp, &mut VmSubsystems::default())
+                .unwrap();
+            if let Some(rep) = observe_vm(
+                &mut det,
+                tick,
+                Some(0),
+                0,
+                &VmTickCtx {
+                    vm: &vm,
+                    lib: &lib,
+                    world: &world,
+                    inp: &inp,
+                    scene: &scene,
+                },
+            ) {
+                fired = Some(rep);
+                break;
+            }
+        }
+        let rep = fired.expect("StuckDetector must fire on disabled Choice");
+        let hazard_events: Vec<_> = rep
+            .recent_events
+            .iter()
+            .filter(|e| e.kind == "compat_logic_hazard")
+            .collect();
+        assert_eq!(
+            hazard_events.len(),
+            1,
+            "consecutive identical logic hazards at the same PC must be deduplicated, got {hazard_events:?}"
+        );
+        assert_eq!(hazard_events[0].repeat_count, 2);
+        assert!(
+            hazard_events[0].detail.contains("MISSING_COMMON_EVENT"),
+            "detail must identify the hazard code: {:?}",
+            hazard_events[0]
+        );
+    }
+}

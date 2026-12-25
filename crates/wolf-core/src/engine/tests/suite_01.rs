@@ -705,7 +705,7 @@ fn issue_92_cross_tick_diagnostic_dedup_suppresses_per_frame_flooding() {
             span: Span::new(0, 0),
             opcode: 123,
             indent: 0,
-            args: vec![2_000_000, 0x501],
+            args: vec![2_000_000, 0x701],
             strings: vec![],
             movement: None,
             extension: None,

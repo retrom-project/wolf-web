@@ -1,20 +1,26 @@
-//! WOLF Pro extended opcode `1000` (`GamePro.exe` `sub_6F4020`: file copy, file delete, freeze).
+//! WOLF Pro extended opcode `1000` (`GamePro.exe` `sub_6F4020`: screenshot, mkdir, file copy,
+//! file delete, freeze).
 
 use super::step::{StepContext, StepFrame};
 use super::{Vm, VmError};
 use crate::host::{Diagnostic, DiagnosticSeverity, push_diagnostic_dedup};
 use crate::save::SaveError;
 
+/// Maximum virtual screenshot saves queued within a single 60Hz tick (`op=1000 sub=0`).
+const MAX_PRO_SCREENSHOTS_PER_TICK: usize = 4;
+
 impl Vm {
     /// `1000`: WOLF Pro extended operations (`GamePro.exe` `sub_6F4020`, `args[0]` = submode):
+    /// - `0`: Capture current framebuffer PNG to virtual [`crate::host::SaveStore`] (`strings[0]`).
+    /// - `1`: Virtual directory creation (`strings[0]` validated against traversal & protected roots).
     /// - `2`: Copy file (`strings[0]` -> `strings[1]`) backed by virtual [`crate::host::SaveStore`]
     ///   (with VFS read fallback for pre-bundled sources).
     /// - `3`: Delete file (`strings[0]`) from [`crate::host::SaveStore`] (rejecting `Data/` &
     ///   `BasicData/` per native `GamePro.exe` `0x6f49f2`).
     /// - `5`: Millisecond processing-stop wait (`args[1]`, `処理停止ウェイト`), accumulated into
     ///   `pending_pro_freeze_ms` matching `dword_1048964 = (dword_1048964 + delta).max(0)`.
-    /// - `0 | 1 | 4 | 6 | _`: Desktop-only screenshot-to-disk / mkdir / exe-restart submodes,
-    ///   degraded cleanly via `OPTIONAL_EXTERNAL_OPCODE`.
+    /// - `4 | 6 | _`: Desktop-only exe-restart / external submodes, degraded cleanly via
+    ///   `OPTIONAL_EXTERNAL_OPCODE`.
     pub(super) fn exec_pro_feature_1000(
         &mut self,
         frame: &StepFrame<'_>,
@@ -22,6 +28,8 @@ impl Vm {
     ) -> Result<(), VmError> {
         let submode = frame.cmd.args.first().copied().unwrap_or(-1);
         match submode {
+            0 => self.exec_pro_screenshot_1000(frame, step)?,
+            1 => self.exec_pro_mkdir_1000(frame, step)?,
             2 => self.exec_pro_copy_file_1000(frame, step)?,
             3 => self.exec_pro_delete_file_1000(frame, step)?,
             5 => {
@@ -43,6 +51,93 @@ impl Vm {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn exec_pro_screenshot_1000(
+        &mut self,
+        frame: &StepFrame<'_>,
+        step: &mut StepContext<'_, '_>,
+    ) -> Result<(), VmError> {
+        let dst_raw = frame.cmd.strings.first().map_or("", |s| s.text.as_str());
+        let dst_expanded = step.world.expand_text(dst_raw, frame.ctx)?;
+        let candidate = if dst_expanded.trim().is_empty() {
+            "Save/ScreenShot.png".to_owned()
+        } else {
+            dst_expanded
+        };
+        let Some(dst_norm) = normalize_pro_file_path(&candidate) else {
+            push_diagnostic_dedup(
+                &mut step.report.diagnostics,
+                Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "PRO_1000_INVALID_PATH",
+                    format!("1000 screenshot rejected invalid path {candidate:?}"),
+                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                ),
+            );
+            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+            return Ok(());
+        };
+        if is_protected_pro_write_path(&dst_norm) {
+            push_diagnostic_dedup(
+                &mut step.report.diagnostics,
+                Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "PRO_1000_SCREENSHOT_PROTECTED",
+                    format!("1000 screenshot rejected protected path {dst_norm:?}"),
+                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                ),
+            );
+            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+            return Ok(());
+        }
+        if self.pending_pro_screenshots.len() < MAX_PRO_SCREENSHOTS_PER_TICK
+            && !self.pending_pro_screenshots.contains(&dst_norm)
+        {
+            self.pending_pro_screenshots.push(dst_norm);
+        }
+        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+        Ok(())
+    }
+
+    fn exec_pro_mkdir_1000(
+        &mut self,
+        frame: &StepFrame<'_>,
+        step: &mut StepContext<'_, '_>,
+    ) -> Result<(), VmError> {
+        let dir_raw = frame.cmd.strings.first().map_or("", |s| s.text.as_str());
+        let dir_expanded = step.world.expand_text(dir_raw, frame.ctx)?;
+        let trimmed = dir_expanded.trim().trim_end_matches(['/', '\\']);
+        let Some(dir_norm) = normalize_pro_file_path(trimmed) else {
+            push_diagnostic_dedup(
+                &mut step.report.diagnostics,
+                Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "PRO_1000_INVALID_PATH",
+                    format!("1000 mkdir rejected invalid path {dir_expanded:?}"),
+                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                ),
+            );
+            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+            return Ok(());
+        };
+        if is_protected_pro_delete_path(&dir_norm) || is_protected_pro_write_path(&dir_norm) {
+            push_diagnostic_dedup(
+                &mut step.report.diagnostics,
+                Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "PRO_1000_MKDIR_PROTECTED",
+                    format!("1000 mkdir rejected protected path {dir_norm:?}"),
+                    Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                ),
+            );
+            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+            return Ok(());
+        }
+        // Virtual `SaveStore` materializes parent directory prefixes implicitly on file write,
+        // so validated non-protected directory creation succeeds as a clean no-op.
+        self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())
     }
 

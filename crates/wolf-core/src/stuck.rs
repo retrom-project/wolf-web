@@ -214,6 +214,7 @@ pub fn decode_op123_flags(flags: i32) -> (&'static str, &'static str) {
         2 => "Gamepad",
         3 => "Mouse",
         4 => "AnalogStick",
+        5 => "GamepadPov",
         6 => "Touch",
         _ => "Unknown",
     };

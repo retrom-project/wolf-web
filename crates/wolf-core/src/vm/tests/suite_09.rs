@@ -103,8 +103,8 @@ fn issue_86_out_of_range_route_party_effect_branch_input_emit_diagnostics_in_com
             "UNSUPPORTED_112_OPERATOR",
         ),
         (
-            "op123_unknown_device_5",
-            vec![cmd(123, vec![2_000_001, 0x500], 0, vec![])],
+            "op123_unknown_device_7",
+            vec![cmd(123, vec![2_000_001, 0x700], 0, vec![])],
             "UNSUPPORTED_123_DEVICE",
         ),
     ];
@@ -1075,4 +1075,176 @@ fn issue_109_op123_device6_touch_queries_xy_id_bounds_and_disable_gate() {
     vm.tick(&lib, &mut world, &touched, &mut subs).unwrap();
     assert_eq!(world.globals.number(12), 7);
     assert_eq!(world.globals.number(13), 555);
+}
+
+#[test]
+fn p2_op123_device_0x500_pov_dpad_selectors_edges_wait_and_pad_gate() {
+    use crate::stuck::decode_op123_flags;
+
+    assert_eq!(decode_op123_flags(0x501), ("GamepadPov", "Level"));
+    assert_eq!(decode_op123_flags(0x20503), ("GamepadPov", "RisingEdge"));
+    assert_eq!(decode_op123_flags(0x30506), ("GamepadPov", "FallingEdge"));
+
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("op123_pov".into());
+    lib.register_program(
+        prog.clone(),
+        "op123_pov",
+        vec![
+            // Tick 1 (POV Up+Right = 0x09): query all 8 selectors 0x501..=0x508.
+            cmd(123, vec![2_000_000, 0x501], 0, vec![]), // dir4 (priority down/left/right/up -> right=6)
+            cmd(123, vec![2_000_001, 0x502], 0, vec![]), // dir8 -> up-right=9
+            cmd(123, vec![2_000_002, 0x503], 0, vec![]), // up -> 8
+            cmd(123, vec![2_000_003, 0x504], 0, vec![]), // down -> 0
+            cmd(123, vec![2_000_004, 0x505], 0, vec![]), // left -> 0
+            cmd(123, vec![2_000_005, 0x506], 0, vec![]), // right -> 6
+            cmd(123, vec![2_000_006, 0x507], 0, vec![]), // vert -> 8
+            cmd(123, vec![2_000_007, 0x508], 0, vec![]), // horiz -> 6
+            cmd(123, vec![2_000_008, 0x20503], 0, vec![]), // rising edge up -> 8
+            cmd(180, vec![1], 0, vec![]),
+            // Tick 2 (POV held Up+Right): rising edge must be 0, falling edge 0.
+            cmd(123, vec![2_000_009, 0x20503], 0, vec![]),
+            cmd(123, vec![2_000_010, 0x30503], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+            // Tick 3 (POV released): falling edge up -> 8.
+            cmd(123, vec![2_000_011, 0x30503], 0, vec![]),
+            // Disable gamepad via op=126 (`0x1000_0102`: raw device mode + disable + sub=2 pad) and verify POV returns 0.
+            cmd(126, vec![0x1000_0102], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+            // Tick 4 (POV Down+Left = 0x06 while pad disabled): returns 0.
+            cmd(123, vec![2_000_012, 0x502], 0, vec![]),
+            // Re-enable gamepad (`0x1000_0002`) and wait on POV 4-dir (`0x581`).
+            cmd(126, vec![0x1000_0002], 0, vec![]),
+            cmd(123, vec![2_000_013, 0x581], 0, vec![]),
+            cmd(121, vec![2_000_014, 777, 0, 0], 0, vec![]),
+        ],
+    );
+
+    let mut world = WorldState::new();
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Strict,
+        ..VmConfig::default()
+    });
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+
+    // Tick 1: POV Up (bit 0) + Right (bit 3) = 0x09.
+    let mut pov_ur = InputState::default();
+    pov_ur.set_pad_pov_dpad(0x09);
+    vm.tick(&lib, &mut world, &pov_ur, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.globals.number(0), 8);
+    assert_eq!(world.globals.number(1), 9);
+    assert_eq!(world.globals.number(2), 8);
+    assert_eq!(world.globals.number(3), 0);
+    assert_eq!(world.globals.number(4), 0);
+    assert_eq!(world.globals.number(5), 6);
+    assert_eq!(world.globals.number(6), 8);
+    assert_eq!(world.globals.number(7), 6);
+    assert_eq!(world.globals.number(8), 8);
+    assert_ne!(vm.polled_input_device_mask_this_tick() & 0x04, 0);
+
+    // Tick 2: held -> rising/falling edges both 0.
+    vm.tick(&lib, &mut world, &pov_ur, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.globals.number(9), 0);
+    assert_eq!(world.globals.number(10), 0);
+
+    // Tick 3: released -> falling edge up = 8.
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+    assert_eq!(world.globals.number(11), 8);
+
+    // Tick 4: Down+Left (0x06) while pad disabled -> 0, then re-enables pad and pauses at wait 0x581.
+    let mut pov_dl = InputState::default();
+    pov_dl.set_pad_pov_dpad(0x06);
+    vm.tick(&lib, &mut world, &pov_dl, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.globals.number(12), 0);
+    assert_eq!(world.globals.number(14), 0, "must wait on 0x581");
+
+    // Tick 5: no POV input -> stays suspended.
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+    assert_eq!(world.globals.number(14), 0);
+
+    // Tick 6: POV Left (bit 2 = 0x04) -> wait resumes with 4 and sets sentinel 777.
+    let mut pov_left = InputState::default();
+    pov_left.set_pad_pov_dpad(0x04);
+    vm.tick(&lib, &mut world, &pov_left, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.globals.number(13), 4);
+    assert_eq!(world.globals.number(14), 777);
+}
+
+#[test]
+fn p2_op160_kind_neg2_preserves_prior_transition_kind_and_mask() {
+    use crate::picture::PictureManager;
+    use crate::render_scene::TransitionKind;
+
+    let mut pics = PictureManager::new(320, 240).unwrap();
+    // 1. Configure mask transition kind=0 with duration=30, gate=true.
+    pics.execute(
+        160,
+        &[0, 0x10000 | 30],
+        &[0, 0x10000 | 30],
+        "Picture/wipe_mask.png",
+        |_| Ok([320, 240]),
+    )
+    .unwrap();
+
+    // 2. Update with kind=-2 ("keep current effect"): duration=12, gate=false.
+    pics.execute(160, &[-2, 12], &[-2, 12], "", |_| {
+        Err("kind=-2 must not re-lookup mask asset".into())
+    })
+    .unwrap();
+
+    // 3. Prepare (161) and start (162) -> active transition must keep mask_path + new duration/gate!
+    pics.execute(161, &[], &[], "", |_| Ok([1, 1])).unwrap();
+    pics.execute(162, &[], &[], "", |_| Ok([1, 1])).unwrap();
+    assert!(pics.transition_active());
+    assert!(
+        !pics.vm_blocked(),
+        "kind=-2 cleared gate flag so VM must not block"
+    );
+
+    let scene = pics.emit_render_scene(Vec::new()).unwrap();
+    let tr = scene
+        .transition
+        .expect("active transition must appear in RenderScene");
+    assert_eq!(
+        tr.kind,
+        TransitionKind::Mask {
+            texture: crate::render_scene::TextureRef::ImagePath("Picture/wipe_mask.png".into())
+        }
+    );
+
+    // Progress finishes in 12 ticks (not the old 30 ticks).
+    for _ in 0..12 {
+        pics.tick(1).unwrap();
+    }
+    let done_scene = pics.emit_render_scene(Vec::new()).unwrap();
+    assert!(
+        done_scene
+            .transition
+            .as_ref()
+            .is_none_or(|t| t.progress >= 1.0),
+        "updated 12-tick duration must complete by tick 12"
+    );
+
+    // 4. Verify kind < -2 is still rejected as Unsupported.
+    let err = pics
+        .execute(160, &[-3, 10], &[-3, 10], "", |_| Ok([1, 1]))
+        .unwrap_err();
+    assert!(matches!(err, PictureError::Unsupported(_)));
 }

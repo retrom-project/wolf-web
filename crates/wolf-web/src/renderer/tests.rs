@@ -141,3 +141,92 @@ fn reset_captures_invalidates_dynamic_text_keys_without_evicting_static_images()
     assert!(renderer.has_texture(&cap_key));
     assert!(!renderer.has_texture(&txt_key));
 }
+
+#[test]
+fn software_target_reuses_framebuffer_when_unique_and_cows_when_shared() {
+    use wolf_render::software::{SoftwareRenderer, SoftwareSurface, SoftwareTextureStore};
+
+    let mut renderer = WebRenderer::new_software();
+    let red = TextureRef::ImagePath("Picture/red.png".into());
+    let green = TextureRef::ImagePath("Picture/green.png".into());
+    let blue = TextureRef::ImagePath("Picture/blue.png".into());
+    renderer
+        .upload_rgba_texture(red.clone(), 2, 2, &[255, 0, 0, 255].repeat(4))
+        .unwrap();
+    renderer
+        .upload_rgba_texture(green.clone(), 2, 2, &[0, 255, 0, 255].repeat(4))
+        .unwrap();
+    renderer
+        .upload_rgba_texture(blue.clone(), 2, 2, &[0, 0, 255, 255].repeat(4))
+        .unwrap();
+
+    let make_scene = |tex: TextureRef, x: f32| {
+        let mut scene = RenderScene::new(8, 8);
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(100_001),
+            texture: tex,
+            uv: UvRect::FULL,
+            geometry: QuadGeometry::Rect {
+                x,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        scene
+    };
+
+    // Frame 1 allocates framebuffer.
+    renderer.render_scene(&make_scene(red, 0.0)).unwrap();
+    let ptr1 = renderer.last_software_surface().unwrap().rgba.as_ptr();
+    assert_eq!(
+        renderer.last_software_surface().unwrap().pixel(1, 1),
+        [255, 0, 0, 255]
+    );
+
+    // Frame 2 with no external Arc reference must reuse the exact same allocation in place
+    // and clear prior pixels cleanly.
+    renderer.render_scene(&make_scene(green, 4.0)).unwrap();
+    let ptr2 = renderer.last_software_surface().unwrap().rgba.as_ptr();
+    assert_eq!(ptr2, ptr1, "unique SoftwareTarget surface must be reused");
+    assert_eq!(
+        renderer.last_software_surface().unwrap().pixel(1, 1),
+        [0, 0, 0, 255]
+    );
+    assert_eq!(
+        renderer.last_software_surface().unwrap().pixel(5, 1),
+        [0, 255, 0, 255]
+    );
+
+    // Holding an Arc clone forces copy-on-write on Frame 3 so the shared snapshot stays immutable.
+    let held_frame2 = renderer.last_software_surface_arc().unwrap();
+    renderer.render_scene(&make_scene(blue, 0.0)).unwrap();
+    let ptr3 = renderer.last_software_surface().unwrap().rgba.as_ptr();
+    assert_ne!(
+        ptr3, ptr2,
+        "shared Arc snapshot must not be overwritten in place"
+    );
+    assert_eq!(held_frame2.pixel(5, 1), [0, 255, 0, 255]);
+    assert_eq!(
+        renderer.last_software_surface().unwrap().pixel(1, 1),
+        [0, 0, 255, 255]
+    );
+
+    // Direct `SoftwareRenderer::render_scene_into` also reuses target buffer across equal frames
+    // and resizes cleanly on dimension changes.
+    let sw = SoftwareRenderer::new();
+    let store = SoftwareTextureStore::new();
+    let mut surface = SoftwareSurface::new(8, 8, [0, 0, 0, 255]).unwrap();
+    let base_ptr = surface.rgba.as_ptr();
+    sw.render_scene_into(&RenderScene::new(8, 8), &store, &mut surface)
+        .unwrap();
+    assert_eq!(surface.rgba.as_ptr(), base_ptr);
+    sw.render_scene_into(&RenderScene::new(16, 12), &store, &mut surface)
+        .unwrap();
+    assert_eq!((surface.width, surface.height), (16, 12));
+}

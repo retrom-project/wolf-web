@@ -202,8 +202,25 @@ impl SoftwareTarget {
     }
 
     /// Render `scene` and (when bound on `wasm32`) blit the resulting RGBA frame to `OffscreenCanvas` 2D.
+    ///
+    /// Reuses the previous [`SoftwareSurface`] RGBA allocation in place whenever no external
+    /// handle (e.g. `last_surface_arc`) still shares ownership of the prior frame.
     pub fn render_scene(&mut self, scene: &RenderScene) -> Result<&SoftwareSurface, WebHostError> {
-        let surface = self.renderer.render_scene(scene, &self.textures)?;
+        let reused = if let Some(reusable) = self.last_surface.as_mut().and_then(Arc::get_mut) {
+            self.renderer
+                .render_scene_into(scene, &self.textures, reusable)?;
+            true
+        } else {
+            false
+        };
+        let surface: &SoftwareSurface = if reused {
+            self.last_surface
+                .as_deref()
+                .ok_or_else(|| WebHostError::Gpu("software surface missing after reuse".into()))?
+        } else {
+            let surface = self.renderer.render_scene(scene, &self.textures)?;
+            self.last_surface.insert(Arc::new(surface))
+        };
         #[cfg(target_arch = "wasm32")]
         if let Some((canvas, ctx)) = &self.canvas_2d {
             if canvas.width() != surface.width {
@@ -222,7 +239,7 @@ impl SoftwareTarget {
             ctx.put_image_data(&image_data, 0.0, 0.0)
                 .map_err(|err| WebHostError::Gpu(format!("putImageData failed: {err:?}")))?;
         }
-        Ok(&**self.last_surface.insert(Arc::new(surface)))
+        Ok(surface)
     }
 
     /// Access the most recently rendered RGBA framebuffer, if any.

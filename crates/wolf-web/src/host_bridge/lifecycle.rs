@@ -360,6 +360,29 @@ impl WebHostBridge {
 
         let draw_clock = FrameClock::now();
         self.render_scene_with_mode(tick_out.render_scene, mode)?;
+        if !tick_out.pro_screenshot_paths.is_empty() {
+            let mut cached_png: Option<Vec<u8>> = None;
+            let mut cached_jpg: Option<Vec<u8>> = None;
+            for path in tick_out.pro_screenshot_paths {
+                let is_jpeg = Path::new(&path).extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
+                });
+                let encoded = if is_jpeg {
+                    if cached_jpg.is_none() {
+                        cached_jpg = self.screenshot_jpeg(90).ok();
+                    }
+                    cached_jpg.as_deref()
+                } else {
+                    if cached_png.is_none() {
+                        cached_png = self.screenshot_png().ok();
+                    }
+                    cached_png.as_deref()
+                };
+                if let Some(bytes) = encoded {
+                    let _ = self.save_store.write_file(&path, bytes);
+                }
+            }
+        }
         if !closed_video_ids.is_empty() {
             self.evict_closed_video_textures(&closed_video_ids);
         }

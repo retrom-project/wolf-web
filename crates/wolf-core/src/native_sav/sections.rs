@@ -356,6 +356,35 @@ fn read_sec3_audio_v108(
     Some(())
 }
 
+fn read_sec3_key_assigns_v101(
+    r: &mut SavReader<'_>,
+    world: &mut WorldState,
+    media: &mut NativeSystemMedia,
+) -> Option<()> {
+    let keys = [r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?];
+    let eff = if keys == [0; 6] {
+        DEFAULT_NATIVE_KEY_ASSIGNS
+    } else {
+        keys
+    };
+    media.key_assigns = eff;
+    // GamePro.exe `0x9624b0..0x9625eb`: interleaved `(kbd, pad_mask)` pairs for Decide/Cancel/Sub
+    // map to `Sys[52..=54]` (100+DIK) and `Sys[55..=57]` (`301..=320`) + `SysS[1..=6]` labels.
+    for (sys_idx, raw_key) in [(52, eff[0]), (53, eff[2]), (54, eff[4])] {
+        if (100..=355).contains(&raw_key) {
+            world.systems.set_number(sys_idx, raw_key);
+            world.sync_binding_label(sys_idx, raw_key);
+        }
+    }
+    for (sys_idx, raw_mask) in [(55, eff[1]), (56, eff[3]), (57, eff[5])] {
+        if let Some(code) = pad_mask_to_sys_code(raw_mask) {
+            world.systems.set_number(sys_idx, code);
+            world.sync_binding_label(sys_idx, code);
+        }
+    }
+    Some(())
+}
+
 fn read_sec3_system_v100_to_v119(
     r: &mut SavReader<'_>,
     sver: u16,
@@ -380,27 +409,7 @@ fn read_sec3_system_v100_to_v119(
         world.systems.set_number(60, r.i32()?);
     }
     if sver >= 101 {
-        let keys = [r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?];
-        let eff = if keys == [0; 6] {
-            DEFAULT_NATIVE_KEY_ASSIGNS
-        } else {
-            keys
-        };
-        media.key_assigns = eff;
-        // GamePro.exe `0x9624b0..0x9625eb`: interleaved `(kbd, pad_mask)` pairs for Decide/Cancel/Sub
-        // map to `Sys[52..=54]` (100+DIK) and `Sys[55..=57]` (`301..=320`) + `SysS[1..=6]` labels.
-        for (sys_idx, raw_key) in [(52, eff[0]), (53, eff[2]), (54, eff[4])] {
-            if (100..=355).contains(&raw_key) {
-                world.systems.set_number(sys_idx, raw_key);
-                world.sync_binding_label(sys_idx, raw_key);
-            }
-        }
-        for (sys_idx, raw_mask) in [(55, eff[1]), (56, eff[3]), (57, eff[5])] {
-            if let Some(code) = pad_mask_to_sys_code(raw_mask) {
-                world.systems.set_number(sys_idx, code);
-                world.sync_binding_label(sys_idx, code);
-            }
-        }
+        read_sec3_key_assigns_v101(r, world, media)?;
     }
     if sver >= 102 {
         world.systems.set_number(37, i32::from(r.i16()?));
@@ -408,13 +417,11 @@ fn read_sec3_system_v100_to_v119(
     if sver >= 103 {
         // GamePro.exe `GetSysString` `0x9f754d`/`0x9f755e`: `CSystem+0xa04` = `SysS[26]` (text
         // prefix), `CSystem+0xa1c` = `SysS[27]` (text suffix).
-        let s26 = r.str_u16()?;
-        let s27 = r.str_u16()?;
-        if !s26.is_empty() {
-            let _ = world.systems.set_string(26, s26);
-        }
-        if !s27.is_empty() {
-            let _ = world.systems.set_string(27, s27);
+        for slot in [26, 27] {
+            let s = r.str_u16()?;
+            if !s.is_empty() {
+                let _ = world.systems.set_string(slot, s);
+            }
         }
     }
     read_sys_i32_if(r, sver, 104, world, 28)?;
@@ -429,13 +436,11 @@ fn read_sec3_system_v100_to_v119(
     if sver >= 109 {
         // GamePro.exe `GetSysString` `0x9f756f`/`0x9f7580`: `CSystem+0xa84` = `SysS[30]` (map
         // parallax image path), `CSystem+0xa9c` = `SysS[31]` (map fog image path).
-        let s30 = r.str_u16()?;
-        let s31 = r.str_u16()?;
-        if !s30.is_empty() {
-            let _ = world.systems.set_string(30, s30);
-        }
-        if !s31.is_empty() {
-            let _ = world.systems.set_string(31, s31);
+        for slot in [30, 31] {
+            let s = r.str_u16()?;
+            if !s.is_empty() {
+                let _ = world.systems.set_string(slot, s);
+            }
         }
         world.systems.set_number(74, i32::from(r.u8()? != 0));
     }

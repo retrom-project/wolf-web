@@ -543,7 +543,7 @@ fn apply_native_party_and_camera(
     let mut parallax = MapParallaxState::load_for_map(decoded.map_id, world, None);
     if !saved_parallax_path.is_empty() {
         let normalized = saved_parallax_path.trim().replace('\\', "/");
-        parallax.path = normalized.clone();
+        parallax.path.clone_from(&normalized);
         parallax.parallax_id = saved_parallax_id;
         parallax.scroll_x = saved_parallax_sx;
         parallax.scroll_y = saved_parallax_sy;

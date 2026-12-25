@@ -87,6 +87,64 @@ struct CharaTail {
     shake: Option<NativeActorShake>,
 }
 
+fn read_chara_v147_attached(r: &mut SavReader<'_>) -> Option<Vec<NativeAttachedPicture>> {
+    // GamePro.exe `0x9f9500..0x9f9665` / `0xa11700..0xa11930`: 4 layer buckets
+    // (`bucket 0..=3` -> `relative_layer = bucket - 1` i.e. `-1, 0, 1, 2`), each containing
+    // `(pic_id: i32, ignore_map_zoom: i32)` pairs.
+    let mut attached_pictures = Vec::new();
+    let n1 = r.count_i32()?;
+    for bucket in 0..n1 {
+        let n2 = r.count_i32()?;
+        if n2 > MAX_ATTACHED_PICTURES {
+            return None;
+        }
+        for _ in 0..n2 {
+            let pic_id = r.i32()?;
+            let ignore_map_zoom = r.i32()? != 0;
+            if bucket < 4 && attached_pictures.len() < MAX_ATTACHED_PICTURES {
+                attached_pictures.push(NativeAttachedPicture {
+                    pic_id,
+                    relative_layer: (bucket as i32) - 1,
+                    ignore_map_zoom,
+                });
+            }
+        }
+    }
+    Some(attached_pictures)
+}
+
+fn read_chara_v157_flash_shake(
+    r: &mut SavReader<'_>,
+) -> Option<(Option<NativeActorFlash>, Option<NativeActorShake>)> {
+    if r.u8()? == 0 {
+        return Some((None, None));
+    }
+    // GamePro.exe `0x9f99e4..0x9f9ba0` / `0xa3ee0a..0xa3eeb8`:
+    // `[+0xd8..+0xe0]` flash `(packed_rgb, rem, dur)`,
+    // `[+0xe4..+0xf4]` shake `(x, y, count, leg, rem)`.
+    let fl_rgb = unpack_chara_signed_rgb(r.i32()?);
+    let fl_rem = r.i32()?;
+    let fl_dur = r.i32()?;
+    let flash = (fl_dur > 0 && fl_rem > 0).then_some(NativeActorFlash {
+        channels: fl_rgb,
+        duration: fl_dur,
+        remaining: fl_rem,
+    });
+    let sh_x = r.i32()?;
+    let sh_y = r.i32()?;
+    let sh_cnt = r.i32()?;
+    let sh_leg = r.i32()?;
+    let sh_rem = r.i32()?;
+    let shake = (sh_cnt > 0 && sh_leg > 0).then_some(NativeActorShake {
+        x: sh_x,
+        y: sh_y,
+        count: sh_cnt,
+        leg: sh_leg,
+        remaining: sh_rem,
+    });
+    Some((flash, shake))
+}
+
 fn read_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<CharaTail> {
     let mut overlay_graphics = Vec::new();
     let mut forced_cell = None;
@@ -96,8 +154,7 @@ fn read_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<CharaTail> {
     if sver >= 138 {
         // GamePro.exe `0x9fa790..0x9fab65`: overlay CharaChip map (`Chara+0x8/+0xc`),
         // `forced_cell` (`+0x144`), `masked` (`+0x150`), `offset_x` (`+0x158`), `offset_y` (`+0x15c`).
-        let raw_ov = r.i16()?;
-        let n_ov = usize::try_from(raw_ov).ok()?;
+        let n_ov = usize::try_from(r.i16()?).ok()?;
         if n_ov > MAX_OVERLAY_GRAPHICS {
             return None;
         }
@@ -108,8 +165,7 @@ fn read_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<CharaTail> {
             } else {
                 (idx + 1) as i32
             };
-            let path = r.path_u16()?;
-            overlay_graphics.push((layer, path));
+            overlay_graphics.push((layer, r.path_u16()?));
         }
         let raw_fc = r.i32()?;
         forced_cell = (raw_fc > 0).then_some(raw_fc as u32);
@@ -125,30 +181,11 @@ fn read_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<CharaTail> {
     } else {
         None
     };
-    let mut attached_pictures = Vec::new();
-    if sver >= 147 {
-        // GamePro.exe `0x9f9500..0x9f9665` / `0xa11700..0xa11930`: 4 layer buckets
-        // (`bucket 0..=3` -> `relative_layer = bucket - 1` i.e. `-1, 0, 1, 2`), each containing
-        // `(pic_id: i32, ignore_map_zoom: i32)` pairs.
-        let n1 = r.count_i32()?;
-        for bucket in 0..n1 {
-            let n2 = r.count_i32()?;
-            if n2 > MAX_ATTACHED_PICTURES {
-                return None;
-            }
-            for _ in 0..n2 {
-                let pic_id = r.i32()?;
-                let ignore_map_zoom = r.i32()? != 0;
-                if bucket < 4 && attached_pictures.len() < MAX_ATTACHED_PICTURES {
-                    attached_pictures.push(NativeAttachedPicture {
-                        pic_id,
-                        relative_layer: (bucket as i32) - 1,
-                        ignore_map_zoom,
-                    });
-                }
-            }
-        }
-    }
+    let attached_pictures = if sver >= 147 {
+        read_chara_v147_attached(r)?
+    } else {
+        Vec::new()
+    };
     let route_wait_frames = if sver >= 148 { r.i32()? } else { 0 };
     if sver >= 150 && r.i32()? != 0 {
         // `Chara+0x1ec..+0x208`: dynamically cloned map-event page override record (`0x9fb0a0`).
@@ -160,37 +197,11 @@ fn read_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<CharaTail> {
     } else {
         None
     };
-    let mut flash = None;
-    let mut shake = None;
-    if sver >= 157 && r.u8()? != 0 {
-        // GamePro.exe `0x9f99e4..0x9f9ba0` / `0xa3ee0a..0xa3eeb8`:
-        // `[+0xd8..+0xe0]` flash `(packed_rgb, rem, dur)`,
-        // `[+0xe4..+0xf4]` shake `(x, y, count, leg, rem)`.
-        let fl_rgb = unpack_chara_signed_rgb(r.i32()?);
-        let fl_rem = r.i32()?;
-        let fl_dur = r.i32()?;
-        if fl_dur > 0 && fl_rem > 0 {
-            flash = Some(NativeActorFlash {
-                channels: fl_rgb,
-                duration: fl_dur,
-                remaining: fl_rem,
-            });
-        }
-        let sh_x = r.i32()?;
-        let sh_y = r.i32()?;
-        let sh_cnt = r.i32()?;
-        let sh_leg = r.i32()?;
-        let sh_rem = r.i32()?;
-        if sh_cnt > 0 && sh_leg > 0 {
-            shake = Some(NativeActorShake {
-                x: sh_x,
-                y: sh_y,
-                count: sh_cnt,
-                leg: sh_leg,
-                remaining: sh_rem,
-            });
-        }
-    }
+    let (flash, shake) = if sver >= 157 {
+        read_chara_v157_flash_shake(r)?
+    } else {
+        (None, None)
+    };
     Some(CharaTail {
         overlay_graphics,
         forced_cell,

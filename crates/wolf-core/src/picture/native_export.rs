@@ -134,6 +134,23 @@ struct ExportedSourceMeta {
     line_thickness: i32,
 }
 
+impl ExportedSourceMeta {
+    fn base(pic_type: u8, special_flag: u8, content_text: String, div_x: i32, div_y: i32) -> Self {
+        Self {
+            pic_type,
+            special_flag,
+            content_text,
+            div_x,
+            div_y,
+            shape_meta: [-1, -1, 1],
+            special_source_kind: 0,
+            crop_rect: None,
+            video: None,
+            line_thickness: 1,
+        }
+    }
+}
+
 fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
     let meta = match &entry.source {
         PictureSource::Image { path, crop, .. } => {
@@ -146,45 +163,20 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             } else {
                 path.clone()
             };
-            let crop_rect =
-                crop.map(|[cx, cy, cw, ch]| [cx as i32, cy as i32, cw as i32, ch as i32]);
-            ExportedSourceMeta {
-                pic_type: 0,
-                special_flag: 0,
-                content_text,
-                div_x,
-                div_y,
-                shape_meta: [-1, -1, 1],
-                special_source_kind: 0,
-                crop_rect,
-                video: None,
-                line_thickness: 1,
-            }
+            let mut m = ExportedSourceMeta::base(0, 0, content_text, div_x, div_y);
+            m.crop_rect = crop.map(|[cx, cy, cw, ch]| [cx as i32, cy as i32, cw as i32, ch as i32]);
+            m
         }
-        PictureSource::DynamicText { source_text, .. } => ExportedSourceMeta {
-            pic_type: 1,
-            special_flag: 0,
-            content_text: source_text.clone(),
-            div_x: 1,
-            div_y: 1,
-            shape_meta: [-1, -1, 1],
-            special_source_kind: 0,
-            crop_rect: None,
-            video: None,
-            line_thickness: 1,
-        },
-        PictureSource::NineSlice(ns) => ExportedSourceMeta {
-            pic_type: 0,
-            special_flag: 1,
-            content_text: ns.skin_path.clone(),
-            div_x: ns.width as i32,
-            div_y: ns.height as i32,
-            shape_meta: [-1, -1, 1],
-            special_source_kind: 0,
-            crop_rect: None,
-            video: None,
-            line_thickness: 1,
-        },
+        PictureSource::DynamicText { source_text, .. } => {
+            ExportedSourceMeta::base(1, 0, source_text.clone(), 1, 1)
+        }
+        PictureSource::NineSlice(ns) => ExportedSourceMeta::base(
+            0,
+            1,
+            ns.skin_path.clone(),
+            ns.width as i32,
+            ns.height as i32,
+        ),
         PictureSource::Shape {
             kind,
             width,
@@ -204,18 +196,10 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             } else {
                 [*width as i32, *height as i32]
             };
-            ExportedSourceMeta {
-                pic_type: 0,
-                special_flag: 1,
-                content_text,
-                div_x,
-                div_y,
-                shape_meta: shape_kind_to_native_meta(*kind),
-                special_source_kind: 0,
-                crop_rect: None,
-                video: None,
-                line_thickness: (*thickness).max(1) as i32,
-            }
+            let mut m = ExportedSourceMeta::base(0, 1, content_text, div_x, div_y);
+            m.shape_meta = shape_kind_to_native_meta(*kind);
+            m.line_thickness = (*thickness).max(1) as i32;
+            m
         }
         PictureSource::Gradient(g) => {
             let content_text = if entry.path.trim_start().starts_with('<') {
@@ -223,18 +207,7 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             } else {
                 format_gradient_spec(g)
             };
-            ExportedSourceMeta {
-                pic_type: 0,
-                special_flag: 1,
-                content_text,
-                div_x: g.width as i32,
-                div_y: g.height as i32,
-                shape_meta: [-1, -1, 1],
-                special_source_kind: 0,
-                crop_rect: None,
-                video: None,
-                line_thickness: 1,
-            }
+            ExportedSourceMeta::base(0, 1, content_text, g.width as i32, g.height as i32)
         }
         PictureSource::Video {
             path,
@@ -244,24 +217,17 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             volume_pct,
             position_ms,
             ..
-        } => ExportedSourceMeta {
-            pic_type: 0,
-            special_flag: 0,
-            content_text: path.clone(),
-            div_x: 1,
-            div_y: 1,
-            shape_meta: [-1, -1, 1],
-            special_source_kind: 0,
-            crop_rect: None,
-            video: Some(NativeVideoState {
+        } => {
+            let mut m = ExportedSourceMeta::base(0, 0, path.clone(), 1, 1);
+            m.video = Some(NativeVideoState {
                 position_ms: *position_ms,
                 playing: i32::from(!*paused),
                 looping: i32::from(*looping),
                 volume_pct: *volume_pct,
                 speed_pct: *speed_pct,
-            }),
-            line_thickness: 1,
-        },
+            });
+            m
+        }
         PictureSource::DynamicRgba { crop, .. } => {
             let trimmed = entry.path.trim();
             if trimmed.is_empty() {
@@ -278,22 +244,12 @@ fn export_source_meta(entry: &PictureEntry) -> Option<ExportedSourceMeta> {
             } else {
                 trimmed.to_owned()
             };
-            let crop_rect =
-                crop.map(|[cx, cy, cw, ch]| [cx as i32, cy as i32, cw as i32, ch as i32]);
             // GamePro.exe `0x9935e6` / `0x98c8e0`: `[Pic+0x55c] == 3` marks `<XY_IMAGE>`/`<XYN_IMAGE>`,
             // which reloads deterministically from Section 1 XY arrays without deleting the slot.
-            ExportedSourceMeta {
-                pic_type: 0,
-                special_flag: 0,
-                content_text,
-                div_x,
-                div_y,
-                shape_meta: [-1, -1, 1],
-                special_source_kind: 3,
-                crop_rect,
-                video: None,
-                line_thickness: 1,
-            }
+            let mut m = ExportedSourceMeta::base(0, 0, content_text, div_x, div_y);
+            m.special_source_kind = 3;
+            m.crop_rect = crop.map(|[cx, cy, cw, ch]| [cx as i32, cy as i32, cw as i32, ch as i32]);
+            m
         }
         // GamePro.exe `0x98c8d5..0x98c8ef`: native `Pic::Load` unconditionally deletes `<SCREENSHOT>`
         // (`[Pic+0x55c] == 1`) and `<MAP_SCREENSHOT>` (`2`) slots because raw framebuffer pixels are

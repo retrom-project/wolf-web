@@ -354,6 +354,110 @@ fn sec3_v137_screen_filters_v141_input_policy_v142_sys146_and_v147_audio_pan_rou
     assert_eq!(def_dec.world.systems.number(146), 1);
 }
 
+fn assert_restored_extended_chara_state(restored: &EngineSnapshot) {
+    let sc = restored.scene.as_ref().unwrap();
+    assert_eq!(
+        sc.player.auto_flash,
+        Some(ActorAutoFlash {
+            channels: [80, -40, 25],
+            period: 20,
+            phase: 7,
+            sawtooth: true,
+        })
+    );
+    assert_eq!(
+        sc.player.opacity_offset_tween,
+        Some(ScalarTween {
+            from: 0,
+            to: -80,
+            duration: 30,
+            remaining: 12,
+        })
+    );
+    assert_eq!(
+        sc.player.overlay_graphics.get(&-1).map(String::as_str),
+        Some("CharaChip/Cape.png")
+    );
+    assert_eq!(
+        sc.player.overlay_graphics.get(&2).map(String::as_str),
+        Some("CharaChip/Hat.png")
+    );
+    assert_eq!(sc.player.forced_cell, Some(7));
+    assert!(sc.player.masked);
+    assert_eq!((sc.player.offset_x, sc.player.offset_y), (-14, 9));
+    assert!(sc.player.force_walk_anim);
+    assert_eq!(
+        sc.player.flash,
+        Some(ActorFlash {
+            channels: [100, 50, -25],
+            duration: 24,
+            remaining: 11,
+        })
+    );
+    assert_eq!(
+        sc.player.shake,
+        Some(SwingState {
+            x: 6,
+            y: -4,
+            count: 5,
+            leg: 8,
+            remaining: 13,
+        })
+    );
+
+    let ev0 = &sc.events[&0].actor;
+    assert_eq!(
+        ev0.auto_flash,
+        Some(ActorAutoFlash {
+            channels: [-30, 60, 10],
+            period: 16,
+            phase: 21,
+            sawtooth: false,
+        })
+    );
+    assert_eq!(ev0.opacity_offset, -35);
+    assert_eq!(ev0.opacity_offset_tween, None);
+    assert_eq!(
+        ev0.overlay_graphics.get(&1).map(String::as_str),
+        Some("CharaChip/Exclaim.png")
+    );
+    assert_eq!(ev0.forced_cell, Some(3));
+    assert!(ev0.masked);
+    assert_eq!((ev0.offset_x, ev0.offset_y), (5, -7));
+    assert!(ev0.force_walk_anim);
+    assert_eq!(ev0.shadow_graphic, 4);
+    assert_eq!(
+        ev0.flash,
+        Some(ActorFlash {
+            channels: [-50, -50, 90],
+            duration: 15,
+            remaining: 6,
+        })
+    );
+
+    let attached = restored.pictures.export_native_attached_pictures();
+    assert_eq!(
+        attached.get(&-2).map(Vec::as_slice),
+        Some(
+            &[NativeAttachedPicture {
+                pic_id: 10,
+                relative_layer: -1,
+                ignore_map_zoom: true,
+            }][..]
+        )
+    );
+    assert_eq!(
+        attached.get(&0).map(Vec::as_slice),
+        Some(
+            &[NativeAttachedPicture {
+                pic_id: 11,
+                relative_layer: 2,
+                ignore_map_zoom: false,
+            }][..]
+        )
+    );
+}
+
 #[test]
 fn chara_extended_effects_overlays_shadow_and_attached_pictures_roundtrip() {
     let (mut engine, mut assets) = make_engine_and_assets();
@@ -475,111 +579,7 @@ fn chara_extended_effects_overlays_shadow_and_attached_pictures_roundtrip() {
     let snap = engine.create_snapshot();
     let raw = export_snapshot_to_native_sav(&snap, &NativeSavExportOptions::default()).unwrap();
     let restored = import_roundtrip(&raw, &engine, &mut assets);
-    let sc = restored.scene.as_ref().unwrap();
-
-    // Verify player extended Chara state.
-    assert_eq!(
-        sc.player.auto_flash,
-        Some(ActorAutoFlash {
-            channels: [80, -40, 25],
-            period: 20,
-            phase: 7,
-            sawtooth: true,
-        })
-    );
-    assert_eq!(
-        sc.player.opacity_offset_tween,
-        Some(ScalarTween {
-            from: 0,
-            to: -80,
-            duration: 30,
-            remaining: 12,
-        })
-    );
-    assert_eq!(
-        sc.player.overlay_graphics.get(&-1).map(String::as_str),
-        Some("CharaChip/Cape.png")
-    );
-    assert_eq!(
-        sc.player.overlay_graphics.get(&2).map(String::as_str),
-        Some("CharaChip/Hat.png")
-    );
-    assert_eq!(sc.player.forced_cell, Some(7));
-    assert!(sc.player.masked);
-    assert_eq!((sc.player.offset_x, sc.player.offset_y), (-14, 9));
-    assert!(sc.player.force_walk_anim);
-    assert_eq!(
-        sc.player.flash,
-        Some(ActorFlash {
-            channels: [100, 50, -25],
-            duration: 24,
-            remaining: 11,
-        })
-    );
-    assert_eq!(
-        sc.player.shake,
-        Some(SwingState {
-            x: 6,
-            y: -4,
-            count: 5,
-            leg: 8,
-            remaining: 13,
-        })
-    );
-
-    // Verify map event extended Chara state including `v152` `shadow_graphic`.
-    let ev0 = &sc.events[&0].actor;
-    assert_eq!(
-        ev0.auto_flash,
-        Some(ActorAutoFlash {
-            channels: [-30, 60, 10],
-            period: 16,
-            phase: 21,
-            sawtooth: false,
-        })
-    );
-    assert_eq!(ev0.opacity_offset, -35);
-    assert_eq!(ev0.opacity_offset_tween, None);
-    assert_eq!(
-        ev0.overlay_graphics.get(&1).map(String::as_str),
-        Some("CharaChip/Exclaim.png")
-    );
-    assert_eq!(ev0.forced_cell, Some(3));
-    assert!(ev0.masked);
-    assert_eq!((ev0.offset_x, ev0.offset_y), (5, -7));
-    assert!(ev0.force_walk_anim);
-    assert_eq!(ev0.shadow_graphic, 4);
-    assert_eq!(
-        ev0.flash,
-        Some(ActorFlash {
-            channels: [-50, -50, 90],
-            duration: 15,
-            remaining: 6,
-        })
-    );
-
-    // Verify `290 0x341` actor-picture attachments survived roundtrip on both actors.
-    let attached = restored.pictures.export_native_attached_pictures();
-    assert_eq!(
-        attached.get(&-2).map(Vec::as_slice),
-        Some(
-            &[NativeAttachedPicture {
-                pic_id: 10,
-                relative_layer: -1,
-                ignore_map_zoom: true,
-            }][..]
-        )
-    );
-    assert_eq!(
-        attached.get(&0).map(Vec::as_slice),
-        Some(
-            &[NativeAttachedPicture {
-                pic_id: 11,
-                relative_layer: 2,
-                ignore_map_zoom: false,
-            }][..]
-        )
-    );
+    assert_restored_extended_chara_state(&restored);
 
     // Also check pre-147 (`sver=138`) overlay serialization assigns 1-based layer keys cleanly.
     let raw_138 = export_snapshot_to_native_sav(
@@ -597,40 +597,31 @@ fn chara_extended_effects_overlays_shadow_and_attached_pictures_roundtrip() {
     assert_eq!(dec_138.hero.hero.overlay_graphics[1].0, 2);
 }
 
-#[test]
-fn pic_shape_meta_xy_image_swing_cur_offset_tile_flags_prefix_and_import_diagnostics() {
-    let (mut engine, mut assets) = make_engine_and_assets();
-    assets.insert_image("Picture/HeroIcon.png", [32, 32]);
-
-    // 1. Seed XY arrays for `<XY_IMAGE>` and cropped `<XYN_IMAGE>` dynamic RGBA pictures.
+fn seed_xy_image_arrays(world: &mut WorldState) {
     for x in 0..2u32 {
         for y in 0..2u32 {
-            engine
-                .world
+            world
                 .xy_arrays_num
                 .entry(1)
                 .or_default()
                 .entry(x)
                 .or_default()
                 .insert(y, 200);
-            engine
-                .world
+            world
                 .xy_arrays_num
                 .entry(2)
                 .or_default()
                 .entry(x)
                 .or_default()
                 .insert(y, 50);
-            engine
-                .world
+            world
                 .xy_arrays_str
                 .entry("red".to_owned())
                 .or_default()
                 .entry(x)
                 .or_default()
                 .insert(y, 128);
-            engine
-                .world
+            world
                 .xy_arrays_str
                 .entry("alpha".to_owned())
                 .or_default()
@@ -639,6 +630,15 @@ fn pic_shape_meta_xy_image_swing_cur_offset_tile_flags_prefix_and_import_diagnos
                 .insert(y, 220);
         }
     }
+}
+
+#[test]
+fn pic_shape_meta_xy_image_swing_cur_offset_tile_flags_prefix_and_import_diagnostics() {
+    let (mut engine, mut assets) = make_engine_and_assets();
+    assets.insert_image("Picture/HeroIcon.png", [32, 32]);
+
+    // 1. Seed XY arrays for `<XY_IMAGE>` and cropped `<XYN_IMAGE>` dynamic RGBA pictures.
+    seed_xy_image_arrays(&mut engine.world);
 
     let xy_spec = "<XY_IMAGE/XSIZE=2/YSIZE=2/R=1/G=2>";
     let xy_img = engine.world.build_xy_image_rgba(xy_spec).unwrap();
@@ -781,7 +781,15 @@ fn pic_shape_meta_xy_image_swing_cur_offset_tile_flags_prefix_and_import_diagnos
 
     // 4. Verify `tile_flags` shorter prefix copy + structured diagnostics on missing/invalid/unsupported pictures.
     let template_pic = find_pic(12).clone();
-    let mut crafted = decoded;
+    assert_tile_flags_prefix_and_pic_diagnostics(decoded, template_pic, &engine, &mut assets);
+}
+
+fn assert_tile_flags_prefix_and_pic_diagnostics(
+    mut crafted: DecodedNativeSav,
+    template_pic: NativePicture,
+    engine: &WolfEngine,
+    assets: &mut TestAssets,
+) {
     assert!(crafted.map.tile_flags.len() >= 2);
     crafted.map.tile_flags = vec![0x1F]; // shorter than tileset -> prefix copy + warning
     let make_stub_pic = |id: i32, pic_type: u8, special_flag: u8, ssk: i32, text: &str| {
@@ -814,7 +822,7 @@ fn pic_shape_meta_xy_image_swing_cur_offset_tile_flags_prefix_and_import_diagnos
         .push(make_stub_pic(24, 0, 0, 0, "<UNKNOWN_TAG>"));
 
     let crafted_raw = encode_native_sav(&crafted, &NativeSavExportOptions::default()).unwrap();
-    let crafted_restored = import_roundtrip(&crafted_raw, &engine, &mut assets);
+    let crafted_restored = import_roundtrip(&crafted_raw, engine, assets);
     assert_eq!(
         crafted_restored.scene.as_ref().unwrap().tileset.flags[0],
         0x1F,

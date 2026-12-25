@@ -479,6 +479,7 @@ fn cmp3x_commit5a_op123_unrestricted_scan_bounds_pad320_and_mode4_holds() {
         pad: &pad,
         logical_btn: &[15, 0, 0],
         logical_dir: &[4, 0, 0, 0, 0, 0, 0, 0],
+        pov_dir: &[0; 8],
     };
     assert_eq!(
         sample_input_123_with_all_holds(0x41100, 130, &key_a, &key_a, policy, false, 0, holds),

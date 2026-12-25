@@ -5,13 +5,17 @@
 //! pre-bundled or user-imported PC `.sav` files load cleanly via `op=220` and host slot load.
 
 use super::{
-    DecodedNativeSav, NativeAudioTrack, NativeChara, NativePicture, decode_native_sav_with_encoding,
+    DecodedNativeSav, NativeAudioTrack, NativeChara, NativePicture, NativeSavPath,
+    decode_native_sav_with_encoding,
 };
 use crate::audio::{AudioController, AudioSpec};
 use crate::engine::{EngineError, resolve_map_path};
 use crate::host::{AssetHost, AudioBus};
-use crate::picture::{NativeImagePicRestore, NativeTextPicRestore, PictureManager};
-use crate::render_scene::BlendMode;
+use crate::picture::{
+    NativeGeneratedPicRestore, NativeImagePicRestore, NativePicCommon, NativeTextPicRestore,
+    PictureManager, PictureSource, clamp_cut_rect, parse_cut_prefix, parse_generated_window_spec,
+};
+use crate::render_scene::{BlendMode, NineSliceSpec};
 use crate::rich_text::TextReveal;
 use crate::save::{EngineSnapshot, SAVE_FORMAT_VERSION, SaveHeader, SaveOrigin};
 use crate::scene::{ActorState, MapParallaxState, MapScene, resolve_fog_image_dimensions};
@@ -30,7 +34,7 @@ pub(crate) struct NativeSavImportCtx<'a> {
     pub viewport: [u32; 2],
     pub base_screen_scale: u32,
     pub boot_static_databases: &'a DatabaseBank,
-    pub vm_config: &'a VmConfig,
+    pub vm_config: VmConfig,
     pub text_encoding: TextEncoding,
 }
 
@@ -59,7 +63,17 @@ pub(crate) fn import_native_sav_to_snapshot(
     if !decoded.has_playable_map() {
         return Ok(NativeSavImportOutcome::VariableOnly(decoded.title));
     }
+    let snapshot = import_decoded_native_sav_to_snapshot(&decoded, ctx, assets)?;
+    Ok(NativeSavImportOutcome::Imported(Box::new(snapshot)))
+}
 
+/// Imports an already-decoded playable [`DecodedNativeSav`] (`has_playable_map() == true`)
+/// into a complete [`EngineSnapshot`].
+pub(crate) fn import_decoded_native_sav_to_snapshot(
+    decoded: &DecodedNativeSav,
+    ctx: &NativeSavImportCtx<'_>,
+    assets: &mut dyn AssetHost,
+) -> Result<EngineSnapshot, EngineError> {
     let map_id = decoded.map_id;
     let hero_tile = decoded.hero_tile();
     let tick_count = u64::from(decoded.world.systems.number(29).max(0) as u32).saturating_mul(60);
@@ -71,28 +85,27 @@ pub(crate) fn import_native_sav_to_snapshot(
     world.active_map_id = Some(map_id);
     world.text_encoding = ctx.text_encoding;
 
-    let scene = build_scene_from_native(&decoded, &mut world, ctx, assets)?;
-    let pictures = build_pictures_from_native(&decoded, &world, ctx, assets)?;
-    let audio = build_audio_from_native(&decoded, &world, ctx, assets);
+    let scene = build_scene_from_native(decoded, &mut world, ctx, assets)?;
+    let pictures = build_pictures_from_native(decoded, &world, ctx, assets)?;
+    let audio = build_audio_from_native(decoded, &world, ctx, assets);
 
-    let snapshot = EngineSnapshot {
+    Ok(EngineSnapshot {
         header: SaveHeader {
             format_version: SAVE_FORMAT_VERSION,
             game_identity: ctx.game_identity.to_owned(),
             origin: SaveOrigin::NativeSav,
-            sav_title: Some(decoded.title),
+            sav_title: Some(decoded.title.clone()),
             map_id,
             tick_count,
             player_tile: hero_tile,
             variable_patch_only: false,
         },
         world,
-        vm: Vm::new(*ctx.vm_config),
+        vm: Vm::new(ctx.vm_config),
         scene: Some(scene),
         pictures,
         audio,
-    };
-    Ok(NativeSavImportOutcome::Imported(Box::new(snapshot)))
+    })
 }
 
 fn decode_blend(raw: i32) -> BlendMode {
@@ -422,37 +435,99 @@ struct PictureRestoreEnv<'a> {
     default_font_size: u32,
 }
 
+fn split_native_cut_prefix(content: &NativeSavPath) -> (Option<[i32; 4]>, NativeSavPath) {
+    let raw = content.raw_bytes();
+    if raw.len() >= 7
+        && raw[..6].eq_ignore_ascii_case(b"<CUT/X")
+        && let Some(gt) = raw.iter().position(|&b| b == b'>')
+        && let Ok(prefix_str) = std::str::from_utf8(&raw[..=gt])
+    {
+        let (cut_rect, _) = parse_cut_prefix(prefix_str);
+        if cut_rect.is_some() {
+            return (
+                cut_rect,
+                NativeSavPath {
+                    raw: raw[gt + 1..].to_vec(),
+                    is_utf8: content.is_utf8,
+                },
+            );
+        }
+    }
+    (None, content.clone())
+}
+
 fn import_single_native_picture(
     pic: &NativePicture,
     pictures: &mut PictureManager,
     env: &PictureRestoreEnv<'_>,
     assets: &mut dyn AssetHost,
 ) {
-    let blend = decode_blend(pic.blend);
+    let common = NativePicCommon {
+        anchor: u32::from(pic.anchor),
+        blend: decode_blend(pic.blend),
+        pos: pic.position,
+        opacity: pic.opacity,
+        scale: [pic.scale_x, pic.scale_y],
+        rotation: pic.angle,
+        color: pic.color_rgb,
+        map_relative: pic.map_relative,
+        masked: pic.masked,
+    };
+    if (pic.pic_type == 0 && pic.special_flag == 1) || pic.pic_type == 2 {
+        // Generated window (`NineSlice` skin or procedural `<SQUARE>`/`<GRADATION>` shape):
+        // in native `.sav` Section 6, `div_x` and `div_y` store pixel `[width, height]`.
+        let raw_trimmed = pic.content.raw_bytes().trim_ascii();
+        if raw_trimmed.starts_with(b"<") {
+            let spec_text = pic.content.decode_picture_text(env.text_encoding);
+            let trimmed = spec_text.trim();
+            if let Ok(source) = parse_generated_window_spec(trimmed, pic.div_x, pic.div_y) {
+                pictures.restore_native_generated_picture(NativeGeneratedPicRestore {
+                    id: pic.id,
+                    path: trimmed.to_owned(),
+                    source,
+                    common,
+                });
+            }
+            return;
+        }
+        let path = pic.content.resolve_asset(env.text_encoding, Some(assets));
+        if path.is_empty() {
+            return;
+        }
+        let Ok(skin_size) = assets.image_dimensions(&path) else {
+            return;
+        };
+        let Ok(nine_slice) = NineSliceSpec::new(&path, skin_size, pic.div_x, pic.div_y) else {
+            return;
+        };
+        pictures.restore_native_generated_picture(NativeGeneratedPicRestore {
+            id: pic.id,
+            path,
+            source: PictureSource::NineSlice(nine_slice),
+            common,
+        });
+        return;
+    }
+
     match pic.pic_type {
         0 => {
-            let path = pic.content.resolve_asset(env.text_encoding, Some(assets));
+            let (cut_rect, effective_path) = split_native_cut_prefix(&pic.content);
+            let path = effective_path.resolve_asset(env.text_encoding, Some(assets));
             if path.is_empty() || path.starts_with('<') {
                 return;
             }
             let Ok(sheet_size) = assets.image_dimensions(&path) else {
                 return;
             };
+            let crop = cut_rect.map(|c| clamp_cut_rect(c, sheet_size));
             pictures.restore_native_image_picture(NativeImagePicRestore {
                 id: pic.id,
                 path,
                 sheet_size,
-                anchor: u32::from(pic.anchor),
-                blend,
-                pos: pic.position,
+                crop,
                 div: [pic.div_x, pic.div_y],
                 pattern: pic.pattern,
-                opacity: pic.opacity,
-                scale: [pic.scale_x, pic.scale_y],
-                rotation: pic.angle,
-                color: pic.color_rgb,
-                map_relative: pic.map_relative,
-                masked: pic.masked,
+                common,
             });
         }
         1 => {
@@ -484,15 +559,7 @@ fn import_single_native_picture(
                 id: pic.id,
                 source_text: text,
                 reveal,
-                anchor: u32::from(pic.anchor),
-                blend,
-                pos: pic.position,
-                opacity: pic.opacity,
-                scale: [pic.scale_x, pic.scale_y],
-                rotation: pic.angle,
-                color: pic.color_rgb,
-                map_relative: pic.map_relative,
-                masked: pic.masked,
+                common,
             });
         }
         _ => {}

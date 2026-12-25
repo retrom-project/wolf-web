@@ -2,7 +2,7 @@
 
 use super::input::{
     InputHoldCounts, InputSampleContext, apply_system_button_bindings, extract_ui_inputs_6,
-    mask_cancel_input, sample_input_123_ctx, simulated_direction_for_selector,
+    mask_cancel_input, pov_direction_value, sample_input_123_ctx, simulated_direction_for_selector,
 };
 use super::{
     CallFrame, ChoiceResolution, ChoiceState, FiberWait, Vm, VmError, VmSubsystems,
@@ -157,6 +157,7 @@ impl Vm {
                             pad: &self.pad_hold_ticks,
                             logical_btn: &self.logical_btn_hold_ticks,
                             logical_dir: &self.logical_dir_hold_ticks,
+                            pov_dir: &self.pov_dir_hold_ticks,
                         },
                     };
                     if advance_input_wait(
@@ -234,6 +235,7 @@ impl Vm {
             self.pad_hold_ticks = [0; 20];
             self.logical_btn_hold_ticks = [0; 3];
             self.logical_dir_hold_ticks = [0; 8];
+            self.pov_dir_hold_ticks = [0; 8];
             return mouse_buttons_now;
         }
         let has_keys_or_holds = eff_input.keys_down != [0; 4] || !self.key_hold_ticks.is_empty();
@@ -279,6 +281,18 @@ impl Vm {
                 )
             };
             if cur != 0 {
+                *hold_ticks = hold_ticks.saturating_add(1);
+            } else {
+                *hold_ticks = 0;
+            }
+        }
+        let pov_mask = if self.input_policy.pad_enabled {
+            eff_input.pad_pov_dpad()
+        } else {
+            0
+        };
+        for (idx, hold_ticks) in self.pov_dir_hold_ticks.iter_mut().enumerate() {
+            if pov_direction_value(pov_mask, (idx + 1) as i32) != 0 {
                 *hold_ticks = hold_ticks.saturating_add(1);
             } else {
                 *hold_ticks = 0;

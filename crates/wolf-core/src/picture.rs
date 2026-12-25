@@ -17,6 +17,7 @@ mod tweens;
 mod video;
 
 pub use entry::{CaptureRequest, PictureSource, ShapeKind};
+pub(crate) use shapes::{clamp_cut_rect, parse_cut_prefix, parse_generated_window_spec};
 pub use tweens::{ScreenToneFlash, SwingState};
 
 use crate::host::VideoCommand;
@@ -423,52 +424,37 @@ impl PictureManager {
         }
     }
 
-    /// Restores a static image picture imported from a PC native WOLF `.sav` Section 6 entry.
-    pub(crate) fn restore_native_image_picture(&mut self, spec: NativeImagePicRestore) {
+    fn insert_native_restored_entry(
+        &mut self,
+        id: i32,
+        source: PictureSource,
+        frames: Option<FrameAnimation>,
+        text_reveal: Option<TextReveal>,
+        path: String,
+        common: NativePicCommon,
+    ) {
         if self.pictures.len() >= MAX_PICTURES {
             return;
         }
-        let cols = spec.div[0].clamp(1, 4096);
-        let rows = spec.div[1].clamp(1, 4096);
-        let frames = if cols > 1 || rows > 1 {
-            let total = cols.saturating_mul(rows).max(1);
-            let base = spec.pattern.clamp(1, total);
-            Some(FrameAnimation {
-                columns: cols,
-                rows,
-                base,
-                first: base,
-                last: base,
-                current: base,
-                remaining: 0,
-                duration: 0,
-                mode: 0,
-            })
-        } else {
-            None
-        };
         let geom = Geometry {
-            x: spec.pos[0],
-            y: spec.pos[1],
-            scale: spec.scale[0].clamp(0, 10_000),
-            scale_y: spec.scale[1].clamp(0, 10_000),
-            rotation: spec.rotation,
-            opacity: spec.opacity.clamp(0, 255),
-            color: spec
+            x: common.pos[0],
+            y: common.pos[1],
+            // Preserve negative scales (horizontal/vertical mirror flips in native WOLF).
+            scale: common.scale[0].clamp(-10_000, 10_000),
+            scale_y: common.scale[1].clamp(-10_000, 10_000),
+            rotation: common.rotation,
+            opacity: common.opacity.clamp(0, 255),
+            color: common
                 .color
                 .map(|c| (f64::from(c.clamp(0, 200) - 100) * 2.55) as i32),
         };
         let entry = PictureEntry {
-            source: PictureSource::Image {
-                path: spec.path.clone(),
-                sheet_size: [spec.sheet_size[0].max(1), spec.sheet_size[1].max(1)],
-                crop: None,
-            },
+            source,
             frames,
-            text_reveal: None,
-            path: spec.path,
-            anchor: if spec.anchor <= 8 { spec.anchor } else { 0 },
-            blend: spec.blend,
+            text_reveal,
+            path,
+            anchor: if common.anchor <= 8 { common.anchor } else { 0 },
+            blend: common.blend,
             from: geom,
             to: geom,
             duration: 0,
@@ -485,8 +471,8 @@ impl PictureManager {
             color_overlay: None,
             color_transition: ColorTransition::default(),
             pending: false,
-            masked: spec.masked,
-            map_relative: spec.map_relative,
+            masked: common.masked,
+            map_relative: common.map_relative,
             from_corners: None,
             to_corners: None,
             rot_scale_offset: AxisTween::zero(),
@@ -501,7 +487,47 @@ impl PictureManager {
             attached_actor_orphaned: false,
             elapsed_frames: 0,
         };
-        self.pictures.insert(spec.id, entry);
+        self.pictures.insert(id, entry);
+    }
+
+    /// Restores a static image picture imported from a PC native WOLF `.sav` Section 6 entry.
+    pub(crate) fn restore_native_image_picture(&mut self, spec: NativeImagePicRestore) {
+        let cols = spec.div[0].clamp(1, 4096);
+        let rows = spec.div[1].clamp(1, 4096);
+        let frames = if cols > 1 || rows > 1 {
+            // Preserve `0` / out-of-range patterns as-is so `FrameAnimation::is_cell_visible()`
+            // keeps hidden divided-sprite slots transparent (matching `op=150` semantics).
+            let cell = if spec.pattern == -1_000_000 {
+                1
+            } else {
+                spec.pattern
+            };
+            Some(FrameAnimation {
+                columns: cols,
+                rows,
+                base: cell,
+                first: 1,
+                last: 1,
+                current: cell,
+                remaining: 0,
+                duration: 0,
+                mode: 0,
+            })
+        } else {
+            None
+        };
+        let source = PictureSource::Image {
+            path: spec.path.clone(),
+            sheet_size: [spec.sheet_size[0].max(1), spec.sheet_size[1].max(1)],
+            crop: spec.crop,
+        };
+        self.insert_native_restored_entry(spec.id, source, frames, None, spec.path, spec.common);
+    }
+
+    /// Restores a generated window (`NineSlice`, `Shape`, or `Gradient`) imported from a PC
+    /// native WOLF `.sav` Section 6 entry (`special_flag == 1` or `pic_type == 2`).
+    pub(crate) fn restore_native_generated_picture(&mut self, spec: NativeGeneratedPicRestore) {
+        self.insert_native_restored_entry(spec.id, spec.source, None, None, spec.path, spec.common);
     }
 
     /// Restores a dynamic text picture imported from a PC native WOLF `.sav` Section 6 entry.
@@ -515,62 +541,20 @@ impl PictureManager {
             spec.reveal.canvas_size[0].max(1),
             spec.reveal.canvas_size[1].max(1),
         ];
-        let geom = Geometry {
-            x: spec.pos[0],
-            y: spec.pos[1],
-            scale: spec.scale[0].clamp(0, 10_000),
-            scale_y: spec.scale[1].clamp(0, 10_000),
-            rotation: spec.rotation,
-            opacity: spec.opacity.clamp(0, 255),
-            color: spec
-                .color
-                .map(|c| (f64::from(c.clamp(0, 200) - 100) * 2.55) as i32),
+        let source = PictureSource::DynamicText {
+            picture_id: spec.id,
+            source_text: spec.source_text.clone(),
+            revision,
+            size,
         };
-        let entry = PictureEntry {
-            source: PictureSource::DynamicText {
-                picture_id: spec.id,
-                source_text: spec.source_text.clone(),
-                revision,
-                size,
-            },
-            frames: None,
-            text_reveal: Some(spec.reveal),
-            path: spec.source_text,
-            anchor: if spec.anchor <= 8 { spec.anchor } else { 0 },
-            blend: spec.blend,
-            from: geom,
-            to: geom,
-            duration: 0,
-            remaining: 0,
-            deleting: false,
-            swing: None,
-            scale_effect: AxisTween::constant([100, 100]),
-            zoom: ZoomTween::default(),
-            scale_pulse: None,
-            offset_effect: AxisTween::zero(),
-            opacity_effect: AxisTween::zero(),
-            color_effect: None,
-            color_flash: None,
-            color_overlay: None,
-            color_transition: ColorTransition::default(),
-            pending: false,
-            masked: spec.masked,
-            map_relative: spec.map_relative,
-            from_corners: None,
-            to_corners: None,
-            rot_scale_offset: AxisTween::zero(),
-            rotation_effect: AxisTween::zero(),
-            conversion_filters: PictureFilter::default(),
-            draw_priority: 0,
-            sharp: false,
-            attached_actor: None,
-            ignore_map_zoom: false,
-            attached_offset: [0, 0],
-            attached_actor_present: true,
-            attached_actor_orphaned: false,
-            elapsed_frames: 0,
-        };
-        self.pictures.insert(spec.id, entry);
+        self.insert_native_restored_entry(
+            spec.id,
+            source,
+            None,
+            Some(spec.reveal),
+            spec.source_text,
+            spec.common,
+        );
     }
 
     /// Restores active map/scene zoom from a PC native WOLF `.sav` Section 2 entry.
@@ -587,16 +571,11 @@ impl PictureManager {
     }
 }
 
-/// Parameters for restoring a static image picture from a PC native `.sav` file.
-pub(crate) struct NativeImagePicRestore {
-    pub id: i32,
-    pub path: String,
-    pub sheet_size: [u32; 2],
+/// Shared placement & visual properties for restoring a picture from a PC native `.sav` file.
+pub(crate) struct NativePicCommon {
     pub anchor: u32,
     pub blend: BlendMode,
     pub pos: [i32; 2],
-    pub div: [i32; 2],
-    pub pattern: i32,
     pub opacity: i32,
     pub scale: [i32; 2],
     pub rotation: i32,
@@ -605,20 +584,31 @@ pub(crate) struct NativeImagePicRestore {
     pub masked: bool,
 }
 
+/// Parameters for restoring a static image picture from a PC native `.sav` file.
+pub(crate) struct NativeImagePicRestore {
+    pub id: i32,
+    pub path: String,
+    pub sheet_size: [u32; 2],
+    pub crop: Option<[u32; 4]>,
+    pub div: [i32; 2],
+    pub pattern: i32,
+    pub common: NativePicCommon,
+}
+
+/// Parameters for restoring a generated window (`NineSlice`/`Shape`/`Gradient`) from a PC `.sav`.
+pub(crate) struct NativeGeneratedPicRestore {
+    pub id: i32,
+    pub path: String,
+    pub source: PictureSource,
+    pub common: NativePicCommon,
+}
+
 /// Parameters for restoring a dynamic text picture from a PC native `.sav` file.
 pub(crate) struct NativeTextPicRestore {
     pub id: i32,
     pub source_text: String,
     pub reveal: TextReveal,
-    pub anchor: u32,
-    pub blend: BlendMode,
-    pub pos: [i32; 2],
-    pub opacity: i32,
-    pub scale: [i32; 2],
-    pub rotation: i32,
-    pub color: [i32; 3],
-    pub map_relative: bool,
-    pub masked: bool,
+    pub common: NativePicCommon,
 }
 
 pub(super) fn validate_duration(duration: i32) -> Result<(), PictureError> {

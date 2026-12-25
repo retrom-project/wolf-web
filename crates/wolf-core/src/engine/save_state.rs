@@ -247,6 +247,21 @@ impl WolfEngine {
         self.restore_snapshot(snapshot)
     }
 
+    /// Constructs a borrowed [`NativeSavImportCtx`] for full one-way PC `.sav` hydration.
+    pub(super) fn native_sav_import_ctx(&self) -> NativeSavImportCtx<'_> {
+        NativeSavImportCtx {
+            game_identity: &self.game_identity,
+            parse_opts: &self.parse_opts,
+            game_config: &self.game_config,
+            tilesets: &self.tilesets,
+            viewport: self.viewport,
+            base_screen_scale: resolve_base_screen_scale(&self.game_config),
+            boot_static_databases: &self.boot_static_databases,
+            vm_config: self.vm.config,
+            text_encoding: resolve_effective_text_encoding(&self.game_config, &self.parse_opts),
+        }
+    }
+
     /// Attempts one-way import of raw bytes from a PC native WOLF `.sav` file into a full
     /// [`EngineSnapshot`] hydrated against this engine's `Game.dat`, `TileSetData`, and `assets`.
     pub(super) fn import_native_sav_snapshot(
@@ -257,17 +272,7 @@ impl WolfEngine {
         if raw.starts_with(SAVE_MAGIC) {
             return Ok(NativeSavImportOutcome::NotNativeOrInvalid);
         }
-        let ctx = NativeSavImportCtx {
-            game_identity: &self.game_identity,
-            parse_opts: &self.parse_opts,
-            game_config: &self.game_config,
-            tilesets: &self.tilesets,
-            viewport: self.viewport,
-            base_screen_scale: resolve_base_screen_scale(&self.game_config),
-            boot_static_databases: &self.boot_static_databases,
-            vm_config: &self.vm.config,
-            text_encoding: resolve_effective_text_encoding(&self.game_config, &self.parse_opts),
-        };
+        let ctx = self.native_sav_import_ctx();
         import_native_sav_to_snapshot(raw, &ctx, assets)
     }
 

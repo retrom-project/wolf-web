@@ -53,7 +53,7 @@ impl ShapeDrawStyle {
 
 /// Parses WOLF 3.x `<CUT/X{x1}-{x2}/Y{y1}-{y2}>` source-crop prefix (`kalwud_372` `sub_972D00`
 /// `0x973c7c..0x974127`), returning `(Some([x1, x2 - x1, y1, y2 - y1]), remainder)`.
-pub(super) fn parse_cut_prefix(text: &str) -> (Option<[i32; 4]>, &str) {
+pub(crate) fn parse_cut_prefix(text: &str) -> (Option<[i32; 4]>, &str) {
     let Some(head) = text.get(..6) else {
         return (None, text);
     };
@@ -86,7 +86,7 @@ pub(super) fn parse_cut_prefix(text: &str) -> (Option<[i32; 4]>, &str) {
 }
 
 /// Clamps `<CUT/X{x1}-{x2}/Y{y1}-{y2}>` against `[base_w, base_h]` (`kalwud_372` `0x974377..0x97443b`).
-pub(super) fn clamp_cut_rect(cut: [i32; 4], base: [u32; 2]) -> [u32; 4] {
+pub(crate) fn clamp_cut_rect(cut: [i32; 4], base: [u32; 2]) -> [u32; 4] {
     let bw = base[0].max(1) as i32;
     let bh = base[1].max(1) as i32;
     let cx = cut[0].clamp(0, bw - 1);
@@ -98,7 +98,7 @@ pub(super) fn clamp_cut_rect(cut: [i32; 4], base: [u32; 2]) -> [u32; 4] {
     [cx as u32, cy as u32, cw as u32, ch as u32]
 }
 
-pub(super) fn parse_generated_window_spec(
+pub(crate) fn parse_generated_window_spec(
     trimmed: &str,
     width: i32,
     height: i32,

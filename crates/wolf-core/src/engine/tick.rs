@@ -323,6 +323,8 @@ impl WolfEngine {
         }
         self.ensure_fiber_map_programs_loaded(host.assets)?;
         self.save_read_cache.begin_tick();
+        let native_sav_import_ctx =
+            super::boot::resolve_effective_text_encoding(&self.game_config, &self.parse_opts);
         let tick_res = {
             let mut subs = VmSubsystems {
                 scene: self.scene.as_mut(),
@@ -336,6 +338,17 @@ impl WolfEngine {
                     None => None,
                 },
                 game_identity: &self.game_identity,
+                native_sav_import_ctx: Some(crate::native_sav::NativeSavImportCtx {
+                    game_identity: &self.game_identity,
+                    parse_opts: &self.parse_opts,
+                    game_config: &self.game_config,
+                    tilesets: &self.tilesets,
+                    viewport: self.viewport,
+                    base_screen_scale: super::boot::resolve_base_screen_scale(&self.game_config),
+                    boot_static_databases: &self.boot_static_databases,
+                    vm_config: self.vm.config,
+                    text_encoding: native_sav_import_ctx,
+                }),
             };
             self.vm
                 .tick(&self.library, &mut self.world, host.input, &mut subs)

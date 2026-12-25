@@ -1086,3 +1086,194 @@ fn op220_full_one_way_import_of_native_sav_restores_map_hero_events_pictures_aud
     assert_eq!(saved_hdr.map_id, 1);
     assert_eq!(saved_hdr.player_tile, [5, 4]);
 }
+
+#[test]
+fn op222_cow_on_playable_native_sav_preserves_full_snapshot_for_op220_load() {
+    let mut assets = TestAssets::new();
+    let (mut engine, mut saves) = setup_two_map_engine(&mut assets);
+    assert_eq!(engine.scene.as_ref().unwrap().map_id, 0);
+
+    // Pre-bundle a playable PC native `.sav` (Map 1, hero at [5, 4], V[27] = 999) in SaveStore.
+    let tiles = vec![7i32; 3 * 12 * 10];
+    let payload = build_sver128_payload(&RichSavParams {
+        title_raw: b"OriginTitle",
+        map_id: 1,
+        cam: [0, 0],
+        mw: 12,
+        mh: 10,
+        tiles: Some(&tiles),
+        base_tile_raw: b"MapChip/m_mura.png",
+        event0: None,
+        zoom_pct: 100,
+        bgm_raw: b"BGM/theme.ogg",
+        bgm_vol: 90,
+        bgm_pitch: 100,
+        bgm_loop_ms: 1000,
+        v27: 999,
+        s0_raw: b"OriginTitle",
+        hero: CharaSpec {
+            id: -2,
+            half_pos: [10, 8],
+            dir: 2,
+            frame: 1,
+            opacity: 255,
+            graphic: b"CharaChip/hero.png",
+        },
+        follower0: None,
+        trail: &[],
+        img_pic_raw: Some(b"Picture/\x83x\x81[\x83X\x83E\x83B\x83\x93\x83h\x83E.png"),
+        text_pic_raw: None,
+        cdb_str_raw: b"cdb",
+    });
+    saves
+        .write_slot(1, &encrypt_mode00(&payload, false))
+        .unwrap();
+
+    // 1. Live engine runs `op=222` to patch V[27] = 5555 on Slot 1 (which holds the PC native `.sav`).
+    engine.world.globals.set_number(28, 5555);
+    run_one_shot_cmd(
+        &mut engine,
+        &mut assets,
+        &mut saves,
+        "patch_native_slot1",
+        make_raw_cmd(222, vec![2_000_028, 1, 2_000_027, 0]),
+    );
+
+    let patched_hdr = inspect_slot_header(&saves, &SaveSlotRef::Numbered(1), &engine.game_identity)
+        .unwrap()
+        .expect("COW-upgraded header");
+    assert!(
+        !patched_hdr.variable_patch_only,
+        "op=222 COW on a playable PC native .sav must produce a full loadable snapshot"
+    );
+    assert_eq!(patched_hdr.map_id, 1);
+
+    // 2. Now `op=220 Load 1` must SUCCEED with Map 1, hero, picture, BGM, AND patched V[27] = 5555!
+    let out = run_one_shot_cmd(
+        &mut engine,
+        &mut assets,
+        &mut saves,
+        "load_patched_slot1",
+        make_raw_cmd(220, vec![1, 1]),
+    );
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.code == "SAVE_SLOT_PATCH_ONLY"),
+        "playable COW-upgraded native .sav must not be rejected as patch-only"
+    );
+    let sc = engine.scene.as_ref().expect("Map 1 loaded");
+    assert_eq!(sc.map_id, 1);
+    assert_eq!(sc.player.position, [10, 8]);
+    assert_eq!(engine.world.globals.number(27), 5555);
+    assert_eq!(engine.world.globals.string(0), "OriginTitle");
+    assert_eq!(engine.pictures.picture_count(), 1);
+}
+
+#[test]
+fn native_sav_picture_restore_handles_nine_slice_procedural_shape_cut_hidden_pat0_and_neg_scale() {
+    use crate::picture::{
+        NativeGeneratedPicRestore, NativeImagePicRestore, NativePicCommon, PictureManager,
+        PictureSource, clamp_cut_rect, parse_cut_prefix, parse_generated_window_spec,
+    };
+    use crate::render_scene::{BlendMode, NineSliceSpec, QuadGeometry, TextureRef};
+
+    let mut pics = PictureManager::new(800, 600).unwrap();
+    let base_common = |pos: [i32; 2], scale: [i32; 2]| NativePicCommon {
+        anchor: 0,
+        blend: BlendMode::Normal,
+        pos,
+        opacity: 255,
+        scale,
+        rotation: 0,
+        color: [100, 100, 100],
+        map_relative: false,
+        masked: false,
+    };
+
+    // 1. Nine-Slice window (`special_flag == 1`, `div = (700, 500)` like real `sver=158` save).
+    let nine_slice = NineSliceSpec::new("SystemGraphic/sysWin_01.png", [48, 48], 700, 500).unwrap();
+    pics.restore_native_generated_picture(NativeGeneratedPicRestore {
+        id: 10,
+        path: "SystemGraphic/sysWin_01.png".into(),
+        source: PictureSource::NineSlice(nine_slice),
+        common: base_common([50, 50], [100, 100]),
+    });
+
+    // 2. Procedural `<SQUARE>` window (`special_flag == 1`, `div = (120, 40)`).
+    let shape_src = parse_generated_window_spec("<SQUARE>", 120, 40).unwrap();
+    pics.restore_native_generated_picture(NativeGeneratedPicRestore {
+        id: 11,
+        path: "<SQUARE>".into(),
+        source: shape_src,
+        common: base_common([10, 10], [100, 100]),
+    });
+
+    // 3. Divided sprite with `pattern == 0` must stay hidden (not clamped to frame 1).
+    pics.restore_native_image_picture(NativeImagePicRestore {
+        id: 12,
+        path: "Picture/sonar.png".into(),
+        sheet_size: [120, 40],
+        crop: None,
+        div: [6, 2],
+        pattern: 0,
+        common: base_common([20, 20], [100, 100]),
+    });
+
+    // 4. `<CUT/X10-42/Y5-25>` cropped image with horizontal mirror flip (`scale = [-100, 100]`).
+    let (cut_rect, rest) = parse_cut_prefix("<CUT/X10-42/Y5-25>Picture/sheet.png");
+    assert_eq!(rest, "Picture/sheet.png");
+    let crop = cut_rect.map(|c| clamp_cut_rect(c, [100, 100]));
+    pics.restore_native_image_picture(NativeImagePicRestore {
+        id: 13,
+        path: rest.into(),
+        sheet_size: [100, 100],
+        crop,
+        div: [1, 1],
+        pattern: 1,
+        common: base_common([200, 100], [-100, 100]),
+    });
+
+    let scene = pics.emit_render_scene(Vec::new()).unwrap();
+    let nine_slice_quads = scene
+        .quads
+        .iter()
+        .filter(|q| {
+            matches!(&q.texture, TextureRef::ImagePath(p) if p == "SystemGraphic/sysWin_01.png")
+        })
+        .count();
+    assert_eq!(
+        nine_slice_quads, 9,
+        "NineSlice window must emit all 9 slices"
+    );
+    assert!(
+        scene.quads.iter().any(|q| matches!(
+            (&q.texture, q.geometry),
+            (
+                TextureRef::SolidWhite,
+                QuadGeometry::Rect {
+                    width,
+                    height,
+                    ..
+                }
+            ) if (width - 120.0).abs() < 0.01 && (height - 40.0).abs() < 0.01
+        )),
+        "procedural <SQUARE> must emit a 120x40 SolidWhite quad"
+    );
+    assert!(
+        !scene
+            .quads
+            .iter()
+            .any(|q| matches!(&q.texture, TextureRef::ImagePath(p) if p == "Picture/sonar.png")),
+        "divided sprite with pattern=0 must remain hidden"
+    );
+    let flipped_quad = scene
+        .quads
+        .iter()
+        .find(|q| matches!(&q.texture, TextureRef::ImagePath(p) if p == "Picture/sheet.png"))
+        .expect("negatively scaled <CUT> picture must remain visible");
+    assert!((flipped_quad.uv.u_min - 0.10).abs() < 1e-4);
+    assert!((flipped_quad.uv.u_max - 0.42).abs() < 1e-4);
+    assert!((flipped_quad.uv.v_min - 0.05).abs() < 1e-4);
+    assert!((flipped_quad.uv.v_max - 0.25).abs() < 1e-4);
+}

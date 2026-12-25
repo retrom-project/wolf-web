@@ -331,6 +331,7 @@ pub(super) struct InputHoldCounts<'a> {
     pub(super) pad: &'a [u32; 20],
     pub(super) logical_btn: &'a [u32; 3],
     pub(super) logical_dir: &'a [u32; 8],
+    pub(super) pov_dir: &'a [u32; 8],
 }
 
 #[derive(Clone, Copy)]
@@ -380,7 +381,7 @@ pub(super) fn sample_input_123_ctx(
     }
 }
 
-fn pov_direction_value(pov_mask: u8, selector: i32) -> i32 {
+pub(super) fn pov_direction_value(pov_mask: u8, selector: i32) -> i32 {
     if pov_mask == 0 {
         return 0;
     }
@@ -436,6 +437,9 @@ fn sample_pov_dpad_input(flags: i32, mode: u8, ctx: InputSampleContext<'_>) -> i
     let selector = flags & 0x0F;
     if !(1..=8).contains(&selector) {
         return 0;
+    }
+    if mode == 4 {
+        return ctx.holds.pov_dir[(selector - 1) as usize].min(i32::MAX as u32) as i32;
     }
     let cur = pov_direction_value(ctx.input.pad_pov_dpad(), selector);
     let old = pov_direction_value(ctx.prev.pad_pov_dpad(), selector);

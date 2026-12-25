@@ -15,7 +15,8 @@ mod sections;
 
 pub use crypto::decrypt_native_sav;
 pub(crate) use import::{
-    NativeSavImportCtx, NativeSavImportOutcome, import_native_sav_to_snapshot,
+    NativeSavImportCtx, NativeSavImportOutcome, import_decoded_native_sav_to_snapshot,
+    import_native_sav_to_snapshot,
 };
 pub use reader::NativeSavPath;
 pub use sections::{

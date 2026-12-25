@@ -1248,3 +1248,61 @@ fn p2_op160_kind_neg2_preserves_prior_transition_kind_and_mask() {
         .unwrap_err();
     assert!(matches!(err, PictureError::Unsupported(_)));
 }
+
+#[test]
+fn p2_op123_pov_mode4_tracks_hold_duration_and_resets_on_release_or_disable() {
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("pov_hold_mode4".into());
+    lib.register_program(
+        prog.clone(),
+        "pov_hold_mode4",
+        vec![
+            cmd(123, vec![2_000_000, 0x40501], 0, vec![]), // 4-dir POV hold ticks
+            cmd(123, vec![2_000_001, 0x40503], 0, vec![]), // Up POV hold ticks
+            cmd(180, vec![1], 0, vec![]),
+            cmd(123, vec![2_000_002, 0x40501], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+            cmd(123, vec![2_000_003, 0x40501], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+            // Released -> hold resets to 0
+            cmd(123, vec![2_000_004, 0x40501], 0, vec![]),
+            // Disable pad (`0x1000_0102`) -> hold reports 0 even while POV bit is held
+            cmd(126, vec![0x1000_0102], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+            cmd(123, vec![2_000_005, 0x40501], 0, vec![]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig::default());
+    let mut world = WorldState::new();
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+
+    let mut pov_up = InputState::default();
+    pov_up.set_pad_pov_dpad(0x01);
+    vm.tick(&lib, &mut world, &pov_up, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.globals.number(0), 1);
+    assert_eq!(world.globals.number(1), 1);
+
+    vm.tick(&lib, &mut world, &pov_up, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.globals.number(2), 2);
+
+    vm.tick(&lib, &mut world, &pov_up, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.globals.number(3), 3);
+
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems::default(),
+    )
+    .unwrap();
+    assert_eq!(world.globals.number(4), 0);
+
+    vm.tick(&lib, &mut world, &pov_up, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.globals.number(5), 0);
+}

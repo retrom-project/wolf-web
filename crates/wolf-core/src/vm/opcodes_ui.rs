@@ -489,6 +489,7 @@ impl Vm {
                 pad: &self.pad_hold_ticks,
                 logical_btn: &self.logical_btn_hold_ticks,
                 logical_dir: &self.logical_dir_hold_ticks,
+                pov_dir: &self.pov_dir_hold_ticks,
             },
         };
         let value = sample_input_123_ctx(flags, key_filter, sample_ctx);

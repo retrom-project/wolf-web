@@ -8,6 +8,7 @@ mod cache;
 mod commands;
 
 pub use cache::{MAX_SAVE_READ_CACHE_ENTRIES, SaveReadCache};
+pub(crate) use commands::{SaveWrite222Env, execute_write_save_var_222_with_ctx};
 pub use commands::{
     execute_read_save_var_221, execute_read_save_var_221_cached,
     execute_read_save_var_221_with_assets, execute_read_save_var_221_with_warning,

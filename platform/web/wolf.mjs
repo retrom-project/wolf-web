@@ -425,14 +425,14 @@ async function openAudio(workletURL) {
       },
       resetRing: () => {
         Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
-        Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1);
-        node.port.postMessage({type: "reset"});
+        const resetGen = Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1) + 1;
+        node.port.postMessage({type: "reset", resetGen});
       },
       pause: async () => {
         if (Atomics.load(audioCtrl, AUDIO_CTRL_ACTIVE) !== 0) {
           Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
-          Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1);
-          node.port.postMessage({type: "reset"});
+          const resetGen = Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1) + 1;
+          node.port.postMessage({type: "reset", resetGen});
         }
         try {
           await context.suspend();
@@ -535,9 +535,9 @@ async function openAudio(workletURL) {
       },
       close: async () => {
         Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
-        Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1);
+        const resetGen = Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1) + 1;
         try {
-          node.port.postMessage({type: "reset"});
+          node.port.postMessage({type: "reset", resetGen});
         } catch {}
         node.disconnect();
         gain.disconnect();

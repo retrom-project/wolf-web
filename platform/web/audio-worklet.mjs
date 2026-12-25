@@ -12,9 +12,11 @@ const AUDIO_CTRL_ACK_GEN = 3;
 const AUDIO_CTRL_RESET_BASE = 4;
 const AUDIO_CTRL_ACTIVE = 5;
 const AUDIO_CTRL_UNDERRUNS = 6;
+const AUDIO_CTRL_CONSUMED_GEN = 7;
 
 const LOW_WATER_FRAMES = 3072;
 const WAKE_INTERVAL_QUANTA = 6;
+const FADE_OUT_SAMPLES = 16;
 
 class WolfOutputProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -24,6 +26,8 @@ class WolfOutputProcessor extends AudioWorkletProcessor {
     this.feedPort = null;
     this.seenResetGen = 0;
     this.quantaSinceWake = WAKE_INTERVAL_QUANTA;
+    this.lastL = 0;
+    this.lastR = 0;
 
     this.port.onmessage = event => {
       const msg = event.data;
@@ -32,6 +36,7 @@ class WolfOutputProcessor extends AudioWorkletProcessor {
         this.ctrl = new Int32Array(msg.audioSab, 0, AUDIO_CTRL_BYTES / 4);
         this.ring = new Float32Array(msg.audioSab, AUDIO_CTRL_BYTES, AUDIO_RING_FRAMES * 2);
         this.seenResetGen = Atomics.load(this.ctrl, AUDIO_CTRL_RESET_GEN);
+        Atomics.store(this.ctrl, AUDIO_CTRL_CONSUMED_GEN, this.seenResetGen);
         this.quantaSinceWake = WAKE_INTERVAL_QUANTA;
       }
       if (msg.port) {
@@ -39,10 +44,18 @@ class WolfOutputProcessor extends AudioWorkletProcessor {
         this.notifyProducer();
       }
       if (msg.type === "reset" && this.ctrl) {
-        // Immediate local drain hint; authoritative fence is CTRL_RESET_GEN / CTRL_ACK_GEN.
-        const w = Atomics.load(this.ctrl, AUDIO_CTRL_WRITE_POS);
-        Atomics.store(this.ctrl, AUDIO_CTRL_READ_POS, w);
-        this.quantaSinceWake = WAKE_INTERVAL_QUANTA;
+        // Only drain locally if this reset generation is still current and not yet acknowledged
+        // by the producer; stale reset messages arriving after resume must never discard fresh frames.
+        const curResetGen = Atomics.load(this.ctrl, AUDIO_CTRL_RESET_GEN);
+        const ackGen = Atomics.load(this.ctrl, AUDIO_CTRL_ACK_GEN);
+        const msgGen = typeof msg.resetGen === "number" ? msg.resetGen : curResetGen;
+        if (msgGen === curResetGen && ackGen !== curResetGen) {
+          const w = Atomics.load(this.ctrl, AUDIO_CTRL_WRITE_POS);
+          if (w >= 0 && w < AUDIO_RING_FRAMES) {
+            Atomics.store(this.ctrl, AUDIO_CTRL_READ_POS, w);
+          }
+          this.quantaSinceWake = WAKE_INTERVAL_QUANTA;
+        }
       }
     };
   }
@@ -56,7 +69,27 @@ class WolfOutputProcessor extends AudioWorkletProcessor {
   }
 
   fillSilence(left, right, start, count) {
-    for (let i = start; i < count; i += 1) {
+    let i = start;
+    if (this.lastL !== 0 || this.lastR !== 0) {
+      const ramp = Math.min(FADE_OUT_SAMPLES, count - start);
+      const startL = this.lastL;
+      const startR = this.lastR;
+      for (let k = 0; k < ramp; k += 1) {
+        const gain = (ramp - 1 - k) / ramp;
+        left[i] = startL * gain;
+        if (right) right[i] = startR * gain;
+        i += 1;
+      }
+      this.lastL = ramp > 0 ? left[i - 1] : 0;
+      this.lastR = ramp > 0 && right ? right[i - 1] : 0;
+      if (ramp === FADE_OUT_SAMPLES || Math.abs(this.lastL) < 1e-6) {
+        this.lastL = 0;
+      }
+      if (ramp === FADE_OUT_SAMPLES || Math.abs(this.lastR) < 1e-6) {
+        this.lastR = 0;
+      }
+    }
+    for (; i < count; i += 1) {
       left[i] = 0;
       if (right) right[i] = 0;
     }
@@ -82,6 +115,7 @@ class WolfOutputProcessor extends AudioWorkletProcessor {
         const base = Atomics.load(ctrl, AUDIO_CTRL_RESET_BASE);
         const safeBase = base >= 0 && base < AUDIO_RING_FRAMES ? base : 0;
         Atomics.store(ctrl, AUDIO_CTRL_READ_POS, safeBase);
+        Atomics.store(ctrl, AUDIO_CTRL_CONSUMED_GEN, resetGen);
         this.seenResetGen = resetGen;
       } else {
         // Producer has not yet acknowledged the reset generation: drain stale frames and output silence.
@@ -114,8 +148,12 @@ class WolfOutputProcessor extends AudioWorkletProcessor {
 
     for (let i = 0; i < take; i += 1) {
       const src = r * 2;
-      left[i] = ring[src];
-      if (right) right[i] = ring[src + 1];
+      const sampleL = ring[src];
+      const sampleR = ring[src + 1];
+      left[i] = sampleL;
+      if (right) right[i] = sampleR;
+      this.lastL = sampleL;
+      this.lastR = sampleR;
       r += 1;
       if (r >= AUDIO_RING_FRAMES) r = 0;
     }

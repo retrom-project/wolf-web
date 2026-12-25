@@ -1207,6 +1207,165 @@ test("P0-2: AudioWorklet 64 KiB SAB SPSC ring wraps cleanly, ignores dropped wak
   Atomics.store(ctrl, 0, freshW);
   proc.process([], [[outL, outR]]);
   assert.ok(outL.every(v => v === 0.25) && outR.every(v => v === -0.25), "post-reset fresh frames must play cleanly");
+  assert.equal(Atomics.load(ctrl, 7), 1, "worklet must publish CONSUMED_GEN after consuming resetGen");
+
+  // Stale `{type:"reset", resetGen: 1}` arriving AFTER producer acknowledged and pushed fresh audio
+  // must NEVER clobber READ_POS or drop newly queued frames!
+  const beforeStaleR = Atomics.load(ctrl, 1);
+  let postResumeW = Atomics.load(ctrl, 0);
+  for (let i = 0; i < 128; i += 1) {
+    ring[postResumeW * 2] = 0.5;
+    ring[postResumeW * 2 + 1] = -0.5;
+    postResumeW = (postResumeW + 1) % RING_FRAMES;
+  }
+  Atomics.store(ctrl, 0, postResumeW);
+  proc.port.onmessage({data: {type: "reset", resetGen: 1}});
+  assert.equal(Atomics.load(ctrl, 1), beforeStaleR, "stale reset message must not discard fresh post-resume frames");
+  proc.process([], [[outL, outR]]);
+  assert.ok(outL.every(v => v === 0.5) && outR.every(v => v === -0.5));
+
+  // Anti-pop fade-out ramp: cutting off from live non-zero signal (0.5 / -0.5) on underrun must
+  // decay smoothly to 0 within 16 samples rather than hard-stepping straight from 0.5 -> 0.
+  proc.process([], [[outL, outR]]);
+  assert.ok(outL[0] > 0 && outL[0] < 0.5, `expected smooth anti-pop ramp start, got ${outL[0]}`);
+  assert.ok(outR[0] < 0 && outR[0] > -0.5, `expected smooth anti-pop ramp start R, got ${outR[0]}`);
+  assert.equal(outL[16], 0, "anti-pop fade-out must reach exact 0 after 16 samples");
+  assert.equal(outR[16], 0);
+});
+
+test("P0-2: worker pause->resume pre-fills across suspended worklet without underrun and respects SAB_STATE_ABORT", async () => {
+  const vm = await import("node:vm");
+  const workletSrc = await readFile(
+    new URL("../platform/web/audio-worklet.mjs", import.meta.url),
+    "utf8",
+  );
+  const workerSrc = (
+    await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8")
+  ).replaceAll("import.meta.url", '"file:///wolf-worker.mjs"');
+
+  let WorkletCtor = null;
+  class BaseWorklet {
+    constructor() {
+      this.port = {onmessage: null, postMessage() {}};
+    }
+  }
+  const wSandbox = {
+    AudioWorkletProcessor: BaseWorklet,
+    SharedArrayBuffer,
+    Int32Array,
+    Float32Array,
+    Atomics,
+    registerProcessor: (_name, ctor) => {
+      WorkletCtor = ctor;
+    },
+  };
+  wSandbox.globalThis = wSandbox;
+  vm.runInNewContext(workletSrc, wSandbox);
+
+  let fillVal = 0.125;
+  class FakeSession {
+    mount_sab_files() { return "{}"; }
+    has_game_dat() { return true; }
+    autoload_vfs_fonts() {}
+    font_face_count() { return 1; }
+    boot_game() { return "{}"; }
+    target_fps() { return 60; }
+    backing_width() { return 640; }
+    backing_height() { return 480; }
+    viewport_width() { return 640; }
+    viewport_height() { return 480; }
+    async attach_canvas() { return "software2d"; }
+    step_frame() { return 1; }
+    render_audio(out) { out.fill(fillVal); }
+    cursor_visible() { return true; }
+    poll_text_input_json() { return ""; }
+    take_video_commands_json() { return ""; }
+    take_stuck_reports_json() { return ""; }
+    needs_fallback_font() { return false; }
+    needs_soundfont() { return false; }
+    exit_requested() { return false; }
+    save_status_json() { return '{"progress":false,"revision":"0","changed":false}'; }
+    is_fallback_font_registered() { return false; }
+    set_paused() {}
+    close() {}
+    free() {}
+  }
+
+  const sandbox = {
+    SharedArrayBuffer,
+    Int32Array,
+    Uint8Array,
+    Float32Array,
+    Atomics,
+    Map,
+    Number,
+    Math,
+    String,
+    Boolean,
+    Array,
+    JSON,
+    Error,
+    Promise,
+    performance,
+    console,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    postMessage: () => {},
+    onmessage: null,
+    __wolfBundledWasmInit: async () => {},
+    __wolfBundledWolfWebSession: FakeSession,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(workerSrc, sandbox);
+
+  const shared = new SharedArrayBuffer(16 + 4096);
+  const sabState = new Int32Array(shared, 0, 4);
+  const audioSab = new SharedArrayBuffer(64 * 1024);
+  const audioCtrl = new Int32Array(audioSab, 0, 16);
+  Atomics.store(audioCtrl, 5, 1); // ACTIVE = 1
+
+  const proc = new WorkletCtor();
+  proc.port.onmessage({data: {audioSab, port: {postMessage() {}}}});
+
+  await sandbox.onmessage({
+    data: {
+      type: "start",
+      files: [],
+      canvas: {},
+      shared,
+      audioSab,
+      audioPort: {set onmessage(_) {}, close() {}},
+      wasmURL: "wolf.wasm",
+      renderer: "software2d",
+    },
+  });
+
+  // Ring now has 4096 pre-pause frames (0.125), READ_POS == 0, WRITE_POS == 4096.
+  assert.equal(Atomics.load(audioCtrl, 0), 4096);
+  assert.equal(Atomics.load(audioCtrl, 1), 0);
+
+  // Pause: main thread clears ACTIVE, bumps RESET_GEN to 1, suspends AudioContext BEFORE worklet runs!
+  Atomics.store(audioCtrl, 5, 0);
+  Atomics.add(audioCtrl, 2, 1); // RESET_GEN = 1
+  await sandbox.onmessage({data: {type: "pause", id: 1}});
+
+  // Resume: change fresh audio payload to 0.75, re-enable ACTIVE, resume worker BEFORE worklet wakes.
+  fillVal = 0.75;
+  Atomics.store(audioCtrl, 5, 1);
+  await sandbox.onmessage({data: {type: "resume", id: 2}});
+
+  // Worklet wakes up on first quantum after AudioContext.resume(): must immediately play 0.75 with 0 underruns!
+  const outL = new Float32Array(128);
+  const outR = new Float32Array(128);
+  const underrunsBefore = Atomics.load(audioCtrl, 6);
+  proc.process([], [[outL, outR]]);
+  assert.equal(Atomics.load(audioCtrl, 6), underrunsBefore, "pause->resume must have zero underruns");
+  assert.ok(outL.every(v => v === 0.75) && outR.every(v => v === 0.75), "must play fresh post-resume audio, not stale 0.125 or silence");
+
+  // Verify SAB_STATE_ABORT is never overwritten by wolfReadAt.
+  Atomics.store(sabState, 0, -2); // SAB_STATE_ABORT
+  assert.throws(() => sandbox.wolfReadAt(0, 0, new Uint8Array(8)), /WOLF_READ_ABORTED/);
+  assert.equal(Atomics.load(sabState, 0), -2, "SAB_STATE_ABORT must remain intact");
 });
 
 test("P0-2: audio render exceptions degrade to silence and soundfont/video errors emit diagnostics without failing session", async () => {

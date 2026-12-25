@@ -24,6 +24,7 @@ const AUDIO_CTRL_RESET_GEN = 2;
 const AUDIO_CTRL_ACK_GEN = 3;
 const AUDIO_CTRL_RESET_BASE = 4;
 const AUDIO_CTRL_ACTIVE = 5;
+const AUDIO_CTRL_CONSUMED_GEN = 7;
 const AUDIO_CHUNK_FRAMES = 1024;
 const AUDIO_TARGET_FRAMES = 4096;
 const AUDIO_ERROR_DIAG_INTERVAL_MS = 5000;
@@ -42,6 +43,7 @@ let audioCtrl = null;
 let audioRing = null;
 let audioScratch = null;
 let audioAckGen = 0;
+let audioResetBase = 0;
 let audioErrorCount = 0;
 let audioBackoffUntilMs = 0;
 let lastAudioErrorDiagMs = -AUDIO_ERROR_DIAG_INTERVAL_MS;
@@ -80,6 +82,7 @@ function syncAudioResetGen() {
   if (resetGen !== audioAckGen) {
     const w = Atomics.load(audioCtrl, AUDIO_CTRL_WRITE_POS);
     const safeW = w >= 0 && w < AUDIO_RING_FRAMES ? w : 0;
+    audioResetBase = safeW;
     Atomics.store(audioCtrl, AUDIO_CTRL_RESET_BASE, safeW);
     Atomics.store(audioCtrl, AUDIO_CTRL_ACK_GEN, resetGen);
     audioAckGen = resetGen;
@@ -95,7 +98,12 @@ function pumpAudioRing() {
   if (audioBackoffUntilMs > now) return;
 
   let w = Atomics.load(audioCtrl, AUDIO_CTRL_WRITE_POS);
-  const r = Atomics.load(audioCtrl, AUDIO_CTRL_READ_POS);
+  // If the AudioWorklet has not yet observed the acknowledged reset generation (e.g. while
+  // suspended across pause -> resume), its next `process()` is guaranteed to jump READ_POS to
+  // `audioResetBase` before reading any ring samples; treat `audioResetBase` as effective read
+  // position so resume immediately pre-fills fresh frames without a guaranteed underrun.
+  const consumedGen = Atomics.load(audioCtrl, AUDIO_CTRL_CONSUMED_GEN);
+  const r = consumedGen === audioAckGen ? Atomics.load(audioCtrl, AUDIO_CTRL_READ_POS) : audioResetBase;
   if (w < 0 || w >= AUDIO_RING_FRAMES || r < 0 || r >= AUDIO_RING_FRAMES) return;
 
   let queued = w >= r ? w - r : AUDIO_RING_FRAMES - r + w;
@@ -188,7 +196,15 @@ globalThis.wolfReadAt = (fileId, offset, out) => {
 
     Atomics.store(sabState, 1, 0);
     Atomics.store(sabState, 2, reqId);
-    Atomics.store(sabState, 0, expectedReqWord);
+    for (;;) {
+      const curWord = Atomics.load(sabState, 0);
+      if (curWord === SAB_STATE_ABORT) {
+        throw new Error("WOLF_READ_ABORTED");
+      }
+      if (Atomics.compareExchange(sabState, 0, curWord, expectedReqWord) === curWord) {
+        break;
+      }
+    }
     post({type: "read", file: fileId, offset: offset + copied, length, requestId: reqId});
 
     const deadline = performance.now() + sabReadTimeoutMs;
@@ -814,6 +830,9 @@ async function start(message) {
     audioRing = new Float32Array(message.audioSab, AUDIO_CTRL_BYTES, AUDIO_RING_FRAMES * 2);
     audioScratch = new Float32Array(AUDIO_CHUNK_FRAMES * 2);
     audioAckGen = Atomics.load(audioCtrl, AUDIO_CTRL_RESET_GEN);
+    const initW = Atomics.load(audioCtrl, AUDIO_CTRL_WRITE_POS);
+    audioResetBase = initW >= 0 && initW < AUDIO_RING_FRAMES ? initW : 0;
+    Atomics.store(audioCtrl, AUDIO_CTRL_RESET_BASE, audioResetBase);
     Atomics.store(audioCtrl, AUDIO_CTRL_ACK_GEN, audioAckGen);
   }
 

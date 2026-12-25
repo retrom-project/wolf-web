@@ -681,6 +681,17 @@ impl Vm {
             }
             255 => {
                 let outcome = step.world.execute_xy_array_255(cmd, frame.ctx)?;
+                if let Some((code, warning)) = outcome.warning {
+                    push_diagnostic_dedup(
+                        &mut step.report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            code,
+                            warning,
+                            Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                        ),
+                    );
+                }
                 if let Some((actor_slot, field, value)) = outcome.actor_write {
                     write_numeric_with_scene(
                         step.world,
@@ -711,7 +722,18 @@ impl Vm {
                 }
             }
             257 => {
-                let _ = step.world.execute_xy_array_row_op_257(cmd, frame.ctx)?;
+                let outcome = step.world.execute_xy_array_row_op_257(cmd, frame.ctx)?;
+                if let Some((code, warning)) = outcome.warning {
+                    push_diagnostic_dedup(
+                        &mut step.report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            code,
+                            warning,
+                            Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                        ),
+                    );
+                }
             }
             _ => {}
         }

@@ -28,7 +28,7 @@ impl WorldState {
                 dst_raw,
                 stripped,
                 ctx,
-                save_store.is_some(),
+                save_store.as_deref(),
                 assets.as_deref(),
             )?;
             return Ok(true);
@@ -233,6 +233,8 @@ impl WorldState {
             return Ok(true);
         }
         // --- WOLF 3.5+ Picture / Tileset introspection (#36, #39) ---
+        // Returning `"<<NotFound>>"` when a picture/tile slot is empty is normal native API
+        // behavior (scripts explicitly test `== "<<NotFound>>"`), never a degraded warning.
         if let Some(rest) = query.strip_prefix("<<GET_FILENAME_FROM_PICTURE>>") {
             let pic_id = WolfInteger::parse_native_integer(rest.trim()).unwrap_or(-1);
             let result = query_ctx
@@ -240,7 +242,6 @@ impl WorldState {
                 .and_then(|p| p.picture_filename_for_query(pic_id))
                 .unwrap_or("<<NotFound>>")
                 .to_owned();
-            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -257,7 +258,6 @@ impl WorldState {
                 })
                 .unwrap_or("<<NotFound>>")
                 .to_owned();
-            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -595,7 +595,7 @@ impl WorldState {
         dst_raw: i32,
         stripped: &str,
         ctx: VarContext,
-        has_save_store: bool,
+        save_store: Option<&(dyn SaveStore + '_)>,
         assets: Option<&(dyn AssetHost + '_)>,
     ) -> Result<(), WorldError> {
         if stripped.starts_with("<<") || stripped.contains(['*', '?', '\u{1}']) {
@@ -606,13 +606,29 @@ impl WorldState {
         }
         let exists = if stripped.trim().is_empty() {
             false
-        } else if let Ok(normalized) = normalize_virtual_save_path(stripped) {
-            let lower = normalized.to_ascii_lowercase();
+        } else if let Ok(lower) = crate::host::normalize_virtual_dir_path(stripped)
+            && !lower.is_empty()
+        {
             let stripped_data = lower.strip_prefix("data/");
-            let is_save_dir = has_save_store && lower == "save";
+            let is_save_dir = save_store.is_some() && lower == "save";
+            let is_virtual_dir = self.virtual_dirs.contains(&lower);
+            let is_data_root =
+                lower == "data" && assets.is_some_and(|host| !host.list_paths().is_empty());
             let prefix_a = format!("{lower}/");
             let prefix_b = stripped_data.map(|s| format!("{s}/"));
+            let in_save_store = save_store.is_some_and(|store| {
+                store.list_named().unwrap_or_default().iter().any(|raw| {
+                    let norm = raw
+                        .replace('\\', "/")
+                        .trim_start_matches('/')
+                        .to_ascii_lowercase();
+                    norm.starts_with(&prefix_a)
+                })
+            });
             is_save_dir
+                || is_virtual_dir
+                || in_save_store
+                || is_data_root
                 || assets.is_some_and(|host| {
                     host.list_paths().iter().any(|raw| {
                         let norm = raw

@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use thiserror::Error;
-use wolf_core::render_scene::{DrawQuad, QuadGeometry, SceneZoom};
+use wolf_core::render_scene::{DrawQuad, QuadGeometry, SceneZoom, TextureRef, UvRect};
 
 pub mod filter;
 pub mod software;
@@ -108,4 +108,55 @@ pub(crate) fn transform_map_quad(
     let mut out = quad.clone();
     out.geometry = geometry;
     Some(out)
+}
+
+/// Returns `true` when a strictly downscaled full-UV `ImagePath` picture quad should use bilinear
+/// filtering to avoid nearest-neighbor aliasing on high-resolution CGs (while keeping 1:1/upscaled
+/// art, sprite sheets/9-slice sub-UVs, map tiles/actors, and `DynamicText`/`DynamicRgba` crisp).
+pub(crate) fn should_use_linear_filter_for_downscaled_picture(
+    quad: &DrawQuad,
+    geometry: QuadGeometry,
+    tex_dims: [u32; 2],
+    render_scale: u32,
+) -> bool {
+    if !matches!(quad.texture, TextureRef::ImagePath(_))
+        || quad.layer.picture_id().is_none()
+        || quad.uv != UvRect::FULL
+    {
+        return false;
+    }
+    let scale = render_scale.clamp(1, 4) as f32;
+    let (dst_w, dst_h) = match geometry {
+        QuadGeometry::Rect { width, height, .. } => (width.abs() * scale, height.abs() * scale),
+        QuadGeometry::FreeCorners(c) => {
+            let w = ((c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1])) * scale;
+            let h = ((c[3][0] - c[0][0]).hypot(c[3][1] - c[0][1])) * scale;
+            (w, h)
+        }
+    };
+    dst_w + 0.5 < tex_dims[0] as f32 || dst_h + 0.5 < tex_dims[1] as f32
+}
+
+/// Shared Nearest-vs-Bilinear texture sampling selector used by both [`wgpu_backend::WgpuCompositor`]
+/// and [`software::SoftwareRenderer`] so GPU and software backends choose identical filters.
+pub(crate) fn quad_uses_linear_filter(
+    quad: &DrawQuad,
+    geometry: QuadGeometry,
+    tex_dims: Option<[u32; 2]>,
+    render_scale: u32,
+    smooth_scaling: bool,
+    map_smooth_zoom: bool,
+    map_zoomed: bool,
+) -> bool {
+    if matches!(quad.texture, TextureRef::SolidWhite) {
+        return false;
+    }
+    if (quad.layer.is_map_pass() && map_zoomed && map_smooth_zoom)
+        || (quad.layer.picture_id().is_some() && smooth_scaling)
+    {
+        return true;
+    }
+    tex_dims.is_some_and(|dims| {
+        should_use_linear_filter_for_downscaled_picture(quad, geometry, dims, render_scale)
+    })
 }

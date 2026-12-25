@@ -83,7 +83,9 @@ fn database_250_read_write_reset_names_and_counts() {
         77
     );
 
-    // Writing to UserDB succeeds in-memory; SystemDB remains strictly read-only.
+    // Native `GamePro.exe` (`0xa350cf`): runtime in-memory `250` writes succeed on UserDB & SysDB
+    // (tracked transiently in `dirty_static_tables` and resettable via `-2`), while `op=252`
+    // row structural ops remain Mutable/CDB-only (`0xa38644`).
     let user_write = raw_cmd(250, vec![0, 0, 0, 0x200, 123], vec![]);
     world.execute_database_command(&user_write, ctx).unwrap();
     assert_eq!(
@@ -98,9 +100,23 @@ fn database_250_read_write_reset_names_and_counts() {
             .unwrap(),
         123
     );
-    let ro_write = raw_cmd(250, vec![0, 0, 0, 0x100, 1], vec![]);
+    let sys_write = raw_cmd(250, vec![0, 0, 0, 0x100, 77], vec![]);
+    world.execute_database_command(&sys_write, ctx).unwrap();
+    assert_eq!(
+        world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        77
+    );
+    let ro_252 = raw_cmd(252, vec![0, 0, 0, 0x100, 1], vec![]);
     assert!(matches!(
-        world.execute_database_command(&ro_write, ctx),
+        world.execute_database_row_op_252(&ro_252, ctx),
         Err(WorldError::ReadOnlyBank(DatabaseKind::System))
     ));
 }

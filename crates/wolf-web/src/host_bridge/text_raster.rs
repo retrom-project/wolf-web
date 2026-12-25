@@ -131,7 +131,9 @@ fn prepare_overlay_run(
             }
             if let Some(flag) = ctx.glyph_fallback_needed.as_deref_mut()
                 && !*flag
-                && ctx.font_bank.has_missing_glyphs(text)
+                && (ctx.font_bank.has_missing_glyphs(text)
+                    || (*font_slot > 0
+                        && ctx.font_bank.slot_font(usize::from(*font_slot)).is_none()))
             {
                 *flag = true;
             }

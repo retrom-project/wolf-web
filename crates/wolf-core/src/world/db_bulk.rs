@@ -86,13 +86,9 @@ impl WorldState {
             return Ok(true);
         }
 
-        if !is_export && kind == DatabaseKind::System {
-            // Consistent SysDB read-only policy (#99): CSV import cannot mutate SystemDB.
-            return Err(WorldError::ReadOnlyBank(kind));
-        }
-
-        // Import: check SaveStore first (for runtime-exported CSVs like `Save/CDB*.csv`),
-        // then fall back to AssetHost (VFS, stripping optional leading `Data/`).
+        // Import (`GamePro.exe 3.735` `0xa37755..0xa38381`): supports Mutable, System, and User
+        // banks in memory (non-Mutable imports track in `dirty_static_tables`). Check SaveStore
+        // first (e.g. runtime-exported `Save/CDB*.csv`), then fall back to AssetHost VFS.
         let bytes = if let Some(store) = save_store
             && let Ok(normalized) = normalize_virtual_save_path(&trimmed)
             && let Some(saved_bytes) = store.read_named(&normalized)?

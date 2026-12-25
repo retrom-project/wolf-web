@@ -48,18 +48,21 @@ impl WolfEngine {
         self.tick_count = self.tick_count.saturating_add(1);
         if self.pro_freeze_remaining_ticks > 0 {
             self.pro_freeze_remaining_ticks -= 1;
-            let render_scene = self.build_render_scene(assets, text_metrics)?;
+            let mut diagnostics = Vec::new();
+            let render_scene = self.build_render_scene(assets, text_metrics, &mut diagnostics)?;
+            self.dedup_session_diagnostics(&mut diagnostics);
             return Ok(TickOutput {
                 tick: self.tick_count,
                 render_scene,
                 audio_commands: Vec::new(),
                 video_commands: Vec::new(),
-                diagnostics: Vec::new(),
+                diagnostics,
                 exit_requested: self.exit_requested,
                 return_to_title_requested: self.return_to_title_requested,
                 active_map_id: self.scene.as_ref().map(|s| s.map_id),
                 stuck_report: None,
-                pro_screenshot_paths: Vec::new(),
+                pro_screenshots: Vec::new(),
+                haptic_commands: Vec::new(),
             });
         }
         let step_i32 = self.frame_step.max(1);
@@ -100,7 +103,7 @@ impl WolfEngine {
         }
 
         // 7. Emit GPU-ready RenderScene (map + actors + pictures + tone/flash/transition + built-in 101/102 UI)
-        let render_scene = self.build_render_scene(assets, text_metrics)?;
+        let render_scene = self.build_render_scene(assets, text_metrics, &mut diagnostics)?;
 
         let audio_commands = self.audio.drain_commands();
         let video_commands = if self.exit_requested || self.return_to_title_requested {
@@ -139,27 +142,14 @@ impl WolfEngine {
 
         // Cross-tick diagnostic deduplication: emit each unique diagnostic key once per session
         // (reset on restore/title reboot) so 60Hz parallel polls cannot flood output (#92).
-        diagnostics.retain(|diag| {
-            if diag.code == "STUCK_DETECTED" {
-                return true;
-            }
-            let key = (
-                diag.severity,
-                diag.code.clone(),
-                diag.message.clone(),
-                diag.source_context.clone(),
-            );
-            if self.seen_diagnostics.contains(&key) {
-                false
-            } else {
-                if self.seen_diagnostics.len() < MAX_SEEN_DIAGNOSTICS {
-                    self.seen_diagnostics.insert(key);
-                }
-                true
-            }
-        });
+        self.dedup_session_diagnostics(&mut diagnostics);
 
-        let pro_screenshot_paths = self.vm.take_pro_screenshots();
+        let pro_screenshots = self.vm.take_pro_screenshots();
+        let mut haptic_commands = self.vm.take_haptic_commands();
+        if self.exit_requested || self.return_to_title_requested {
+            haptic_commands.clear();
+            haptic_commands.push(crate::host::HapticCommand::Stop);
+        }
 
         Ok(TickOutput {
             tick: self.tick_count,
@@ -171,7 +161,8 @@ impl WolfEngine {
             return_to_title_requested: self.return_to_title_requested,
             active_map_id,
             stuck_report,
-            pro_screenshot_paths,
+            pro_screenshots,
+            haptic_commands,
         })
     }
 
@@ -689,18 +680,69 @@ impl WolfEngine {
         Ok(())
     }
 
+    fn dedup_session_diagnostics(&mut self, diagnostics: &mut Vec<Diagnostic>) {
+        diagnostics.retain(|diag| {
+            if diag.code == "STUCK_DETECTED" {
+                return true;
+            }
+            let key = (
+                diag.severity,
+                diag.code.clone(),
+                diag.message.clone(),
+                diag.source_context.clone(),
+            );
+            if self.seen_diagnostics.contains(&key) {
+                false
+            } else {
+                if self.seen_diagnostics.len() < MAX_SEEN_DIAGNOSTICS {
+                    self.seen_diagnostics.insert(key);
+                }
+                true
+            }
+        });
+    }
+
     fn build_render_scene(
         &mut self,
         assets: &mut dyn AssetHost,
         text_metrics: Option<&mut dyn TextMetricsProvider>,
+        diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<RenderScene, EngineError> {
         let active_scene_zoom = self.pictures.current_scene_zoom();
+        let strict_mode = self.config.execution_mode == ExecutionMode::Strict;
         let (map_quads, camera_pos) = match &self.scene {
             Some(scene) => {
-                let quads =
-                    scene.emit_draw_quads_with_zoom(self.viewport, active_scene_zoom, |path| {
-                        assets.image_dimensions(path).map_err(|e| e.to_string())
-                    })?;
+                let map_id = scene.map_id;
+                let mut strict_missing: Option<(String, String)> = None;
+                let quads = scene.emit_draw_quads_with_zoom_and_missing(
+                    self.viewport,
+                    active_scene_zoom,
+                    |path| assets.image_dimensions(path).map_err(|e| e.to_string()),
+                    |path, err| {
+                        if strict_mode {
+                            if strict_missing.is_none() {
+                                strict_missing = Some((path.to_owned(), err.to_owned()));
+                            }
+                        } else {
+                            push_diagnostic_dedup(
+                                diagnostics,
+                                Diagnostic::new(
+                                    DiagnosticSeverity::Warning,
+                                    "MISSING_SCENE_IMAGE",
+                                    format!("missing map/actor image {path:?}: {err}"),
+                                    Some(format!("Map{map_id}")),
+                                ),
+                            );
+                        }
+                    },
+                )?;
+                if let Some((path, err)) = strict_missing {
+                    return Err(EngineError::Scene(crate::scene::SceneError::TileActor(
+                        crate::tile_actor::TileActorError::DimensionLookup(format!(
+                            "missing map/actor image {path:?}: {err}"
+                        )),
+                    )));
+                }
                 (
                     quads,
                     [

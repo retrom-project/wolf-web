@@ -1,5 +1,6 @@
 use super::actor::{ActiveRoute, JumpState, half_to_quarters};
 use super::passability::StepCheckOptions;
+use super::pathfind::PathSearchOptions;
 use super::tick::{approach_direction_with_dirs, map_facing_direction, reverse_direction};
 use super::{MapScene, PLAYER_ACTOR_ID};
 use crate::world::WorldState;
@@ -354,7 +355,12 @@ impl MapScene {
         true
     }
 
-    /// Route opcodes `59..=61 | 159..=161`: bounded A* grid pathfinding steps.
+    /// Route opcodes `59..=61 | 159..=161`: bounded A* grid pathfinding steps
+    /// (`GamePro.exe` `0xa1130e..0xa1133a` / `0xa00cc0`):
+    /// - `59`/`159`: short budget, `avoid_events = false`
+    /// - `60`/`160`: short budget, `avoid_events = true`
+    /// - `61`/`161`: deep budget (`+15_000` nodes), `avoid_events = true`
+    /// - `allow_diagonal` always follows `directions_for_actor(actor_id) == 8` (`cfg[2] != 4`).
     pub(super) fn exec_route_pathfind(
         &mut self,
         actor_id: i32,
@@ -364,8 +370,8 @@ impl MapScene {
         let gx = cmd.args.first().copied().unwrap_or(0);
         let gy = cmd.args.get(1).copied().unwrap_or(0);
         let avoid_events = !matches!(cmd.opcode, 59 | 159);
-        let allow_diagonal =
-            matches!(cmd.opcode, 61 | 161) || self.directions_for_actor(actor_id) == 8;
+        let deep_search = matches!(cmd.opcode, 61 | 161);
+        let allow_diagonal = self.directions_for_actor(actor_id) == 8;
         let Some((pos, half_h)) = self.actor(actor_id).map(|a| (a.position, a.half_height)) else {
             return true;
         };
@@ -373,14 +379,17 @@ impl MapScene {
             route.cursor += 1;
             return true;
         }
-        if let Some(mut nodes) = self.find_path_with_options(
+        if let Some(mut nodes) = self.find_path_with_search_options(
             actor_id,
             pos,
             [gx, gy],
-            half_h,
-            avoid_events,
-            false,
-            allow_diagonal,
+            PathSearchOptions {
+                half_height: half_h,
+                avoid_events,
+                local: false,
+                allow_diagonal,
+                deep_search,
+            },
         ) {
             let mut moved = false;
             if let Some(first_tile) = nodes.front().copied() {

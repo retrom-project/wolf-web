@@ -332,7 +332,17 @@ fn emit_sorted_actor_quads(
 /// foot depth per `9D7437..9D7485`) -> priority 2 tiles.
 pub fn emit_map_scene_quads(
     input: &MapViewportInput<'_>,
+    dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+) -> Result<Vec<DrawQuad>, TileActorError> {
+    emit_map_scene_quads_with_missing(input, dimensions, |_, _| {})
+}
+
+/// Same as [`emit_map_scene_quads`], additionally invoking `on_missing_image(path, err)` whenever
+/// an actor or overlay image lookup genuinely fails and is skipped by [`emit_actor_quad`].
+pub fn emit_map_scene_quads_with_missing(
+    input: &MapViewportInput<'_>,
     mut dimensions: impl FnMut(&str) -> Result<[u32; 2], String>,
+    mut on_missing_image: impl FnMut(&str, &str),
 ) -> Result<Vec<DrawQuad>, TileActorError> {
     if input.tile_px == 0 || input.tile_px > 8192 || !input.tile_px.is_multiple_of(2) {
         return Err(TileActorError::UnsupportedTileSize(input.tile_px));
@@ -359,7 +369,9 @@ pub fn emit_map_scene_quads(
         }
     }
 
-    emit_sorted_actor_quads(input, tile, &mut dimensions, &mut quads)?;
+    let mut actor_dimensions =
+        |path: &str| dimensions(path).inspect_err(|err| on_missing_image(path, err));
+    emit_sorted_actor_quads(input, tile, &mut actor_dimensions, &mut quads)?;
     quads.sort_by_key(|q| q.layer);
     Ok(quads)
 }

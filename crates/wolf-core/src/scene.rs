@@ -177,13 +177,16 @@ impl ScreenShakeState {
     }
 
     pub fn tick(&mut self) {
-        if !self.continuous && self.remaining_ticks > 0 {
+        // Native `GamePro.exe` `0xa0d2e5` / `0xa0d396`: `remaining >= 100_000` (`0x186a0`,
+        // i.e. `duration >= 99_999`) runs infinitely until stopped by `op=280 mode 2` or
+        // overwritten by a finite shake.
+        if !self.continuous && self.remaining_ticks > 0 && self.remaining_ticks < 100_000 {
             self.remaining_ticks -= 1;
             if self.remaining_ticks == 0 {
                 self.power = 0;
             }
         }
-        if self.vertical_remaining_ticks > 0 {
+        if self.vertical_remaining_ticks > 0 && self.vertical_remaining_ticks < 100_000 {
             self.vertical_remaining_ticks -= 1;
             if self.vertical_remaining_ticks == 0 {
                 self.vertical_power = 0;
@@ -286,6 +289,10 @@ pub struct MapScene {
     /// Saved 6-member party graphic snapshot (`270 [116]` save / `270 [132]` restore, `0x11ad504`).
     #[serde(default)]
     pub saved_party_characters: BTreeMap<i32, (String, String)>,
+    /// Saved 6-member party CharaChip overlay layers (`270 [116]` save / `270 [132]` restore,
+    /// `GamePro.exe` `0xa3dc00..0xa3e38d`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub saved_party_overlays: BTreeMap<i32, BTreeMap<i32, String>>,
     /// Caterpillar party follower trail toggle (`270 [52]` ON / `270 [68]` OFF, `0x11b07f1`).
     #[serde(default)]
     pub caterpillar_enabled: bool,

@@ -29,6 +29,14 @@ struct DatabaseBankWireRef<'a> {
     static_overlays: Vec<((DatabaseKind, usize), &'a DatabaseTable)>,
 }
 
+/// Read-only native WOLF Section 7 (`CDataBase`) table projection for bidirectional `.sav` export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NativeCdbTableExport {
+    pub tag: u32,
+    pub fields: Vec<u32>,
+    pub rows: Vec<(Vec<i32>, Vec<String>)>,
+}
+
 /// Collection of WOLF's three runtime database banks (`User`, `Mutable`/Changeable, `System`).
 #[derive(Debug, Default, Clone)]
 pub struct DatabaseBank {
@@ -121,11 +129,17 @@ impl DatabaseBank {
         Ok(())
     }
 
-    /// Captures the currently loaded `System` and `User` banks as the immutable clean boot
-    /// baseline and resets dirty tracking so unmodified static tables are omitted from saves.
+    /// Captures the currently loaded `System`, `User`, and `Mutable` (`CDataBase`) banks as the
+    /// immutable clean boot baseline and resets dirty tracking so unmodified static tables are
+    /// omitted from saves while native `.sav` imports still have access to clean `.project`
+    /// metadata and initial rows for `Mutable`.
     pub fn freeze_boot_static_baseline(&mut self) {
         let mut static_banks = BTreeMap::new();
-        for kind in [DatabaseKind::System, DatabaseKind::User] {
+        for kind in [
+            DatabaseKind::System,
+            DatabaseKind::User,
+            DatabaseKind::Mutable,
+        ] {
             if let Some(list) = self.tables.get(&kind) {
                 static_banks.insert(kind, list.clone());
             }
@@ -158,7 +172,11 @@ impl DatabaseBank {
             return;
         }
         let mut fallback = BTreeMap::new();
-        for kind in [DatabaseKind::System, DatabaseKind::User] {
+        for kind in [
+            DatabaseKind::System,
+            DatabaseKind::User,
+            DatabaseKind::Mutable,
+        ] {
             if let Some(list) = source.tables.get(&kind) {
                 fallback.insert(kind, list.clone());
             }
@@ -169,10 +187,16 @@ impl DatabaseBank {
     }
 
     /// Initializes this bank's `Mutable` (`CDataBase`) tables from `source`'s clean boot
-    /// `initial_rows` so auto-created `222` save files support mutable DB writes without
-    /// copying live runtime edits.
+    /// `initial_rows` so auto-created `222` save files and empty-CDB native saves support
+    /// mutable DB writes without copying live runtime edits.
     pub fn init_default_mutable_from(&mut self, source: &Self) {
-        if let Some(src_tables) = source.tables.get(&DatabaseKind::Mutable) {
+        let src_tables = source.tables.get(&DatabaseKind::Mutable).or_else(|| {
+            source
+                .boot_static
+                .as_ref()
+                .and_then(|b| b.get(&DatabaseKind::Mutable))
+        });
+        if let Some(src_tables) = src_tables {
             let fresh: Vec<DatabaseTable> = src_tables
                 .iter()
                 .map(|t| {
@@ -192,7 +216,12 @@ impl DatabaseBank {
         db: &Database,
         template: &Self,
     ) -> Result<(), WorldError> {
-        let template_tables = template.tables.get(&DatabaseKind::Mutable);
+        let template_tables = template.tables.get(&DatabaseKind::Mutable).or_else(|| {
+            template
+                .boot_static
+                .as_ref()
+                .and_then(|b| b.get(&DatabaseKind::Mutable))
+        });
         let mut out = Vec::with_capacity(db.types.len());
         for (idx, ty) in db.types.iter().enumerate() {
             let mut table = DatabaseTable::from_data(ty, None);
@@ -200,6 +229,7 @@ impl DatabaseBank {
                 table.name.clone_from(&tpl.name);
                 table.has_project = tpl.has_project;
                 table.field_names.clone_from(&tpl.field_names);
+                table.field_defaults.clone_from(&tpl.field_defaults);
                 table.row_names.clone_from(&tpl.row_names);
                 table.initial_rows.clone_from(&tpl.initial_rows);
             }
@@ -274,6 +304,56 @@ impl DatabaseBank {
     /// Returns `true` if `(kind, type_id)` is currently marked dirty for snapshot persistence.
     pub fn is_static_table_dirty(&self, kind: DatabaseKind, type_id: usize) -> bool {
         self.dirty_static_tables.contains(&(kind, type_id))
+    }
+
+    /// Read-only export of all `Mutable` (`CDataBase`) tables in native WOLF Section 7 layout
+    /// (`tag`, `fields` codes `1000+i`/`2000+i`/`0`, and padded integer/string rows).
+    pub(crate) fn export_mutable_native_tables(&self) -> Vec<NativeCdbTableExport> {
+        let Some(tables) = self.tables.get(&DatabaseKind::Mutable) else {
+            return Vec::new();
+        };
+        tables
+            .iter()
+            .map(|t| {
+                let fields: Vec<u32> = t
+                    .fields
+                    .iter()
+                    .map(|f| match *f {
+                        FieldDescriptor::Integer(slot) => 1000u32.saturating_add(slot as u32),
+                        FieldDescriptor::String(slot) => 2000u32.saturating_add(slot as u32),
+                        FieldDescriptor::Unused => 0,
+                    })
+                    .collect();
+                let n_int = fields
+                    .iter()
+                    .filter(|&&c| (1000..2000).contains(&c))
+                    .count();
+                let n_str = fields
+                    .iter()
+                    .filter(|&&c| (2000..3000).contains(&c))
+                    .count();
+                let rows = t
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        let mut ints = Vec::with_capacity(n_int);
+                        for i in 0..n_int {
+                            ints.push(r.integers.get(i).copied().unwrap_or(0));
+                        }
+                        let mut strs = Vec::with_capacity(n_str);
+                        for i in 0..n_str {
+                            strs.push(r.strings.get(i).cloned().unwrap_or_default());
+                        }
+                        (ints, strs)
+                    })
+                    .collect();
+                NativeCdbTableExport {
+                    tag: t.tag,
+                    fields,
+                    rows,
+                }
+            })
+            .collect()
     }
 
     /// Returns `true` if the given database bank has been loaded (or has a boot static baseline).

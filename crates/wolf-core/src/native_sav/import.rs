@@ -4,25 +4,27 @@
 //! PictureManager image & text slots + scene zoom, and AudioController BGM/BGS voices) so
 //! pre-bundled or user-imported PC `.sav` files load cleanly via `op=220` and host slot load.
 
+use super::import_pic::build_pictures_from_native;
 use super::{
-    DecodedNativeSav, NativeAudioTrack, NativeChara, NativePicture, NativeSavPath,
+    DecodedNativeSav, NativeAudioTrack, NativeChara, NativeMoveRoute,
     decode_native_sav_with_encoding,
 };
 use crate::audio::{AudioController, AudioSpec};
 use crate::engine::{EngineError, resolve_map_path};
-use crate::host::{AssetHost, AudioBus};
-use crate::picture::{
-    NativeGeneratedPicRestore, NativeImagePicRestore, NativePicCommon, NativeTextPicRestore,
-    PictureManager, PictureSource, clamp_cut_rect, parse_cut_prefix, parse_generated_window_spec,
-};
-use crate::render_scene::{BlendMode, NineSliceSpec};
-use crate::rich_text::TextReveal;
+use crate::host::{AssetHost, AudioBus, Diagnostic, DiagnosticSeverity};
+use crate::picture::SwingState;
+use crate::render_scene::BlendMode;
 use crate::save::{EngineSnapshot, SAVE_FORMAT_VERSION, SaveHeader, SaveOrigin};
-use crate::scene::{ActorState, MapParallaxState, MapScene, resolve_fog_image_dimensions};
-use crate::vm::picture_cmd::layout_picture_text;
-use crate::vm::{Vm, VmConfig, resolve_default_text_font_size};
+use crate::scene::{
+    ActiveRoute, ActorAutoFlash, ActorFlash, ActorState, MapParallaxState, MapScene, ScalarTween,
+    resolve_fog_image_dimensions,
+};
+use crate::vm::{Vm, VmConfig};
 use crate::world::{DatabaseBank, WorldState};
-use wolf_data::{GameConfig, ParseOptions, Span, TextEncoding, TileSetData, WolfString, parse_map};
+use std::collections::VecDeque;
+use wolf_data::{
+    GameConfig, ParseOptions, RouteCommand, Span, TextEncoding, TileSetData, WolfString, parse_map,
+};
 use wolf_vfs::unprotect_map_data;
 
 /// Borrowed engine context needed to construct a full [`EngineSnapshot`] from a native `.sav`.
@@ -86,8 +88,12 @@ pub(crate) fn import_decoded_native_sav_to_snapshot(
     world.text_encoding = ctx.text_encoding;
 
     let scene = build_scene_from_native(decoded, &mut world, ctx, assets)?;
-    let pictures = build_pictures_from_native(decoded, &world, ctx, assets)?;
-    let audio = build_audio_from_native(decoded, &world, ctx, assets);
+    let pictures = build_pictures_from_native(decoded, &scene, &mut world, ctx, assets)?;
+    let audio = build_audio_from_native(decoded, &mut world, ctx, assets);
+    let mut vm = Vm::new(ctx.vm_config);
+    if let Some(policy) = decoded.media.input_policy {
+        vm.input_policy = policy;
+    }
 
     Ok(EngineSnapshot {
         header: SaveHeader {
@@ -101,14 +107,14 @@ pub(crate) fn import_decoded_native_sav_to_snapshot(
             variable_patch_only: false,
         },
         world,
-        vm: Vm::new(ctx.vm_config),
+        vm,
         scene: Some(scene),
         pictures,
         audio,
     })
 }
 
-fn decode_blend(raw: i32) -> BlendMode {
+pub(super) fn decode_blend(raw: i32) -> BlendMode {
     match raw {
         1 => BlendMode::Add,
         2 => BlendMode::Sub,
@@ -126,6 +132,49 @@ fn make_wolf_path(resolved: String) -> WolfString {
         encoding: TextEncoding::Utf8,
         span: Span::new(0, 0),
     }
+}
+
+fn build_active_route(
+    route: &NativeMoveRoute,
+    cursor: i16,
+    wait_frames: i32,
+    forced: bool,
+) -> Option<ActiveRoute> {
+    if route.commands.is_empty() {
+        return None;
+    }
+    let repeat = route.repeat();
+    let skip_blocked = route.skip_blocked();
+    let cursor_usize = usize::try_from(cursor).unwrap_or(0);
+    if !repeat && cursor_usize >= route.commands.len() && wait_frames <= 0 {
+        return None;
+    }
+    let cursor = if repeat && cursor_usize >= route.commands.len() {
+        0
+    } else {
+        cursor_usize.min(route.commands.len())
+    };
+    let commands = route
+        .commands
+        .iter()
+        .map(|cmd| RouteCommand {
+            span: Span::new(0, 0),
+            opcode: cmd.opcode,
+            args: cmd.args.clone(),
+        })
+        .collect();
+    Some(ActiveRoute {
+        commands,
+        cursor,
+        repeat,
+        skip_blocked,
+        wait_frames: wait_frames.max(0),
+        path_goal: None,
+        path_nodes: VecDeque::new(),
+        forced,
+        path_avoid_events: true,
+        path_allow_diagonal: false,
+    })
 }
 
 fn apply_native_chara_to_actor(
@@ -149,12 +198,23 @@ fn apply_native_chara_to_actor(
     if (0..=4).contains(&chara.frame) {
         actor.frame = chara.frame;
     }
+    if let Some(sf) = chara.standing_frame
+        && (0..=4).contains(&sf)
+    {
+        actor.standing_frame = sf;
+    }
     actor.opacity = chara.opacity.clamp(0, 255) as u8;
     actor.blend = decode_blend(i32::from(chara.blend));
     actor.step_anim = chara.step_anim;
     actor.through = chara.through;
     actor.direction_fix = chara.direction_fix;
-    actor.walk_anim = !chara.walk_anim_off;
+    actor.above_player = chara.above_player;
+    actor.walk_anim = chara.walk_anim_flag.unwrap_or(!chara.walk_anim_off);
+    if let Some(sw) = chara.step_width
+        && matches!(sw, 1 | 2)
+    {
+        actor.step_width = sw;
+    }
     if (0..=6).contains(&chara.move_speed) {
         actor.move_speed = chara.move_speed as u8;
     }
@@ -167,17 +227,117 @@ fn apply_native_chara_to_actor(
     if (0..=4).contains(&chara.move_type) {
         actor.move_type = chara.move_type as u8;
     }
+    actor.step = None;
+    actor.jump = None;
+    actor.offset_x = chara.offset_x;
+    actor.offset_y = chara.offset_y;
+    actor.masked = chara.masked;
+    actor.forced_cell = chara.forced_cell;
+    actor.force_walk_anim = chara.force_walk_anim;
+    if let Some(sh) = chara.shadow_graphic {
+        actor.shadow_graphic = sh;
+    }
+    if let Some(tw) = chara.opacity_offset_tween {
+        let tween = ScalarTween {
+            from: tw.from,
+            to: tw.to,
+            duration: tw.duration,
+            remaining: tw.remaining,
+        };
+        actor.opacity_offset = tween.current();
+        actor.opacity_offset_tween = Some(tween);
+    } else {
+        actor.opacity_offset = chara.opacity_offset;
+        actor.opacity_offset_tween = None;
+    }
+    actor.auto_flash = chara.auto_flash.map(|af| {
+        let cycle = if af.sawtooth {
+            af.period
+        } else {
+            af.period.saturating_mul(2)
+        };
+        ActorAutoFlash {
+            channels: af.channels.map(|c| c.clamp(-100, 100)),
+            period: af.period,
+            phase: af.phase.rem_euclid(cycle.max(1)),
+            sawtooth: af.sawtooth,
+        }
+    });
+    actor.flash = chara.flash.map(|fl| ActorFlash {
+        channels: fl.channels.map(|c| c.clamp(-100, 100)),
+        duration: fl.duration,
+        remaining: fl.remaining.min(fl.duration),
+    });
+    actor.shake = chara.shake.map(|sh| SwingState {
+        x: sh.x.clamp(-32_768, 32_768),
+        y: sh.y.clamp(-32_768, 32_768),
+        count: sh.count,
+        leg: sh.leg,
+        remaining: sh.remaining.clamp(1, sh.leg.saturating_mul(2)),
+    });
+
+    // Native `GamePro.exe` (`0xa052f2`, `0xa0550c`, `0xa06468`): `[Chara+0xba]` (`hidden_flag`)
+    // is the `op=173` (`EraseEvent`) flag. Only erased map events set it to `1`; active
+    // graphicless logic/trigger events always keep `hidden_flag == 0`.
+    if is_map_event && chara.hidden_flag != 0 {
+        actor.erased = true;
+        actor.active_page = None;
+        actor.tile_id = -1;
+        actor.graphic.clear();
+        actor.route = None;
+        actor.page_route = None;
+        actor.overlay_graphics.clear();
+        return;
+    }
+    actor.erased = false;
+
     actor.tile_id = chara.tile_id;
     let resolved_graphic = chara.graphic.resolve_asset(text_encoding, Some(assets));
     if chara.tile_id >= 0 {
         actor.graphic.clear();
     } else if !resolved_graphic.is_empty() {
         actor.graphic = resolved_graphic;
-    } else if is_map_event && chara.hidden_flag != 0 {
-        actor.graphic.clear();
     }
-    actor.step = None;
-    actor.jump = None;
+    actor.overlay_graphics.clear();
+    for (layer, raw_path) in &chara.overlay_graphics {
+        let resolved = raw_path.resolve_asset(text_encoding, Some(assets));
+        if !resolved.is_empty() {
+            actor.overlay_graphics.insert(*layer, resolved);
+        }
+    }
+
+    // Restore active forced (`op=201`) and autonomous page custom move routes (`[Chara+0x7c]` /
+    // `[Chara+0x90]`, verified against `GamePro.exe` `0x9fb520` / `0xa11450`).
+    if chara.forced_route_active {
+        if !chara.saved_page_route.is_empty() {
+            actor.page_route = build_active_route(
+                &chara.saved_page_route,
+                chara.saved_page_route_cursor,
+                0,
+                false,
+            );
+        }
+        actor.route = build_active_route(
+            &chara.active_route,
+            chara.active_route_cursor,
+            chara.route_wait_frames,
+            true,
+        )
+        .or_else(|| actor.page_route.clone());
+    } else if !chara.active_route.is_empty() {
+        let restored = build_active_route(
+            &chara.active_route,
+            chara.active_route_cursor,
+            chara.route_wait_frames,
+            false,
+        );
+        actor.route = restored.clone();
+        if is_map_event && chara.move_type == 1 {
+            actor.page_route = restored;
+        }
+    } else if actor.move_type != 1 {
+        actor.route = None;
+    }
 }
 
 fn direction_reverse_delta(dir: i32, step: i32) -> [i32; 2] {
@@ -244,6 +404,23 @@ fn build_scene_from_native(
             }
         }
     }
+    if !decoded.map.tile_flags.is_empty() {
+        let copy_len = decoded.map.tile_flags.len().min(tileset.flags.len());
+        tileset.flags[..copy_len].copy_from_slice(&decoded.map.tile_flags[..copy_len]);
+        if decoded.map.tile_flags.len() != tileset.flags.len() {
+            world.pending_compat_diagnostics.push(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                "NATIVE_SAV_TILE_FLAGS_LENGTH_MISMATCH",
+                format!(
+                    "native sav map {map_id} tile_flags length {} differs from tileset {} ({}); copied {copy_len} prefix entries",
+                    decoded.map.tile_flags.len(),
+                    map.tileset,
+                    tileset.flags.len()
+                ),
+                Some(format!("native_sav/map/{map_id}")),
+            ));
+        }
+    }
 
     let hero_tile = decoded.hero_tile();
     let mut scene = MapScene::load(
@@ -259,10 +436,20 @@ fn build_scene_from_native(
     let expected_tiles = (scene.layers as usize)
         .saturating_mul(scene.width as usize)
         .saturating_mul(scene.height as usize);
-    if let Some(ref sav_tiles) = decoded.map.tiles
-        && sav_tiles.len() == expected_tiles
-    {
-        scene.tiles = Some(sav_tiles.clone());
+    if let Some(ref sav_tiles) = decoded.map.tiles {
+        if sav_tiles.len() == expected_tiles {
+            scene.tiles = Some(sav_tiles.clone());
+        } else {
+            world.pending_compat_diagnostics.push(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                "NATIVE_SAV_TILE_BUFFER_LENGTH_MISMATCH",
+                format!(
+                    "native sav map {map_id} tile buffer length {} does not match map dimensions ({expected_tiles}); keeping .mps base tiles",
+                    sav_tiles.len()
+                ),
+                Some(format!("native_sav/map/{map_id}")),
+            ));
+        }
     }
 
     // Select event pages from restored WorldState first so active_page already aligns on tick 1
@@ -347,14 +534,42 @@ fn apply_native_party_and_camera(
         scene.player_pixel_trail.push_back(delta);
     }
 
-    // Hydrate parallax, fog, shadows, and camera position.
+    // Hydrate parallax, fog, shadows, and camera position while preserving Section 3 overrides
+    // (`Sys[66..=68]` / `SysS[30]` parallax and `Sys[61..=65]` / `SysS[31]` fog).
+    let saved_parallax_id = world.systems.number(66);
+    let saved_parallax_sx = world.systems.number(67);
+    let saved_parallax_sy = world.systems.number(68);
+    let saved_parallax_path = world.systems.string(30).to_owned();
     let mut parallax = MapParallaxState::load_for_map(decoded.map_id, world, None);
+    if !saved_parallax_path.is_empty() {
+        let normalized = saved_parallax_path.trim().replace('\\', "/");
+        parallax.path.clone_from(&normalized);
+        parallax.parallax_id = saved_parallax_id;
+        parallax.scroll_x = saved_parallax_sx;
+        parallax.scroll_y = saved_parallax_sy;
+        parallax.last_sys_str30 = normalized;
+        parallax.sync_to_world(world);
+    } else if saved_parallax_id == -1 {
+        parallax = MapParallaxState::default();
+        parallax.sync_to_world(world);
+    } else {
+        if saved_parallax_id >= 0 && saved_parallax_id != parallax.parallax_id {
+            parallax.sync_from_world(world);
+        } else {
+            parallax.sync_to_world(world);
+        }
+        if saved_parallax_sx != 0 || saved_parallax_sy != 0 {
+            parallax.scroll_x = saved_parallax_sx;
+            parallax.scroll_y = saved_parallax_sy;
+            world.systems.set_number(67, saved_parallax_sx);
+            world.systems.set_number(68, saved_parallax_sy);
+        }
+    }
     if !parallax.path.is_empty()
         && let Ok(dims) = assets.image_dimensions(&parallax.path)
     {
         parallax.image_size = dims;
     }
-    parallax.sync_to_world(world);
     scene.parallax = parallax;
 
     scene.fog.sync_from_world(world);
@@ -390,182 +605,6 @@ fn apply_native_party_and_camera(
     world.systems.set_number(105, scene.camera.position[1]);
 }
 
-fn build_pictures_from_native(
-    decoded: &DecodedNativeSav,
-    world: &WorldState,
-    ctx: &NativeSavImportCtx<'_>,
-    assets: &mut dyn AssetHost,
-) -> Result<PictureManager, EngineError> {
-    let mut pictures = PictureManager::new(ctx.viewport[0], ctx.viewport[1])?;
-    pictures.set_base_screen_scale(ctx.base_screen_scale);
-    pictures.set_allow_text_picture_rotation(
-        ctx.game_config.is_utf8
-            || ctx
-                .game_config
-                .native_version_word()
-                .is_some_and(|ver| ver >= 230),
-    );
-    pictures.set_snap_text_coords(ctx.game_config.configuration.get(14).copied().unwrap_or(0) >= 1);
-    if let Some((center, percent)) = decoded.map.zoom {
-        pictures.set_native_scene_zoom(center, percent);
-    }
-
-    let env = PictureRestoreEnv {
-        world,
-        text_encoding: ctx.text_encoding,
-        palette: world.text_color_palette(),
-        shadow_offset: world.systems.number(21).clamp(-8, 8),
-        default_font_size: resolve_default_text_font_size(world.systems.number(8), ctx.viewport[1]),
-    };
-
-    for pic in &decoded.pictures {
-        if pic.deleted || pic.content.is_empty() {
-            continue;
-        }
-        import_single_native_picture(pic, &mut pictures, &env, assets);
-    }
-    Ok(pictures)
-}
-
-struct PictureRestoreEnv<'a> {
-    world: &'a WorldState,
-    text_encoding: TextEncoding,
-    palette: Vec<[u8; 3]>,
-    shadow_offset: i32,
-    default_font_size: u32,
-}
-
-fn split_native_cut_prefix(content: &NativeSavPath) -> (Option<[i32; 4]>, NativeSavPath) {
-    let raw = content.raw_bytes();
-    if raw.len() >= 7
-        && raw[..6].eq_ignore_ascii_case(b"<CUT/X")
-        && let Some(gt) = raw.iter().position(|&b| b == b'>')
-        && let Ok(prefix_str) = std::str::from_utf8(&raw[..=gt])
-    {
-        let (cut_rect, _) = parse_cut_prefix(prefix_str);
-        if cut_rect.is_some() {
-            return (
-                cut_rect,
-                NativeSavPath {
-                    raw: raw[gt + 1..].to_vec(),
-                    is_utf8: content.is_utf8,
-                },
-            );
-        }
-    }
-    (None, content.clone())
-}
-
-fn import_single_native_picture(
-    pic: &NativePicture,
-    pictures: &mut PictureManager,
-    env: &PictureRestoreEnv<'_>,
-    assets: &mut dyn AssetHost,
-) {
-    let common = NativePicCommon {
-        anchor: u32::from(pic.anchor),
-        blend: decode_blend(pic.blend),
-        pos: pic.position,
-        opacity: pic.opacity,
-        scale: [pic.scale_x, pic.scale_y],
-        rotation: pic.angle,
-        color: pic.color_rgb,
-        map_relative: pic.map_relative,
-        masked: pic.masked,
-    };
-    if (pic.pic_type == 0 && pic.special_flag == 1) || pic.pic_type == 2 {
-        // Generated window (`NineSlice` skin or procedural `<SQUARE>`/`<GRADATION>` shape):
-        // in native `.sav` Section 6, `div_x` and `div_y` store pixel `[width, height]`.
-        let raw_trimmed = pic.content.raw_bytes().trim_ascii();
-        if raw_trimmed.starts_with(b"<") {
-            let spec_text = pic.content.decode_picture_text(env.text_encoding);
-            let trimmed = spec_text.trim();
-            if let Ok(source) = parse_generated_window_spec(trimmed, pic.div_x, pic.div_y) {
-                pictures.restore_native_generated_picture(NativeGeneratedPicRestore {
-                    id: pic.id,
-                    path: trimmed.to_owned(),
-                    source,
-                    common,
-                });
-            }
-            return;
-        }
-        let path = pic.content.resolve_asset(env.text_encoding, Some(assets));
-        if path.is_empty() {
-            return;
-        }
-        let Ok(skin_size) = assets.image_dimensions(&path) else {
-            return;
-        };
-        let Ok(nine_slice) = NineSliceSpec::new(&path, skin_size, pic.div_x, pic.div_y) else {
-            return;
-        };
-        pictures.restore_native_generated_picture(NativeGeneratedPicRestore {
-            id: pic.id,
-            path,
-            source: PictureSource::NineSlice(nine_slice),
-            common,
-        });
-        return;
-    }
-
-    match pic.pic_type {
-        0 => {
-            let (cut_rect, effective_path) = split_native_cut_prefix(&pic.content);
-            let path = effective_path.resolve_asset(env.text_encoding, Some(assets));
-            if path.is_empty() || path.starts_with('<') {
-                return;
-            }
-            let Ok(sheet_size) = assets.image_dimensions(&path) else {
-                return;
-            };
-            let crop = cut_rect.map(|c| clamp_cut_rect(c, sheet_size));
-            pictures.restore_native_image_picture(NativeImagePicRestore {
-                id: pic.id,
-                path,
-                sheet_size,
-                crop,
-                div: [pic.div_x, pic.div_y],
-                pattern: pic.pattern,
-                common,
-            });
-        }
-        1 => {
-            let text = pic.content.decode_picture_text(env.text_encoding);
-            if text.is_empty() {
-                return;
-            }
-            let Ok(layout) = layout_picture_text(
-                &text,
-                env.default_font_size,
-                false,
-                pictures,
-                env.world,
-                Some(assets),
-                None,
-            ) else {
-                return;
-            };
-            let mut reveal = TextReveal::from_layout_styled_with_shadow(
-                &layout,
-                0,
-                &env.palette,
-                0,
-                env.shadow_offset,
-            );
-            reveal.default_font_size = env.default_font_size;
-            reveal.reveal_all();
-            pictures.restore_native_text_picture(NativeTextPicRestore {
-                id: pic.id,
-                source_text: text,
-                reveal,
-                common,
-            });
-        }
-        _ => {}
-    }
-}
-
 fn clamp_native_audio_track(
     bus: AudioBus,
     track: &NativeAudioTrack,
@@ -588,6 +627,7 @@ fn clamp_native_audio_track(
         100
     };
     let loop_start_ms = u32::try_from(track.loop_start_ms).unwrap_or(0);
+    let pan = track.pan.clamp(-255, 255) as i16;
     Some(AudioSpec {
         bus,
         row: -2,
@@ -597,7 +637,7 @@ fn clamp_native_audio_track(
         group: track.channel.max(0),
         action: 0,
         seek_ms: 0,
-        pan: 0,
+        pan,
         pitch,
         loop_start_ms,
     })
@@ -605,7 +645,7 @@ fn clamp_native_audio_track(
 
 fn build_audio_from_native(
     decoded: &DecodedNativeSav,
-    world: &WorldState,
+    world: &mut WorldState,
     ctx: &NativeSavImportCtx<'_>,
     assets: &dyn AssetHost,
 ) -> AudioController {
@@ -623,6 +663,7 @@ fn build_audio_from_native(
             let _ = audio.apply_spec(spec, false);
         }
     }
+    audio.sync_to_world(world);
     audio.clear_pending_commands();
     audio
 }

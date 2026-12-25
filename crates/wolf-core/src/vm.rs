@@ -320,9 +320,12 @@ pub struct Vm {
     /// Accumulated WOLF Pro `op=1000` `case 5` (`処理停止ウェイト`) freeze duration in ms.
     #[serde(skip)]
     pub(super) pending_pro_freeze_ms: i64,
-    /// Virtual `SaveStore` destination paths queued by WOLF Pro `op=1000` `sub=0` screenshot save.
+    /// Virtual `SaveStore` screenshot requests queued by WOLF Pro `op=1000` `sub=0` / `sub=4`.
     #[serde(skip)]
-    pub(super) pending_pro_screenshots: Vec<String>,
+    pub(super) pending_pro_screenshots: Vec<crate::host::ProScreenshotRequest>,
+    /// Gamepad haptic vibration commands queued by WOLF Pro `op=1000` `sub=9`.
+    #[serde(skip)]
+    pub(super) pending_haptic_commands: Vec<crate::host::HapticCommand>,
 }
 
 /// Snapshot of a live VM fiber's execution location and wait condition for diagnostics (`--trace-waits`).
@@ -387,6 +390,7 @@ impl Vm {
             prev_input_before_tick: InputState::default(),
             pending_pro_freeze_ms: 0,
             pending_pro_screenshots: Vec::new(),
+            pending_haptic_commands: Vec::new(),
         }
     }
 
@@ -601,6 +605,7 @@ impl Vm {
         self.input_wait_resumed_this_tick = false;
         self.pending_pro_freeze_ms = 0;
         self.pending_pro_screenshots.clear();
+        self.pending_haptic_commands.clear();
     }
 
     /// Takes any accumulated WOLF Pro `op=1000` `case 5` freeze wait (milliseconds) queued this tick.
@@ -608,9 +613,14 @@ impl Vm {
         std::mem::take(&mut self.pending_pro_freeze_ms)
     }
 
-    /// Takes any virtual `SaveStore` screenshot paths queued by WOLF Pro `op=1000` `sub=0`.
-    pub fn take_pro_screenshots(&mut self) -> Vec<String> {
+    /// Takes any virtual `SaveStore` screenshot requests queued by WOLF Pro `op=1000` `sub=0` / `sub=4`.
+    pub fn take_pro_screenshots(&mut self) -> Vec<crate::host::ProScreenshotRequest> {
         std::mem::take(&mut self.pending_pro_screenshots)
+    }
+
+    /// Takes any gamepad haptic vibration commands queued by WOLF Pro `op=1000` `sub=9`.
+    pub fn take_haptic_commands(&mut self) -> Vec<crate::host::HapticCommand> {
+        std::mem::take(&mut self.pending_haptic_commands)
     }
 
     /// Takes any pending `220` save/load request queued during the tick.

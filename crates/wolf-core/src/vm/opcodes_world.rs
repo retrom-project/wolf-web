@@ -24,11 +24,9 @@ impl Vm {
         // so same-map transfers never relocate the player prematurely while retrying `130`.
         if let Some(&raw_target) = cmd.args.first() {
             let is_player_transfer = raw_target == -10_001
-                || (if raw_target < 0 {
-                    raw_target
-                } else {
-                    step.world.resolve_operand(raw_target, frame.ctx)?
-                } == -1);
+                || raw_target == -1
+                || (raw_target >= 1_000_000
+                    && step.world.resolve_operand(raw_target, frame.ctx)? == -2);
             let flags = cmd.args.get(4).copied().unwrap_or(0);
             let mode = (flags >> 4) & 0x0F;
             if is_player_transfer
@@ -681,6 +679,17 @@ impl Vm {
             }
             255 => {
                 let outcome = step.world.execute_xy_array_255(cmd, frame.ctx)?;
+                if let Some((code, warning)) = outcome.warning {
+                    push_diagnostic_dedup(
+                        &mut step.report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            code,
+                            warning,
+                            Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                        ),
+                    );
+                }
                 if let Some((actor_slot, field, value)) = outcome.actor_write {
                     write_numeric_with_scene(
                         step.world,
@@ -711,7 +720,18 @@ impl Vm {
                 }
             }
             257 => {
-                let _ = step.world.execute_xy_array_row_op_257(cmd, frame.ctx)?;
+                let outcome = step.world.execute_xy_array_row_op_257(cmd, frame.ctx)?;
+                if let Some((code, warning)) = outcome.warning {
+                    push_diagnostic_dedup(
+                        &mut step.report.diagnostics,
+                        Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            code,
+                            warning,
+                            Some(format!("{:?}@{}", frame.prog_id, frame.pc)),
+                        ),
+                    );
+                }
             }
             _ => {}
         }
@@ -742,48 +762,30 @@ impl Vm {
         )
     }
 
-    /// `270`: Party graphic slots 1..=6 (IDA A2A570).
+    /// `270`: Party graphic slots 1..=6 (IDA A2A570 / 0xa3cd30).
     pub(super) fn exec_party_270(
         &mut self,
         frame: &StepFrame<'_>,
         step: &mut StepContext<'_, '_>,
     ) -> Result<(), VmError> {
-        if let Some(scene) = step.subs.scene.as_deref_mut() {
-            let prev_graphics: [String; 6] = std::array::from_fn(|idx| {
-                let actor_id = -2 - (idx as i32);
-                scene
-                    .actor(actor_id)
-                    .map_or_else(Default::default, |a| a.graphic.clone())
-            });
-            let flags = frame.cmd.args.first().copied().unwrap_or(0) as u32;
-            let mode = flags & 0x0F;
-            let target_slot = if matches!(mode, 0..=2) {
-                frame
-                    .cmd
-                    .args
-                    .get(1)
-                    .and_then(|&raw| step.world.resolve_operand(raw, frame.ctx).ok())
-            } else {
-                None
-            };
-            if let Err(err) = scene.execute_party_command(frame.cmd, step.world, frame.ctx) {
-                if let SceneError::InvalidCommand {
-                    opcode: 270,
-                    reason,
-                } = &err
-                    && self.config.execution_mode == ExecutionMode::Compat
-                {
-                    return self.handle_fault(
-                        frame.fiber_idx,
-                        "UNSUPPORTED_PARTY_MODE",
-                        reason.clone(),
-                        format!("{:?}@{}", frame.prog_id, frame.pc),
-                        step.report,
-                    );
-                }
-                return Err(err.into());
+        if let Some(scene) = step.subs.scene.as_deref_mut()
+            && let Err(err) = scene.execute_party_command(frame.cmd, step.world, frame.ctx)
+        {
+            if let SceneError::InvalidCommand {
+                opcode: 270,
+                reason,
+            } = &err
+                && self.config.execution_mode == ExecutionMode::Compat
+            {
+                return self.handle_fault(
+                    frame.fiber_idx,
+                    "UNSUPPORTED_PARTY_MODE",
+                    reason.clone(),
+                    format!("{:?}@{}", frame.prog_id, frame.pc),
+                    step.report,
+                );
             }
-            clear_mutated_party_overlays(scene, flags, mode, target_slot, &prev_graphics);
+            return Err(err.into());
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
         Ok(())
@@ -883,54 +885,5 @@ fn unsupported_290_submode_reason(raw_flags: Option<i32>) -> Option<String> {
             "unsupported 290 target kind {other} (flags=0x{:x})",
             flags as u32
         )),
-    }
-}
-
-/// IDA `sub_9DB510` / §4.5.2: clear character overlay layers on mutated/shifted party slots.
-fn clear_mutated_party_overlays(
-    scene: &mut MapScene,
-    flags: u32,
-    mode: u32,
-    target_slot: Option<i32>,
-    prev_graphics: &[String; 6],
-) {
-    let clear_changed = |scene: &mut MapScene| {
-        for s in 1..=6i32 {
-            let actor_id = -(s + 1);
-            let now_g = scene.actor(actor_id).map_or("", |a| a.graphic.as_str());
-            if now_g != prev_graphics[(s - 1) as usize] {
-                scene.clear_actor_overlays(actor_id);
-            }
-        }
-    };
-    match mode {
-        0 | 2 => {
-            if let Some(slot) = target_slot.filter(|s| (1..=6).contains(s)) {
-                scene.clear_actor_overlays(-(slot + 1));
-            }
-        }
-        1 => {
-            if let Some(slot) = target_slot.filter(|s| (1..=6).contains(s)) {
-                for s in slot..=6 {
-                    scene.clear_actor_overlays(-(s + 1));
-                }
-            }
-        }
-        3 => clear_changed(scene),
-        4 => match flags & 0xF0 {
-            0x00 => clear_changed(scene),
-            0x10 | 0x80 => {
-                for s in 1..=6i32 {
-                    scene.clear_actor_overlays(-(s + 1));
-                }
-            }
-            _ => {}
-        },
-        5 => {
-            for s in 1..=6i32 {
-                scene.clear_actor_overlays(-(s + 1));
-            }
-        }
-        _ => {}
     }
 }

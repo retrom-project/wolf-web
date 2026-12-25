@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use wolf_cli::{
-    BootCorpusOptions, BootOptions, CorpusReport, DEFAULT_ENTER_GAMEPLAY_TICKS, GameReport,
-    InputScript, StressOptions, audit_corpus_with_dxa_keys, audit_game_with_dxa_keys,
-    boot_corpus_with_options, boot_game, format_audit_report_human,
-    format_boot_corpus_report_human, format_boot_report_human, format_corpus_report_human,
-    format_game_report_human, format_stress_corpus_report_human, format_stress_game_report_human,
-    inspect_corpus_with_dxa_keys, inspect_game_with_dxa_keys, parse_dump_ticks, parse_input_script,
-    stress_corpus, stress_game,
+    BootCorpusOptions, BootOptions, CorpusReport, DEFAULT_ENTER_GAMEPLAY_TICKS,
+    DEFAULT_SYNTH_BGM_SECONDS, GameReport, InputScript, StressOptions, SynthGameOptions,
+    audit_corpus_with_dxa_keys, audit_game_with_dxa_keys, boot_corpus_with_options, boot_game,
+    build_synth_game_zip, format_audit_report_human, format_boot_corpus_report_human,
+    format_boot_report_human, format_corpus_report_human, format_game_report_human,
+    format_stress_corpus_report_human, format_stress_game_report_human,
+    format_synth_game_report_human, inspect_corpus_with_dxa_keys, inspect_game_with_dxa_keys,
+    parse_dump_ticks, parse_input_script, stress_corpus, stress_game,
 };
 use wolf_core::host::ExecutionMode;
 use wolf_core::stuck::DEFAULT_STUCK_DETECT_TICKS;
@@ -85,6 +86,10 @@ enum Command {
         trace_waits: bool,
         stuck_ticks: u64,
     },
+    BuildSynthGame {
+        output: PathBuf,
+        bgm_seconds: u32,
+    },
 }
 
 struct CliArgs {
@@ -113,6 +118,8 @@ struct ParsedFlags {
     stuck_ticks: u64,
     stuck_dump: Option<PathBuf>,
     dxa_keys: Vec<String>,
+    output: Option<PathBuf>,
+    bgm_seconds: Option<u32>,
 }
 
 impl Default for ParsedFlags {
@@ -137,6 +144,8 @@ impl Default for ParsedFlags {
             stuck_ticks: DEFAULT_STUCK_DETECT_TICKS,
             stuck_dump: None,
             dxa_keys: Vec::new(),
+            output: None,
+            bgm_seconds: None,
         }
     }
 }
@@ -204,6 +213,19 @@ fn parse_cli_flags<I: Iterator<Item = String>>(mut iter: I) -> Result<ParsedFlag
                 }
                 flags.dxa_keys.push(val);
             }
+            "-o" | "--output" => {
+                flags.output = Some(PathBuf::from(next_flag_value(&mut iter, "--output")?));
+            }
+            "--bgm-seconds" => {
+                let val = next_flag_value(&mut iter, "--bgm-seconds")?;
+                let secs = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --bgm-seconds value '{val}'"))?;
+                if secs == 0 {
+                    return Err("--bgm-seconds must be >= 1".to_owned());
+                }
+                flags.bgm_seconds = Some(secs);
+            }
             "-h" | "--help" => return Err(usage()),
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag: {other}\n\n{}", usage()));
@@ -241,10 +263,15 @@ fn build_command(subcmd: &str, path: PathBuf, flags: ParsedFlags) -> Result<Comm
         trace_waits,
         stuck_ticks,
         stuck_dump,
+        bgm_seconds,
         ..
     } = flags;
 
     match subcmd {
+        "build-synth-game" => Ok(Command::BuildSynthGame {
+            output: path,
+            bgm_seconds: bgm_seconds.unwrap_or(DEFAULT_SYNTH_BGM_SECONDS),
+        }),
         "inspect-game" | "inspect-corpus" => {
             if check_invariants {
                 return Err(
@@ -360,10 +387,24 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     }
 
     let mut flags = parse_cli_flags(iter)?;
-    let path = flags
-        .target
-        .take()
-        .ok_or_else(|| format!("missing target path\n\n{}", usage()))?;
+    let path = if subcmd == "build-synth-game" {
+        flags
+            .output
+            .take()
+            .or_else(|| flags.target.take())
+            .ok_or_else(|| format!("missing --output <path.zip>\n\n{}", usage()))?
+    } else {
+        if flags.output.is_some() {
+            return Err("--output is only supported for build-synth-game".to_owned());
+        }
+        if flags.bgm_seconds.is_some() {
+            return Err("--bgm-seconds is only supported for build-synth-game".to_owned());
+        }
+        flags
+            .target
+            .take()
+            .ok_or_else(|| format!("missing target path\n\n{}", usage()))?
+    };
     let json = flags.json;
     let dxa_keys = std::mem::take(&mut flags.dxa_keys);
     let command = build_command(&subcmd, path, flags)?;
@@ -408,7 +449,8 @@ fn usage() -> String {
      wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
      wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
      wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--stuck-dump <path.json>] [--check-invariants] [--stress-invariants] [--json]\n  \
-     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--check-invariants] [--stress-invariants] [--json]\n\n\
+     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--check-invariants] [--stress-invariants] [--json]\n  \
+     wolf-cli build-synth-game --output <path.zip> [--bgm-seconds 4] [--json]\n\n\
      Modes:\n  \
      --mode compat (default): native-tolerant execution; degrades dangling DB/CE references and aggregates repeated diagnostics.\n  \
      --mode strict: zero-tolerance spec/CI mode; faults immediately on dangling references or unsupported paths."
@@ -578,6 +620,18 @@ fn execute_command(args: CliArgs) -> ExitCode {
                 dxa_keys,
             };
             run_boot_corpus(&dir, &opts, json, check_invariants)
+        }
+        Command::BuildSynthGame {
+            output,
+            bgm_seconds,
+        } => {
+            let opts = SynthGameOptions { bgm_seconds };
+            handle_report_result(
+                build_synth_game_zip(&output, &opts),
+                json,
+                format_synth_game_report_human,
+                |_| true,
+            )
         }
     }
 }

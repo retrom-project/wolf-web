@@ -7,6 +7,7 @@ import {gunzipSync} from "node:zlib";
 
 import {
   abi,
+  applyGamepadHaptics,
   create,
   createAudioUnlocker,
   createCanvasCursorController,
@@ -17,6 +18,7 @@ import {
   mapStandardGamepad,
   mergeConnectedGamepads,
 } from "../platform/web/wolf.mjs";
+import {createDialogController} from "../platform/web/dialogs.mjs";
 
 function makePad({connected = true, pressed = [], values = {}, axes = [0, 0]} = {}) {
   const buttons = Array.from({length: 16}, (_, idx) => ({
@@ -2312,4 +2314,378 @@ test("built candidate tarball satisfies retrom-runtime strict deterministic usta
   assert.ok(wolfJs.includes("createDialogController"), "wolf.mjs must inline dialogs.mjs");
   assert.ok(wolfJs.includes("ogv_decode_video_frame"), "wolf.mjs must embed ogv-worker.mjs source");
   assert.ok(workerJs.includes("__wolfBundledWasmInit"), "wolf-worker.mjs must inline wasm-bindgen glue");
+});
+
+test("M1: applyGamepadHaptics drives dual-rumble and reset and skips pads without vibrationActuator", async () => {
+  const playCalls = [];
+  let resetCalls = 0;
+  const diags = [];
+  const win = {
+    navigator: {
+      getGamepads: () => [
+        {connected: true}, // no vibrationActuator -> silent fallback
+        {
+          connected: true,
+          vibrationActuator: {
+            playEffect: async (type, params) => {
+              playCalls.push({type, params});
+            },
+            reset: async () => {
+              resetCalls += 1;
+            },
+          },
+        },
+      ],
+    },
+  };
+  applyGamepadHaptics(
+    win,
+    [{Rumble: {power: 750, duration_ms: 400}}, "Stop"],
+    d => diags.push(d),
+  );
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(playCalls, [
+    {
+      type: "dual-rumble",
+      params: {startDelay: 0, duration: 400, strongMagnitude: 0.75, weakMagnitude: 0.75},
+    },
+  ]);
+  assert.equal(resetCalls, 1);
+  assert.deepEqual(diags, []);
+});
+
+test("M4: dialogs.mjs enforces canCancel === false by hiding Cancel and blocking Escape/backdrop dismissal", () => {
+  const makeEl = tag => {
+    const el = {
+      tag,
+      attrs: {},
+      dataset: {},
+      style: {cssText: ""},
+      children: [],
+      listeners: new Map(),
+      parentNode: null,
+      disabled: false,
+      value: "",
+      textContent: "",
+      focused: false,
+      selected: false,
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          n.parentNode = this;
+          this.children.push(n);
+        }
+      },
+      remove() {
+        if (this.parentNode) {
+          this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+          this.parentNode = null;
+        }
+      },
+      addEventListener(name, fn) {
+        if (!this.listeners.has(name)) this.listeners.set(name, []);
+        this.listeners.get(name).push(fn);
+      },
+      focus() {
+        this.focused = true;
+      },
+      select() {
+        this.selected = true;
+      },
+      dispatch(name, event) {
+        for (const fn of this.listeners.get(name) || []) fn(event);
+      },
+    };
+    return el;
+  };
+  const body = makeEl("body");
+  const doc = {body, createElement: makeEl};
+  const canvas = {ownerDocument: doc, parentElement: body, focus() {}};
+  const answers = [];
+  const ctrl = createDialogController(canvas, (id, text) => answers.push({id, text}));
+
+  // 1. canCancel === false: no Cancel button, Escape and backdrop clicks do NOT dismiss.
+  ctrl.openTextInputDialog({
+    id: 7,
+    prompt: "Name",
+    initial: "Hero",
+    maxChars: 10,
+    numeric: false,
+    canCancel: false,
+  });
+  assert.equal(ctrl.isOpen(), true);
+  const overlay1 = body.children[0];
+  assert.equal(overlay1.dataset.canCancel, "false");
+  const panel1 = overlay1.children[0];
+  const input1 = panel1.children[1];
+  const actions1 = panel1.children[2];
+  assert.equal(actions1.children.length, 1, "Cancel button must not be rendered when canCancel=false");
+  assert.equal(actions1.children[0].textContent, "OK");
+
+  overlay1.dispatch("pointerdown", {target: overlay1, preventDefault() {}});
+  input1.dispatch("keydown", {key: "Escape", repeat: false, preventDefault() {}, stopPropagation() {}});
+  assert.equal(ctrl.isOpen(), true, "Escape and backdrop must not close non-cancellable dialog");
+  assert.deepEqual(answers, []);
+
+  input1.value = "Aria";
+  input1.dispatch("keydown", {key: "Enter", repeat: false, preventDefault() {}, stopPropagation() {}});
+  assert.equal(ctrl.isOpen(), false);
+  assert.deepEqual(answers, [{id: 7, text: "Aria"}]);
+
+  // 2. canCancel === true: Cancel button rendered and Escape dismisses with null.
+  ctrl.openTextInputDialog({id: 8, prompt: "Optional", initial: "X", canCancel: true});
+  const overlay2 = body.children[0];
+  const panel2 = overlay2.children[0];
+  const input2 = panel2.children[1];
+  const actions2 = panel2.children[2];
+  assert.equal(actions2.children.length, 2);
+  input2.dispatch("keydown", {key: "Escape", repeat: false, preventDefault() {}, stopPropagation() {}});
+  assert.equal(ctrl.isOpen(), false);
+  assert.deepEqual(answers, [{id: 7, text: "Aria"}, {id: 8, text: null}]);
+});
+
+test("M8 & M1: wolf-worker.mjs surfaces post-boot font errors, JSON parse errors, WebGPU downgrade, and haptics", async () => {
+  const vm = await import("node:vm");
+  const rawWorkerSrc = await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8");
+  const workerSrc = rawWorkerSrc.replaceAll("import.meta.url", '"http://example.test/wolf-worker.mjs"');
+  const posted = [];
+  let stepCall = 0;
+
+  class FakeSession {
+    constructor() {}
+    mount_sab_files() {
+      return JSON.stringify({version: "3.0", mountedFiles: 1, overlayFiles: 0});
+    }
+    has_game_dat() {
+      return true;
+    }
+    autoload_vfs_fonts() {
+      return 1;
+    }
+    font_face_count() {
+      return 1;
+    }
+    boot_game() {
+      return JSON.stringify({title: "DiagTest", viewport: [320, 240], activeMapId: 0});
+    }
+    async attach_canvas() {
+      return "webgl2";
+    }
+    viewport_width() {
+      return 320;
+    }
+    viewport_height() {
+      return 240;
+    }
+    backing_width() {
+      return 320;
+    }
+    backing_height() {
+      return 240;
+    }
+    cursor_visible() {
+      return true;
+    }
+    save_status_json() {
+      return JSON.stringify({progress: false, revision: "0", changed: false});
+    }
+    poll_text_input_json() {
+      return null;
+    }
+    take_video_commands_json() {
+      return "{bad-video-json";
+    }
+    take_stuck_reports_json() {
+      return "{bad-stuck-json";
+    }
+    take_haptic_commands_json() {
+      stepCall += 1;
+      if (stepCall === 1) return JSON.stringify([{Rumble: {power: 500, duration_ms: 200}}]);
+      if (stepCall === 2) return "{bad-haptic";
+      return JSON.stringify([{Rumble: {power: 800, duration_ms: 150}}]);
+    }
+    needs_fallback_font() {
+      return false;
+    }
+    needs_soundfont() {
+      return false;
+    }
+    register_font() {
+      throw new Error("corrupt TTF");
+    }
+    step_frame() {
+      return 1;
+    }
+    render_audio(out) {
+      out.fill(0);
+      return out.length / 2;
+    }
+    exit_requested() {
+      return false;
+    }
+    set_paused() {}
+    close() {}
+    free() {}
+  }
+
+  const sandbox = {
+    console: {warn() {}, error() {}, log() {}},
+    performance: {now: () => 100},
+    Atomics,
+    Int32Array,
+    Uint8Array,
+    Float32Array,
+    SharedArrayBuffer,
+    ArrayBuffer,
+    Promise,
+    Error,
+    Number,
+    String,
+    Boolean,
+    Array,
+    JSON,
+    Math,
+    URL,
+    Blob,
+    navigator: {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    postMessage: msg => posted.push(msg),
+    onmessage: null,
+    __wolfBundledWasmInit: async () => {},
+    __wolfBundledWolfWebSession: FakeSession,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(workerSrc, sandbox);
+
+  const shared = new SharedArrayBuffer(16 + 4096);
+  const audioSab = new SharedArrayBuffer(64 * 1024);
+  await sandbox.onmessage({
+    data: {
+      type: "start",
+      files: [],
+      canvas: {},
+      shared,
+      audioSab,
+      wasmURL: "wolf.wasm",
+      renderer: "webgpu",
+      canLoadFont: true,
+    },
+  });
+
+  // Trigger post-boot lazy font errors (no pendingFontWaiter) + pause malformed haptic JSON + resume haptic.
+  await sandbox.onmessage({data: {type: "font", buffer: new Uint8Array([1, 2, 3]).buffer}});
+  await sandbox.onmessage({data: {type: "font", buffer: new Uint8Array(0).buffer}});
+  await sandbox.onmessage({data: {type: "font-error", error: "HTTP 503"}});
+  await sandbox.onmessage({data: {type: "pause", id: 1}});
+  await sandbox.onmessage({data: {type: "resume", id: 2}});
+
+  const diagCodes = new Set(posted.filter(m => m.type === "diagnostic").map(m => m.code));
+  assert.ok(diagCodes.has("WOLF_WEBGPU_DOWNGRADED"), `missing WOLF_WEBGPU_DOWNGRADED: ${[...diagCodes]}`);
+  assert.ok(diagCodes.has("WOLF_VIDEO_COMMAND_PARSE_ERROR"));
+  assert.ok(diagCodes.has("WOLF_STUCK_REPORT_PARSE_ERROR"));
+  assert.ok(diagCodes.has("WOLF_HAPTIC_COMMAND_PARSE_ERROR"));
+  assert.ok(diagCodes.has("WOLF_FONT_PARSE_ERROR"));
+  assert.ok(diagCodes.has("WOLF_FONT_EMPTY"));
+  assert.ok(diagCodes.has("WOLF_FONT_LOAD_ERROR"));
+  assert.ok(
+    posted.some(m => m.type === "haptic" && m.commands?.[0]?.Rumble?.power === 500),
+    "worker must dispatch haptic commands on start",
+  );
+  assert.ok(
+    posted.some(m => m.type === "haptic" && m.commands?.[0]?.Rumble?.power === 800),
+    "worker must dispatch haptic commands on resume",
+  );
+  assert.ok(!posted.some(m => m.type === "failure"));
+  await sandbox.onmessage({data: {type: "close"}});
+});
+
+test("M8: wolf.mjs reports HTML5 video play, frame capture, and media audio routing errors via video-error", async () => {
+  let mainWorker = null;
+  const videoErrors = [];
+  let createdVideo = null;
+
+  await withMockHostEnv(
+    (worker, msg) => {
+      mainWorker = worker;
+      if (msg.type === "start") {
+        worker.emit({
+          type: "started",
+          backend: "software2d",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      } else if (msg.type === "video-error") {
+        videoErrors.push(msg);
+      }
+    },
+    async ({makeCanvas}) => {
+      const OrigAudioContext = globalThis.AudioContext;
+      globalThis.AudioContext = class extends OrigAudioContext {
+        createMediaElementSource() {
+          throw new Error("MEDIA_ROUTE_BROKEN");
+        }
+      };
+      const canvas = makeCanvas();
+      canvas.ownerDocument.createElement = tag => {
+        if (tag === "video") {
+          createdVideo = {
+            playsInline: false,
+            preload: "",
+            loop: false,
+            muted: false,
+            src: "",
+            readyState: 2,
+            videoWidth: 32,
+            videoHeight: 24,
+            currentTime: 0.1,
+            play: () => Promise.reject(Object.assign(new Error("DECODE_FAIL"), {name: "NotSupportedError"})),
+            pause() {},
+            load() {},
+            removeAttribute() {},
+          };
+          return createdVideo;
+        }
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({
+            drawImage() {
+              throw new Error("TAINTED_FRAME");
+            },
+          }),
+        };
+      };
+
+      const session = await create({
+        canvas,
+        files: [],
+        readFile: async () => new Uint8Array(),
+      });
+      try {
+        mainWorker.emit({
+          type: "video-open",
+          pictureId: 9,
+          path: "Video/intro.mp4",
+          looping: false,
+          buffer: new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70]).buffer,
+        });
+        await new Promise(r => setTimeout(r, 20));
+        createdVideo?.onloadeddata?.();
+        await new Promise(r => setTimeout(r, 20));
+        const codes = new Set(videoErrors.map(e => e.code));
+        assert.ok(codes.has("VIDEO_AUDIO_ROUTE_ERROR"), `missing VIDEO_AUDIO_ROUTE_ERROR: ${[...codes]}`);
+        assert.ok(codes.has("VIDEO_PLAY_FAILED"), `missing VIDEO_PLAY_FAILED: ${[...codes]}`);
+        assert.ok(codes.has("VIDEO_FRAME_CAPTURE_ERROR"), `missing VIDEO_FRAME_CAPTURE_ERROR: ${[...codes]}`);
+      } finally {
+        await session.close();
+      }
+    },
+  );
 });

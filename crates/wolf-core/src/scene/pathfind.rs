@@ -4,6 +4,17 @@ use super::tick::direction_delta;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
+/// Tuning options for [`MapScene::find_path_with_search_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathSearchOptions {
+    pub half_height: bool,
+    pub avoid_events: bool,
+    pub local: bool,
+    pub allow_diagonal: bool,
+    /// `true` for Route `61`/`161` (`+15_000` A* node budget, `GamePro.exe` `0x42d263`).
+    pub deep_search: bool,
+}
+
 impl MapScene {
     /// Evaluates `op=122 0x40200 <<FIND_PATH_DIR...>>` over the active map passability grid.
     pub fn find_path_dir_query(
@@ -102,7 +113,7 @@ impl MapScene {
         )
     }
 
-    /// Bounded A* grid search with explicit `allow_diagonal` control (Route `59`/`60`/`61`).
+    /// Bounded A* grid search with explicit `allow_diagonal` control (normal budget).
     pub fn find_path_with_options(
         &self,
         actor_id: i32,
@@ -113,6 +124,33 @@ impl MapScene {
         local: bool,
         allow_diagonal: bool,
     ) -> Option<VecDeque<[i32; 2]>> {
+        self.find_path_with_search_options(
+            actor_id,
+            start_half,
+            goal_tile,
+            PathSearchOptions {
+                half_height: half,
+                avoid_events,
+                local,
+                allow_diagonal,
+                deep_search: false,
+            },
+        )
+    }
+
+    /// Bounded A* grid search with explicit [`PathSearchOptions`].
+    pub fn find_path_with_search_options(
+        &self,
+        actor_id: i32,
+        start_half: [i32; 2],
+        goal_tile: [i32; 2],
+        opts: PathSearchOptions,
+    ) -> Option<VecDeque<[i32; 2]>> {
+        let half = opts.half_height;
+        let avoid_events = opts.avoid_events;
+        let local = opts.local;
+        let allow_diagonal = opts.allow_diagonal;
+        let deep_search = opts.deep_search;
         let mw = self.width as i32;
         let mh = self.height as i32;
         if !(0..mw).contains(&goal_tile[0]) || !(0..mh).contains(&goal_tile[1]) {
@@ -129,7 +167,8 @@ impl MapScene {
             i64::from(goal_tile[0]) - i64::from(start_half[0] / 2),
             i64::from(goal_tile[1]) - i64::from(start_half[1] / 2),
         ];
-        let budget = (2 * (delta[0] * delta[0] + delta[1] * delta[1]) + 500
+        let extra = if deep_search { 15_000 } else { 0 };
+        let budget = (2 * (delta[0] * delta[0] + delta[1] * delta[1]) + 500 + extra
             - if local { 300 } else { 0 })
         .max(0) as usize;
         let dirs: &[i16] = if allow_diagonal {

@@ -1,27 +1,42 @@
-//! Native WOLF RPG Editor 2.x & 3.x `.sav` binary decryption, checksum verification,
-//! full section parsing (`sub_99A710` / `sub_998350` / `woditor.wasm:f6382`), and one-way
-//! full import into deterministic [`crate::save::EngineSnapshot`].
+//! Native WOLF RPG Editor 2.x & 3.x `.sav` binary decryption/encryption, checksum
+//! verification, full section parsing/serialization (`sub_99A710` / `sub_998350` / `0x9bb0c0`),
+//! and bidirectional [`crate::save::EngineSnapshot`] <-> PC native `.sav` conversion.
 //!
-//! Enables read-only `op=221` inspection, `op=222` copy-on-write patching, and full `op=220`
-//! gameplay loading of PC native WOLF `.sav` files (e.g. `Save/SaveData01.sav`,
-//! `Save/SaveData99.sav`, `Save/System.sav`, `Save/SaveData`) across modes `0x00` (2.x LCG),
+//! Enables read-only `op=221` inspection, `op=222` copy-on-write patching, full `op=220`
+//! gameplay loading, and clean-room PC native `.sav` export across modes `0x00` (2.x LCG),
 //! `0x01` (MT19937 raw), `0x02` (3.31+ MT19937 + LZ4), and `0x03` (3.5+ 20-byte swap + MT19937
 //! + LZ4).
 
 mod crypto;
+mod export;
+mod export_sections;
 mod import;
+mod import_pic;
 mod reader;
 mod sections;
+mod sections_chara;
+mod sections_pic;
+mod types;
+mod writer;
 
-pub use crypto::decrypt_native_sav;
+pub use crypto::{decrypt_native_sav, encrypt_native_sav};
+pub use export::{
+    DEFAULT_EXPORT_ENCRYPTION_MODE, DEFAULT_EXPORT_SAVE_VERSION, NativeSavExportOptions,
+    encode_native_sav, export_snapshot_to_native_sav, snapshot_to_decoded_native_sav,
+};
 pub(crate) use import::{
     NativeSavImportCtx, NativeSavImportOutcome, import_decoded_native_sav_to_snapshot,
     import_native_sav_to_snapshot,
 };
 pub use reader::NativeSavPath;
-pub use sections::{
-    NativeAudioTrack, NativeChara, NativeHeroState, NativeMapState, NativePicture,
-    NativeSystemMedia,
+pub use types::{
+    DEFAULT_NATIVE_KEY_ASSIGNS, NativeActorAutoFlash, NativeActorFlash, NativeActorShake,
+    NativeAttachedPicture, NativeAudioTrack, NativeAxisTween, NativeBlurTween, NativeChara,
+    NativeColorEffect, NativeColorFlash, NativeColorTransition, NativeFreeDeform, NativeHeroState,
+    NativeHsbTween, NativeMapState, NativeMoveRoute, NativePatternAnim, NativePicture,
+    NativeReplayEntry, NativeReplayStream, NativeRouteCommand, NativeScalarTween, NativeScalePulse,
+    NativeScreenFilters, NativeScreenMaskEntry, NativeSwing, NativeSystemMedia, NativeVideoState,
+    NativeZoomTween,
 };
 
 #[cfg(test)]
@@ -33,8 +48,9 @@ use crate::world::{DatabaseBank, WorldState};
 use reader::SavReader;
 use sections::{
     read_sec1_xy_arrays, read_sec2_map, read_sec3_system, read_sec4_vars, read_sec5_hero,
-    read_sec6_pictures, read_sec7_cdb, read_sec8_trail,
+    read_sec7_cdb, read_sec8_replay,
 };
+use sections_pic::read_sec6_pictures;
 use wolf_data::TextEncoding;
 
 const SAV_MARKER: u8 = 0x19;
@@ -53,7 +69,11 @@ pub struct DecodedNativeSav {
     pub media: NativeSystemMedia,
     pub hero: NativeHeroState,
     pub pictures: Vec<NativePicture>,
+    pub screen_mask_ops: Vec<NativeScreenMaskEntry>,
+    /// Legacy compact view of Section 8 input button bytes (`kind < 0xFA`, capped at 256).
     pub sec8_trail: Vec<u8>,
+    /// Full decoded Section 8 WOLF replay stream (`flag == 1`, `CReplay::Load` `0x94c300`).
+    pub replay: NativeReplayStream,
     pub world: WorldState,
 }
 
@@ -120,9 +140,10 @@ pub fn decode_native_sav_with_encoding(
     let media = read_sec3_system(&mut r, save_version, &mut world)?;
     read_sec4_vars(&mut r, save_version, saved_map_id, &mut world)?;
     let hero = read_sec5_hero(&mut r, save_version)?;
-    let pictures = read_sec6_pictures(&mut r, save_version)?;
+    let (pictures, screen_mask_ops) = read_sec6_pictures(&mut r, save_version)?;
     let cdb = read_sec7_cdb(&mut r)?;
-    let sec8_trail = read_sec8_trail(&mut r)?;
+    let replay = read_sec8_replay(&mut r)?;
+    let sec8_trail = replay.legacy_input_bytes();
 
     // Exact trailing `0x19` marker at EOF (`sub_99A710` `0x99bd2a`).
     if r.u8()? != SAV_MARKER || r.pos != payload.len() {
@@ -156,7 +177,9 @@ pub fn decode_native_sav_with_encoding(
         media,
         hero,
         pictures,
+        screen_mask_ops,
         sec8_trail,
+        replay,
         world,
     })
 }
@@ -224,6 +247,12 @@ pub fn inspect_native_sav_header_with_encoding(
     })
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod corpus_tests;
+#[cfg(test)]
+mod export_tests;
+#[cfg(test)]
+mod fidelity_tests;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]

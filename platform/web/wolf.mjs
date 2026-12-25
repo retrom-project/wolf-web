@@ -1610,9 +1610,23 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
           entry.video.muted = true;
           const retry = entry.video.play?.();
           if (retry && typeof retry.catch === "function") {
-            retry.catch(() => {});
+            retry.catch(retryErr => {
+              if (entry.closed || closed || retryErr?.name === "AbortError") return;
+              onError(
+                entry.pictureId,
+                "VIDEO_PLAY_FAILED",
+                `muted video playback failed for ${entry.path}: ${retryErr?.message || retryErr}`,
+              );
+            });
           }
+          return;
         }
+        if (err?.name === "AbortError") return;
+        onError(
+          entry.pictureId,
+          "VIDEO_PLAY_FAILED",
+          `video playback failed for ${entry.path}: ${err?.message || err}`,
+        );
       });
     }
   };
@@ -1643,10 +1657,18 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
         bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
           ? bytes.buffer
           : bytes.slice().buffer;
+      entry.captureErrorCount = 0;
       entry.lastCapturedTime = video.currentTime;
       onFrame(entry.pictureId, width, height, buffer);
-    } catch {
-      // Ignore transient frame read failures while decoder initializes.
+    } catch (err) {
+      entry.captureErrorCount = (entry.captureErrorCount || 0) + 1;
+      if (entry.captureErrorCount === 1 || entry.captureErrorCount % 60 === 0) {
+        onError(
+          entry.pictureId,
+          "VIDEO_FRAME_CAPTURE_ERROR",
+          `video frame capture failed for ${entry.path} (count=${entry.captureErrorCount}): ${err?.message || err}`,
+        );
+      }
     }
   };
 
@@ -1811,8 +1833,13 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
       let disconnectAudio = null;
       try {
         disconnectAudio = audio?.connectMediaElement?.(video) || null;
-      } catch {
+      } catch (err) {
         disconnectAudio = null;
+        onError(
+          pictureId,
+          "VIDEO_AUDIO_ROUTE_ERROR",
+          `failed to route video audio for ${path}: ${err?.message || err}`,
+        );
       }
       const entry = {
         kind: "html",
@@ -2082,6 +2109,68 @@ function toTransferableBuffer(raw) {
   return null;
 }
 
+export function applyGamepadHaptics(win, commands, onDiagnostic = null) {
+  if (!Array.isArray(commands) || commands.length === 0) return;
+  const nav = win?.navigator || globalThis.navigator;
+  if (!nav || typeof nav.getGamepads !== "function") return;
+  const pads = Array.from(nav.getGamepads() || []).filter(p => p && p.connected !== false);
+  if (pads.length === 0) return;
+  const reportError = (op, err) => {
+    if (err?.name === "NotSupportedError" || err?.name === "AbortError") return;
+    onDiagnostic?.({
+      code: "WOLF_HAPTIC_ERROR",
+      detail: `gamepad haptic ${op} failed: ${err?.message || err}`,
+    });
+  };
+  for (const cmd of commands) {
+    if (cmd === "Stop") {
+      for (const pad of pads) {
+        const actuator = pad.vibrationActuator;
+        if (!actuator) continue;
+        try {
+          const res =
+            typeof actuator.reset === "function"
+              ? actuator.reset()
+              : typeof actuator.playEffect === "function"
+                ? actuator.playEffect("dual-rumble", {
+                    startDelay: 0,
+                    duration: 0,
+                    strongMagnitude: 0,
+                    weakMagnitude: 0,
+                  })
+                : null;
+          if (res && typeof res.catch === "function") {
+            res.catch(err => reportError("reset", err));
+          }
+        } catch (err) {
+          reportError("reset", err);
+        }
+      }
+    } else if (cmd && typeof cmd === "object" && cmd.Rumble) {
+      const power = Number(cmd.Rumble.power) || 0;
+      const duration = Math.max(0, Math.min(60000, Number(cmd.Rumble.duration_ms) || 0));
+      const magnitude = Math.max(0, Math.min(1, power / 1000));
+      for (const pad of pads) {
+        const actuator = pad.vibrationActuator;
+        if (!actuator || typeof actuator.playEffect !== "function") continue;
+        try {
+          const res = actuator.playEffect("dual-rumble", {
+            startDelay: 0,
+            duration,
+            strongMagnitude: magnitude,
+            weakMagnitude: magnitude,
+          });
+          if (res && typeof res.catch === "function") {
+            res.catch(err => reportError("playEffect", err));
+          }
+        } catch (err) {
+          reportError("playEffect", err);
+        }
+      }
+    }
+  }
+}
+
 export async function create(config) {
   const {canvas, files, readFile, onFailure, onExit, onSize, onStuck} = config || {};
   if (!canvas || !Array.isArray(files) || typeof readFile !== "function") {
@@ -2170,6 +2259,7 @@ export async function create(config) {
             ? reason
             : new Error(reason ? String(reason) : "WOLF_STOPPED");
       stopped = true;
+      applyGamepadHaptics(canvas.ownerDocument?.defaultView || globalThis, ["Stop"], config.onDiagnostic);
       cursorController.restore();
       dialogs?.close();
       videoController?.closeAll();
@@ -2315,10 +2405,21 @@ export async function create(config) {
         } else if (message.type === "exit") {
           exited = true;
           audio?.setActive(false);
+          applyGamepadHaptics(
+            canvas.ownerDocument?.defaultView || globalThis,
+            ["Stop"],
+            config.onDiagnostic,
+          );
           disposeInput?.release();
           virtualKeys?.release();
           videoController?.closeAll();
           onExit?.();
+        } else if (message.type === "haptic") {
+          applyGamepadHaptics(
+            canvas.ownerDocument?.defaultView || globalThis,
+            message.commands,
+            config.onDiagnostic,
+          );
         } else if (message.type === "video-open") {
           videoController?.open(
             message.pictureId | 0,

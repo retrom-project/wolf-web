@@ -12,7 +12,7 @@ impl MapScene {
     fn execute_party_special_subop(&mut self, flags: u32) -> Result<(), SceneError> {
         let subop = flags >> 4;
         match subop {
-            // 0x00 (`4`): compact / left-shift non-empty party graphics across slots 1..=6.
+            // 0x00 (`4`): compact / left-shift non-empty party graphics & overlays across slots 1..=6.
             0x00 => {
                 let mut compacted = Vec::with_capacity(6);
                 for s in 1..=6 {
@@ -25,20 +25,29 @@ impl MapScene {
                         self.party_characters.get(&s).cloned().unwrap_or_default()
                     };
                     if !entry.0.is_empty() {
-                        compacted.push(entry);
+                        let overlays = self
+                            .actor(party_slot_actor_id(s))
+                            .map(|a| a.overlay_graphics.clone())
+                            .unwrap_or_default();
+                        compacted.push((entry, overlays));
                     }
                 }
                 for s in 1..=6 {
-                    let entry = compacted.get((s - 1) as usize).cloned().unwrap_or_default();
+                    let (entry, overlays) =
+                        compacted.get((s - 1) as usize).cloned().unwrap_or_default();
                     self.party_characters.insert(s, entry);
+                    if let Some(a) = self.actor_mut(party_slot_actor_id(s)) {
+                        a.overlay_graphics = overlays;
+                    }
                 }
                 self.sync_party_graphics_to_actors();
             }
-            // 0x10 (`20`): clear all 6 party graphics.
+            // 0x10 (`20`): clear all 6 party graphics and overlays.
             0x01 => {
                 for s in 1..=6 {
                     self.party_characters
                         .insert(s, (String::new(), String::new()));
+                    self.clear_actor_overlays(party_slot_actor_id(s));
                 }
                 self.sync_party_graphics_to_actors();
             }
@@ -81,17 +90,21 @@ impl MapScene {
                     follower.opacity = 255;
                 }
             }
-            // 0x70 (`116`): save all 6 party graphics (`0x11ad504`).
+            // 0x70 (`116`): save all 6 party graphics and overlay layers (`0xa3dc00`).
             0x07 => {
                 let mut saved = BTreeMap::new();
+                let mut saved_overlays = BTreeMap::new();
                 let lead_extra = self
                     .party_characters
                     .get(&1)
                     .map_or_else(Default::default, |(_, e)| e.clone());
                 saved.insert(1, (self.player.graphic.clone(), lead_extra));
+                if !self.player.overlay_graphics.is_empty() {
+                    saved_overlays.insert(1, self.player.overlay_graphics.clone());
+                }
                 for s in 2..=6 {
+                    let fid = party_slot_actor_id(s);
                     let entry = self.party_characters.get(&s).cloned().unwrap_or_else(|| {
-                        let fid = -(s + 1);
                         let g = self
                             .party_followers
                             .get(&fid)
@@ -99,10 +112,16 @@ impl MapScene {
                         (g, String::new())
                     });
                     saved.insert(s, entry);
+                    if let Some(f) = self.party_followers.get(&fid)
+                        && !f.overlay_graphics.is_empty()
+                    {
+                        saved_overlays.insert(s, f.overlay_graphics.clone());
+                    }
                 }
                 self.saved_party_characters = saved;
+                self.saved_party_overlays = saved_overlays;
             }
-            // 0x80 (`132`): restore all 6 party graphics from saved buffer (`0x11ad504`).
+            // 0x80 (`132`): restore all 6 party graphics and overlay layers (`0xa3e0b0`).
             0x08 => {
                 for s in 1..=6 {
                     let entry = self
@@ -111,6 +130,14 @@ impl MapScene {
                         .cloned()
                         .unwrap_or_default();
                     self.party_characters.insert(s, entry);
+                    let overlays = self
+                        .saved_party_overlays
+                        .get(&s)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(a) = self.actor_mut(party_slot_actor_id(s)) {
+                        a.overlay_graphics = overlays;
+                    }
                 }
                 self.sync_party_graphics_to_actors();
             }
@@ -176,11 +203,7 @@ impl MapScene {
                 let graphic = if mode == 0 {
                     String::new()
                 } else if (flags & 0x100) != 0 {
-                    let raw_addr = cmd.args.get(2).copied().unwrap_or(0);
-                    let s = world
-                        .read_encoded_as_text(raw_addr, ctx)
-                        .unwrap_or_default();
-                    normalize_party_graphic(&s)
+                    resolve_party_var_graphic(cmd, mode, world, ctx)
                 } else {
                     let raw_s = cmd.strings.first().map_or("", WolfString::as_str);
                     normalize_party_graphic(raw_s)
@@ -188,9 +211,11 @@ impl MapScene {
                 match mode {
                     0 | 2 => {
                         self.party_characters.insert(slot, (graphic, String::new()));
+                        self.clear_actor_overlays(party_slot_actor_id(slot));
                     }
                     1 => {
-                        // IDA A2A9A3..A2AAF5: shift slots 5->6 down to slot->slot+1; slot 6 drops.
+                        // IDA A2A9A3..A2AAF5 / 0xa3d1c1..0xa3d222: shift slots 5->6 down to
+                        // slot->slot+1 along with overlay graphics; clear overlays on inserted slot.
                         for dest in ((slot + 1)..=6).rev() {
                             let prev = self
                                 .party_characters
@@ -198,21 +223,26 @@ impl MapScene {
                                 .cloned()
                                 .unwrap_or_default();
                             self.party_characters.insert(dest, prev);
+                            let prev_overlays = self
+                                .actor(party_slot_actor_id(dest - 1))
+                                .map(|a| a.overlay_graphics.clone())
+                                .unwrap_or_default();
+                            if let Some(a) = self.actor_mut(party_slot_actor_id(dest)) {
+                                a.overlay_graphics = prev_overlays;
+                            }
                         }
                         self.party_characters.insert(slot, (graphic, String::new()));
+                        self.clear_actor_overlays(party_slot_actor_id(slot));
                     }
                     _ => {}
                 }
                 self.sync_party_graphics_to_actors();
             }
             3 => {
-                // `GamePro.exe` `0x4bcd97..0x4bcdd5`: remove by graphic name across all 6 party slots.
+                // `GamePro.exe` `0xa3d066..0xa3d49b`: remove matching base graphic AND matching
+                // overlay entries across all 6 party slots.
                 let target = if (flags & 0x100) != 0 {
-                    let raw_addr = cmd.args.get(1).copied().unwrap_or(0);
-                    let s = world
-                        .read_encoded_as_text(raw_addr, ctx)
-                        .unwrap_or_default();
-                    normalize_party_graphic(&s)
+                    resolve_party_var_graphic(cmd, 3, world, ctx)
                 } else {
                     let raw_s = cmd.strings.first().map_or("", WolfString::as_str);
                     normalize_party_graphic(raw_s)
@@ -230,6 +260,10 @@ impl MapScene {
                     if eq_party_graphic(current, &target) {
                         self.party_characters
                             .insert(s, (String::new(), String::new()));
+                    }
+                    if let Some(a) = self.actor_mut(party_slot_actor_id(s)) {
+                        a.overlay_graphics
+                            .retain(|_, ov| !eq_party_graphic(ov, &target));
                     }
                 }
                 self.sync_party_graphics_to_actors();
@@ -323,6 +357,8 @@ impl MapScene {
         self.party_characters.clone_from(&prev.party_characters);
         self.saved_party_characters
             .clone_from(&prev.saved_party_characters);
+        self.saved_party_overlays
+            .clone_from(&prev.saved_party_overlays);
         self.caterpillar_enabled = prev.caterpillar_enabled;
         self.party_flag = prev.party_flag;
         self.map_masked = prev.map_masked;
@@ -569,6 +605,47 @@ impl MapScene {
             self.update_tile_trail_followers(world, step_ticks);
         }
     }
+}
+
+const fn party_slot_actor_id(slot: i32) -> i32 {
+    -(slot + 1)
+}
+
+/// Resolves a variable-addressed `op=270` (`flags & 0x100`) party graphic path matching
+/// `GamePro.exe` `0xa3d066..0xa3d0d3`: reads `args[2]` (with 2-arg `args[1]` fallback for
+/// synthetic mode-3 commands) and supports indirect string-variable pointers stored in numeric vars.
+fn resolve_party_var_graphic(
+    cmd: &RawCommand,
+    mode: u32,
+    world: &WorldState,
+    ctx: VarContext,
+) -> String {
+    let raw_addr = cmd
+        .args
+        .get(2)
+        .copied()
+        .or_else(|| (mode == 3).then(|| cmd.args.get(1).copied()).flatten())
+        .unwrap_or(0);
+    let is_direct_string = crate::arithmetic::decode_string_address(raw_addr, ctx.common_event)
+        .is_ok()
+        || crate::arithmetic::DatabaseAddress::decode(raw_addr).is_some_and(|db| {
+            matches!(
+                world.databases.read_value(db),
+                Ok(crate::world::DatabaseValue::Text(_))
+            )
+        });
+    let resolved = if is_direct_string {
+        world
+            .read_encoded_as_text(raw_addr, ctx)
+            .unwrap_or_default()
+    } else {
+        world
+            .resolve_operand(raw_addr, ctx)
+            .ok()
+            .and_then(|ptr| world.read_encoded_as_text(ptr, ctx).ok())
+            .unwrap_or_default()
+    };
+    normalize_party_graphic(&resolved)
 }
 
 fn normalize_party_graphic(raw: &str) -> String {

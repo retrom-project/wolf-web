@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use wolf_core::render_scene::{
     BlendMode, ConversionFilterOp, DrawQuad, PictureFilter, QuadFilter, QuadGeometry, RenderScene,
-    TextureRef, UvRect,
+    TextureRef,
 };
 
 pub(super) type TextureBatchInfo<'a> = ([u32; 2], &'a [TextureTileRect], u64);
@@ -185,31 +185,12 @@ pub(super) fn should_use_linear_filter(
     tex_dims: [u32; 2],
     render_scale: u32,
 ) -> bool {
-    should_use_linear_filter_geom(quad, quad.geometry, tex_dims, render_scale)
-}
-
-fn should_use_linear_filter_geom(
-    quad: &DrawQuad,
-    geometry: QuadGeometry,
-    tex_dims: [u32; 2],
-    render_scale: u32,
-) -> bool {
-    if !matches!(quad.texture, TextureRef::ImagePath(_))
-        || quad.layer.picture_id().is_none()
-        || quad.uv != UvRect::FULL
-    {
-        return false;
-    }
-    let scale = render_scale.clamp(1, 4) as f32;
-    let (dst_w, dst_h) = match geometry {
-        QuadGeometry::Rect { width, height, .. } => (width.abs() * scale, height.abs() * scale),
-        QuadGeometry::FreeCorners(c) => {
-            let w = ((c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1])) * scale;
-            let h = ((c[3][0] - c[0][0]).hypot(c[3][1] - c[0][1])) * scale;
-            (w, h)
-        }
-    };
-    dst_w + 0.5 < tex_dims[0] as f32 || dst_h + 0.5 < tex_dims[1] as f32
+    crate::should_use_linear_filter_for_downscaled_picture(
+        quad,
+        quad.geometry,
+        tex_dims,
+        render_scale,
+    )
 }
 
 pub(super) fn plan_draw_batches_full<'a>(
@@ -256,15 +237,15 @@ pub(super) fn plan_draw_batches_refs_into<'a>(
                 ops: ops.into_owned(),
             })
         };
-        let linear_filter = if (quad.layer.is_map_pass() && opts.map_zoomed && opts.map_smooth_zoom)
-            || (pic_id.is_some() && opts.smooth_scaling)
-        {
-            !matches!(quad.texture, TextureRef::SolidWhite)
-        } else {
-            info.is_some_and(|(dims, _, _)| {
-                should_use_linear_filter_geom(quad, geometry, dims, opts.render_scale)
-            })
-        };
+        let linear_filter = crate::quad_uses_linear_filter(
+            quad,
+            geometry,
+            info.map(|(dims, _, _)| dims),
+            opts.render_scale,
+            opts.smooth_scaling,
+            opts.map_smooth_zoom,
+            opts.map_zoomed,
+        );
         let base_inst = QuadInstance::from_draw_quad_geometry(quad, geometry);
         let pass1 = QuadPipelineKind::from(quad.blend);
         // Conversion filters are pre-baked into cached textures, so unmasked Normal filtered quads

@@ -252,6 +252,7 @@ impl MapScene {
             party_followers,
             party_characters,
             saved_party_characters: BTreeMap::new(),
+            saved_party_overlays: BTreeMap::new(),
             caterpillar_enabled: false,
             party_flag: true,
             tileset_id: map.tileset,

@@ -344,6 +344,15 @@ impl WolfWebSession {
         serde_json::to_string(&cmds).ok()
     }
 
+    /// Drain pending gamepad haptic vibration commands (`op=1000 sub=9`) as a JSON array.
+    pub fn take_haptic_commands_json(&mut self) -> Option<String> {
+        let cmds = self.bridge.drain_haptic_commands();
+        if cmds.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&cmds).ok()
+    }
+
     /// Drain pending `#56` stuck/soft-lock diagnostic reports as a JSON array, or `None` when none are queued.
     pub fn take_stuck_reports_json(&mut self) -> Option<String> {
         let reports = self.bridge.drain_stuck_reports();

@@ -128,9 +128,12 @@ pub struct TickOutput {
     /// Populated at most once per unique stuck state signature when `#56` wait-condition detection triggers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stuck_report: Option<StuckReport>,
-    /// Virtual `SaveStore` destination paths requested by WOLF Pro `op=1000` `sub=0` screenshot save.
+    /// Virtual `SaveStore` screenshot requests queued by WOLF Pro `op=1000` `sub=0` (JPEG) / `sub=4` (PNG).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pro_screenshot_paths: Vec<String>,
+    pub pro_screenshots: Vec<crate::host::ProScreenshotRequest>,
+    /// Gamepad haptic vibration commands queued by WOLF Pro `op=1000` `sub=9`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub haptic_commands: Vec<crate::host::HapticCommand>,
 }
 
 /// Complete deterministic WOLF RPG Editor runtime engine.

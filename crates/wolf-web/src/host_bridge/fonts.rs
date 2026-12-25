@@ -44,7 +44,12 @@ impl TextMetricsProvider for FontBankTextMetrics<'_> {
         }
         if let Some(flag) = self.glyph_fallback_needed.as_deref_mut()
             && !*flag
-            && self.font_bank.has_missing_glyphs(text)
+            && (self.font_bank.has_missing_glyphs(text)
+                || (style.font_face > 0
+                    && self
+                        .font_bank
+                        .slot_font(usize::from(style.font_face))
+                        .is_none()))
         {
             *flag = true;
         }
@@ -191,6 +196,9 @@ impl WebHostBridge {
         for &id in &ids {
             self.font_bank.add_fallback(id)?;
         }
+        if is_host_fallback && let Some(&first) = ids.first() {
+            self.font_bank.set_system_fallback(first)?;
+        }
         if !ids.is_empty() {
             if is_host_fallback {
                 self.fallback_font_registered = true;
@@ -253,9 +261,13 @@ impl WebHostBridge {
         selector: FontSelector<'_>,
         style: TextStyle,
     ) -> Result<RasterizedText, WebHostError> {
+        let unbound_secondary_slot = matches!(
+            selector,
+            FontSelector::Slot(slot) if slot > 0 && self.font_bank.slot_font(slot).is_none()
+        );
         if !self.fallback_font_registered
             && !self.glyph_fallback_needed
-            && self.font_bank.has_missing_glyphs(text)
+            && (self.font_bank.has_missing_glyphs(text) || unbound_secondary_slot)
         {
             self.glyph_fallback_needed = true;
         }

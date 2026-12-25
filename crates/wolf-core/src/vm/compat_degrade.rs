@@ -42,11 +42,9 @@ pub(super) struct CompatDegradation {
 /// Classifies a direct [`super::Vm::handle_fault`] diagnostic code into a [`CompatDegradeRisk`].
 pub(super) fn classify_fault_risk(code: &str) -> CompatDegradeRisk {
     match code {
-        "OPTIONAL_EXTERNAL_OPCODE"
-        | "UNSUPPORTED_290_SUBMODE"
-        | "UNSUPPORTED_MAP_EFFECT_MODE"
-        | "UNSUPPORTED_PARTY_MODE"
-        | "UNSUPPORTED_ROUTE_OPCODE" => CompatDegradeRisk::Cosmetic,
+        "OPTIONAL_EXTERNAL_OPCODE" | "UNSUPPORTED_290_SUBMODE" | "UNSUPPORTED_MAP_EFFECT_MODE" => {
+            CompatDegradeRisk::Cosmetic
+        }
         "MISSING_PICTURE_ASSET" | "MISSING_AUDIO_ASSET" => CompatDegradeRisk::AssetMissing,
         _ => CompatDegradeRisk::LogicHazard,
     }

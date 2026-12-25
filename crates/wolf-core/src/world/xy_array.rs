@@ -3,7 +3,8 @@ use super::text_utils::{
     normalize_virtual_save_path, reject_protected_write_path, resolve_vfs_candidate,
 };
 use super::{
-    DatabaseValue, DbCommandOutcome, MAX_XY_ARRAY_CELLS, VarContext, WorldError, WorldState,
+    DatabaseValue, DbCommandOutcome, MAX_STRING_BYTES, MAX_XY_ARRAY_CELLS, VarContext, WorldError,
+    WorldState,
 };
 use crate::arithmetic::{
     ArithmeticError, DatabaseAddress, DatabaseKind, VarAddress, WolfInteger,
@@ -11,7 +12,15 @@ use crate::arithmetic::{
 };
 use crate::host::{AssetHost, ExecutionMode, SaveStore};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use wolf_data::{RawCommand, WolfString};
+
+/// Native WOLF `op=256` CSV column cap (`0x2710` in `GamePro.exe` `0xaa6897` / `0xa9dc8e`).
+const MAX_XY_CSV_COLS: u32 = 10_000;
+/// Maximum rows processed by a single `op=256` CSV export or `op=257` shift/sort.
+const MAX_XY_CSV_ROWS: u32 = 100_000;
+/// Native WOLF `op=256` CSV export header (UTF-8 BOM + `"Array Data,\r\n"`).
+const XY_CSV_HEADER: &str = "\u{feff}Array Data,\r\n";
 
 pub(super) enum XyGridTarget {
     Num(i32),
@@ -86,6 +95,9 @@ impl WorldState {
         }
 
         let key = self.resolve_xy_key(cmd, flags, ctx)?;
+        if let Some(warn) = reject_reserved_s_key(255, &key) {
+            return Ok(warn);
+        }
         let raw_x = self.resolve_operand(cmd.args[1], ctx)?;
         let raw_y = self.resolve_operand(cmd.args[2], ctx)?;
 
@@ -331,16 +343,32 @@ impl WorldState {
                 Err(ArithmeticError::MissingCommonContext(_))
                     if self.execution_mode == ExecutionMode::Compat =>
                 {
-                    Ok(DbCommandOutcome::default())
+                    Ok(DbCommandOutcome {
+                        actor_write: None,
+                        warning: Some((
+                            "XY_255_INVALID_DST",
+                            format!(
+                                "255 XY read destination {dst_raw} has no active common-event context; ignored in compat mode"
+                            ),
+                        )),
+                    })
                 }
                 Err(_) => {
                     let dst = match decode_numeric_address(dst_raw, ctx.common_event) {
                         Ok(addr) => addr,
                         Err(
-                            ArithmeticError::MissingCommonContext(_)
-                            | ArithmeticError::InvalidAddress(_),
+                            err @ (ArithmeticError::MissingCommonContext(_)
+                            | ArithmeticError::InvalidAddress(_)),
                         ) if self.execution_mode == ExecutionMode::Compat => {
-                            return Ok(DbCommandOutcome::default());
+                            return Ok(DbCommandOutcome {
+                                actor_write: None,
+                                warning: Some((
+                                    "XY_255_INVALID_DST",
+                                    format!(
+                                        "255 XY read destination {dst_raw} invalid ({err}); ignored in compat mode"
+                                    ),
+                                )),
+                            });
                         }
                         Err(err) => return Err(err.into()),
                     };
@@ -359,7 +387,15 @@ impl WorldState {
         }
     }
 
-    /// Executes WOLF 3.5+ opcode `256` (XY Array CSV Import / Export; IDA `kalwud_372` `sub_A0ECC0`).
+    /// Executes WOLF 3.5+ opcode `256` (XY Array CSV Import / Export; IDA `Game.exe 3.712`
+    /// `0xa0ecc0` / `0xa9dbe0` / `0xaa66a0`, `GamePro.exe 3.735` `0xa3a450` / `0xafde30` / `0xb06480`).
+    ///
+    /// Wire args: `[key_sel, start_x, unused, flags, max_rows]`, `strings[0]` = CSV path,
+    /// optional `strings[1]` = string XY key when `flags & 0x10000 != 0`.
+    /// - `mode = (flags >> 12) & 0xF`: `0` = Import CSV (SaveStore -> VFS fallback), `1` = Export CSV
+    ///   to SaveStore (`\xEF\xBB\xBFArray Data,\r\n` header + rectangular `max_y` grid with trailing `,`).
+    /// - Native WOLF through v3.735 rejects XY array names ending with `"<S>"` across opcodes
+    ///   `255`/`256`/`257` (string-typed XY arrays are reserved/disallowed).
     pub fn execute_xy_array_csv_256(
         &mut self,
         cmd: &RawCommand,
@@ -374,10 +410,16 @@ impl WorldState {
             });
         }
         let flags = cmd.args[3] as u32;
-        let is_export = (flags & 0xF000) != 0;
+        let mode = (flags >> 12) & 0xF;
+        if mode > 1 {
+            return Err(WorldError::InvalidCommand {
+                opcode: 256,
+                reason: format!("unsupported 256 mode {mode}"),
+            });
+        }
         let start_x = self.resolve_operand(cmd.args[1], ctx)?;
         if start_x < 0 {
-            return Ok(xy_256_warn(
+            return Ok(xy_warn(
                 "XY_256_SKIPPED",
                 format!("256 skipped negative start_x={start_x}"),
             ));
@@ -389,125 +431,177 @@ impl WorldState {
             .transpose()?
             .unwrap_or(0);
         if max_rows <= 0 {
-            return Ok(xy_256_warn(
+            return Ok(xy_warn(
                 "XY_256_SKIPPED",
                 format!("256 skipped non-positive max_rows={max_rows}"),
             ));
         }
-        let key_str_opt = if (flags & 0x10000) != 0 {
-            let raw_name = cmd.strings.get(1).map_or("", WolfString::as_str);
-            Some(self.expand_text(raw_name, ctx)?)
-        } else if decode_string_address(cmd.args[0], ctx.common_event).is_ok()
-            || DatabaseAddress::decode(cmd.args[0]).is_some_and(|db| {
-                matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_)))
-            })
-        {
-            Some(self.read_encoded_as_text(cmd.args[0], ctx)?)
-        } else {
-            None
-        };
-        if key_str_opt.as_deref().is_some_and(|k| k.ends_with("<S>")) {
-            return Ok(xy_256_warn(
-                "XY_256_UNSUPPORTED_STRING_XY",
-                format!(
-                    "256 string XY array CSV {:?} not supported; skipped",
-                    key_str_opt.as_deref().unwrap_or("")
-                ),
-            ));
+        let key = self.resolve_xy_key(cmd, flags, ctx)?;
+        if let Some(warn) = reject_reserved_s_key(256, &key) {
+            return Ok(warn);
         }
-        let key_num = if key_str_opt.is_none() {
-            self.resolve_operand(cmd.args[0], ctx)?
-        } else {
-            0
-        };
         let raw_path = cmd.strings.first().map_or("", WolfString::as_str);
         let path = self.expand_text(raw_path, ctx)?;
         if path.trim().is_empty() {
-            return Ok(xy_256_warn(
+            return Ok(xy_warn(
                 "XY_256_SKIPPED",
                 "256 skipped empty CSV path".into(),
             ));
         }
         let normalized = normalize_virtual_save_path(&path)?;
 
-        if is_export {
-            reject_protected_write_path(&normalized)?;
-            let rows_opt = match &key_str_opt {
-                Some(k) => self.xy_arrays_str.get(k),
-                None => self.xy_arrays_num.get(&key_num),
-            };
-            let mut lines = Vec::new();
-            let start = start_x as u32;
-            let count = (max_rows as u32).min(100_000);
-            if let Some(rows) = rows_opt {
-                for offset in 0..count {
-                    let x = start.saturating_add(offset);
-                    if let Some(cols) = rows.get(&x) {
-                        let max_y = cols.keys().next_back().copied().unwrap_or(0);
-                        let mut cells = Vec::with_capacity((max_y + 1) as usize);
-                        for y in 0..=max_y {
-                            cells.push(cols.get(&y).copied().unwrap_or(0).to_string());
-                        }
-                        lines.push(cells.join(","));
-                    } else {
-                        lines.push(String::new());
-                    }
-                }
-            }
-            let payload = lines.join("\r\n");
-            let Some(store) = save_store.as_deref_mut() else {
-                return Ok(xy_256_warn(
-                    "XY_256_NO_SAVE_STORE",
-                    format!("256 export to {normalized:?} skipped without SaveStore"),
-                ));
-            };
-            store.write_named(&normalized, payload.as_bytes())?;
-            return Ok(DbCommandOutcome::default());
+        if mode == 1 {
+            return self.execute_xy_256_export(
+                &key,
+                start_x as u32,
+                max_rows as u32,
+                &normalized,
+                save_store.as_deref_mut(),
+            );
+        }
+        self.execute_xy_256_import(
+            key,
+            start_x as u32,
+            max_rows as u32,
+            &normalized,
+            save_store.as_deref(),
+            assets,
+        )
+    }
+
+    fn execute_xy_256_export(
+        &self,
+        key: &XyKey,
+        start_x: u32,
+        max_rows: u32,
+        normalized: &str,
+        save_store: Option<&mut (dyn SaveStore + '_)>,
+    ) -> Result<DbCommandOutcome, WorldError> {
+        reject_protected_write_path(normalized)?;
+        let Some(store) = save_store else {
+            return Ok(xy_warn(
+                "XY_256_NO_SAVE_STORE",
+                format!("256 export to {normalized:?} skipped without SaveStore"),
+            ));
+        };
+        let rows_opt = match key {
+            XyKey::Str(k) => self.xy_arrays_str.get(k),
+            XyKey::Num(k) => self.xy_arrays_num.get(k),
+        };
+        let x_len = rows_opt
+            .and_then(|rows| {
+                rows.iter()
+                    .rev()
+                    .find(|(_, row)| !row.is_empty())
+                    .map(|(&x, _)| x.saturating_add(1))
+            })
+            .unwrap_or(0);
+        let max_y = rows_opt
+            .and_then(|rows| {
+                rows.values()
+                    .filter_map(|row| row.keys().next_back().map(|&y| y.saturating_add(1)))
+                    .max()
+            })
+            .unwrap_or(0)
+            .min(MAX_XY_CSV_COLS);
+        let export_rows = max_rows
+            .min(x_len.saturating_sub(start_x))
+            .min(MAX_XY_CSV_ROWS);
+        let cell_count = (export_rows as usize).saturating_mul(max_y as usize);
+        if cell_count > MAX_XY_ARRAY_CELLS {
+            return Err(WorldError::DatabaseLimit(format!(
+                "XY array CSV export budget exceeded ({MAX_XY_ARRAY_CELLS} cells)"
+            )));
         }
 
-        // Import CSV into XY array starting at `start_x`.
-        let bytes = if let Some(store) = save_store.as_deref()
-            && let Some(b) = store.read_named(&normalized)?
+        let mut payload = String::with_capacity(
+            XY_CSV_HEADER
+                .len()
+                .saturating_add(cell_count.saturating_mul(4).min(MAX_STRING_BYTES)),
+        );
+        payload.push_str(XY_CSV_HEADER);
+        if let Some(rows) = rows_opt {
+            for offset in 0..export_rows {
+                let x = start_x.saturating_add(offset);
+                let cols = rows.get(&x);
+                for y in 0..max_y {
+                    let val = cols.and_then(|c| c.get(&y)).copied().unwrap_or(0);
+                    let _ = write!(payload, "{val},");
+                    if payload.len() > MAX_STRING_BYTES {
+                        return Err(WorldError::StringLimit {
+                            limit: MAX_STRING_BYTES,
+                        });
+                    }
+                }
+                payload.push_str("\r\n");
+                if payload.len() > MAX_STRING_BYTES {
+                    return Err(WorldError::StringLimit {
+                        limit: MAX_STRING_BYTES,
+                    });
+                }
+            }
+        }
+        store.write_named(normalized, payload.as_bytes())?;
+        Ok(DbCommandOutcome::default())
+    }
+
+    fn execute_xy_256_import(
+        &mut self,
+        key: XyKey,
+        start_x: u32,
+        max_rows: u32,
+        normalized: &str,
+        save_store: Option<&(dyn SaveStore + '_)>,
+        assets: Option<&mut (dyn AssetHost + '_)>,
+    ) -> Result<DbCommandOutcome, WorldError> {
+        let bytes = if let Some(store) = save_store
+            && let Some(b) = store.read_named(normalized)?
         {
             Some(b)
         } else if let Some(host) = assets
-            && let Some(cand) = resolve_vfs_candidate(host, &normalized)
+            && let Some(cand) = resolve_vfs_candidate(host, normalized)
         {
             Some(host.read_bytes(&cand)?)
         } else {
             None
         };
         let Some(raw_bytes) = bytes else {
-            return Ok(xy_256_warn(
+            return Ok(xy_warn(
                 "XY_256_MISSING_CSV",
                 format!("256 CSV import target {normalized:?} not found; skipped"),
             ));
         };
-        let decoded = wolf_data::decode_text_document(&raw_bytes, wolf_data::TextEncoding::Auto).0;
-        let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
-        let mut parsed_rows: Vec<(u32, BTreeMap<u32, i32>)> = Vec::new();
-        let mut added_cells = 0usize;
-        for (idx, raw_line) in text.lines().take(max_rows as usize).enumerate() {
-            let line = raw_line.trim_end_matches('\r');
-            let mut row_map = BTreeMap::new();
-            for (y, cell) in line.split(',').enumerate() {
-                let val = WolfInteger::parse_native_integer(cell.trim()).unwrap_or(0);
-                row_map.insert(y as u32, val);
-                added_cells += 1;
+        let decode_enc = match self.text_encoding {
+            wolf_data::TextEncoding::Auto | wolf_data::TextEncoding::Utf8 => {
+                wolf_data::TextEncoding::Auto
             }
-            parsed_rows.push(((start_x as u32).saturating_add(idx as u32), row_map));
-        }
-        if self.total_xy_array_cells().saturating_add(added_cells) > MAX_XY_ARRAY_CELLS {
-            return Err(WorldError::DatabaseLimit(format!(
-                "XY array cell budget exceeded ({MAX_XY_ARRAY_CELLS} cells)"
-            )));
-        }
-        let target = match key_str_opt {
-            Some(k) => self.xy_arrays_str.entry(k).or_default(),
-            None => self.xy_arrays_num.entry(key_num).or_default(),
+            explicit => explicit,
         };
-        for (x, row_map) in parsed_rows {
-            target.insert(x, row_map);
+        let (decoded, _) = wolf_data::decode_text_document(&raw_bytes, decode_enc);
+        let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+
+        let existing_total = self.total_xy_array_cells();
+        let existing_rows = match &key {
+            XyKey::Str(k) => self.xy_arrays_str.get(k),
+            XyKey::Num(k) => self.xy_arrays_num.get(k),
+        };
+        let parsed_cells = parse_xy_csv_cells(
+            text,
+            start_x,
+            max_rows,
+            existing_rows,
+            existing_total,
+            MAX_XY_ARRAY_CELLS,
+        )?;
+        if parsed_cells.is_empty() {
+            return Ok(DbCommandOutcome::default());
+        }
+        let target = match key {
+            XyKey::Str(k) => self.xy_arrays_str.entry(k).or_default(),
+            XyKey::Num(k) => self.xy_arrays_num.entry(k).or_default(),
+        };
+        for (x, y, val) in parsed_cells {
+            target.entry(x).or_default().insert(y, val);
         }
         Ok(DbCommandOutcome::default())
     }
@@ -542,26 +636,10 @@ impl WorldState {
         let y_axis = (flags & 0x0F00_0000) != 0;
         let descending = ((flags >> 20) & 0xF) != 0;
 
-        let key_str_opt = if (flags & 0x10000) != 0 {
-            let raw_name = cmd.strings.get(1).map_or("", WolfString::as_str);
-            Some(self.expand_text(raw_name, ctx)?)
-        } else if decode_string_address(cmd.args[0], ctx.common_event).is_ok()
-            || DatabaseAddress::decode(cmd.args[0]).is_some_and(|db| {
-                matches!(self.databases.read_value(db), Ok(DatabaseValue::Text(_)))
-            })
-        {
-            Some(self.read_encoded_as_text(cmd.args[0], ctx)?)
-        } else {
-            None
-        };
-        if key_str_opt.as_deref().is_some_and(|k| k.ends_with("<S>")) {
-            return Ok(DbCommandOutcome::default());
+        let key = self.resolve_xy_key(cmd, flags, ctx)?;
+        if let Some(warn) = reject_reserved_s_key(257, &key) {
+            return Ok(warn);
         }
-        let key_num = if key_str_opt.is_none() {
-            self.resolve_operand(cmd.args[0], ctx)?
-        } else {
-            0
-        };
 
         let arg1 = self.resolve_operand(cmd.args[1], ctx)?;
         let arg2 = self.resolve_operand(cmd.args[2], ctx)?;
@@ -576,16 +654,211 @@ impl WorldState {
             return Ok(DbCommandOutcome::default());
         }
 
-        let table = match key_str_opt {
-            Some(k) => self.xy_arrays_str.entry(k).or_default(),
-            None => self.xy_arrays_num.entry(key_num).or_default(),
+        let total_cells = self.total_xy_array_cells();
+        let table = match key {
+            XyKey::Str(k) => self.xy_arrays_str.entry(k).or_default(),
+            XyKey::Num(k) => self.xy_arrays_num.entry(k).or_default(),
         };
         if y_axis {
-            apply_xy_257_y_axis(table, arg1 as u32, arg2 as u32, mode, descending, arg4);
+            apply_xy_257_y_axis(
+                table,
+                arg1 as u32,
+                arg2 as u32,
+                mode,
+                descending,
+                arg4,
+                total_cells,
+            )?;
         } else {
-            apply_xy_257_x_axis(table, arg1 as u32, arg2, mode, descending, arg4);
+            apply_xy_257_x_axis(
+                table,
+                arg1 as u32,
+                arg2,
+                mode,
+                descending,
+                arg4,
+                total_cells,
+            )?;
         }
         Ok(DbCommandOutcome::default())
+    }
+}
+
+fn reject_reserved_s_key(opcode: u32, key: &XyKey) -> Option<DbCommandOutcome> {
+    if let XyKey::Str(name) = key
+        && name.ends_with("<S>")
+    {
+        return Some(xy_warn(
+            "XY_RESERVED_SUFFIX_S",
+            format!("opcode {opcode} rejected reserved XY array suffix \"<S>\" on {name:?}"),
+        ));
+    }
+    None
+}
+
+/// Parses native WOLF `op=256` CSV text into `(x, y, value)` cell updates (`Game.exe 3.712`
+/// `0xaa66a0`, `GamePro.exe 3.735` `0xb06480`):
+/// - Unconditionally skips header line 0 (up to and including the first `'\n'`).
+/// - Supports `,` and `\t` field delimiters, RFC4180 `"` quoting with `""` escape and embedded
+///   delimiters/newlines, ignores `\r`, suppresses phantom column after trailing delimiter before
+///   `\n`, caps columns at `MAX_XY_CSV_COLS` (`10_000`), and enforces `max_cells` incrementally.
+fn parse_xy_csv_cells(
+    text: &str,
+    start_x: u32,
+    max_rows: u32,
+    existing_rows: Option<&BTreeMap<u32, BTreeMap<u32, i32>>>,
+    existing_total: usize,
+    max_cells: usize,
+) -> Result<Vec<(u32, u32, i32)>, WorldError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CsvState {
+        FieldStart,
+        InQuotes,
+        Unquoted,
+        AfterQuote,
+    }
+
+    let Some(header_nl) = text.find('\n') else {
+        return Ok(Vec::new());
+    };
+    let body = &text[header_nl + 1..];
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    let mut new_cells = 0usize;
+    let mut row_idx = 0u32;
+    let mut cur_x = start_x;
+    let mut col = 0u32;
+    let mut state = CsvState::FieldStart;
+    let mut buf = String::new();
+
+    let existing_cell = |x: u32, y: u32| {
+        existing_rows
+            .and_then(|rows| rows.get(&x))
+            .is_some_and(|row| row.contains_key(&y))
+    };
+    let mut commit_cell = |x: u32, y: u32, raw: &str| -> Result<(), WorldError> {
+        if y >= MAX_XY_CSV_COLS {
+            return Ok(());
+        }
+        if !existing_cell(x, y) {
+            new_cells = new_cells.saturating_add(1);
+            if existing_total.saturating_add(new_cells) > max_cells {
+                return Err(WorldError::DatabaseLimit(format!(
+                    "XY array cell budget exceeded ({max_cells} cells)"
+                )));
+            }
+        }
+        out.push((
+            x,
+            y,
+            WolfInteger::parse_native_integer(raw.trim()).unwrap_or(0),
+        ));
+        Ok(())
+    };
+
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {}
+            '"' => match state {
+                CsvState::FieldStart => state = CsvState::InQuotes,
+                CsvState::InQuotes => {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        buf.push('"');
+                    } else {
+                        commit_cell(cur_x, col, &buf)?;
+                        buf.clear();
+                        state = CsvState::AfterQuote;
+                    }
+                }
+                CsvState::Unquoted | CsvState::AfterQuote => {}
+            },
+            ',' | '\t' => match state {
+                CsvState::FieldStart => {
+                    commit_cell(cur_x, col, "")?;
+                    col = col.saturating_add(1);
+                }
+                CsvState::InQuotes => buf.push(ch),
+                CsvState::Unquoted => {
+                    commit_cell(cur_x, col, &buf)?;
+                    buf.clear();
+                    col = col.saturating_add(1);
+                    state = CsvState::FieldStart;
+                }
+                CsvState::AfterQuote => {
+                    col = col.saturating_add(1);
+                    state = CsvState::FieldStart;
+                }
+            },
+            '\n' => match state {
+                CsvState::InQuotes => buf.push_str("\r\n"),
+                CsvState::FieldStart | CsvState::Unquoted | CsvState::AfterQuote => {
+                    if state == CsvState::Unquoted {
+                        commit_cell(cur_x, col, &buf)?;
+                        buf.clear();
+                    }
+                    row_idx = row_idx.saturating_add(1);
+                    if row_idx >= max_rows {
+                        break;
+                    }
+                    let Some(next_x) = cur_x.checked_add(1) else {
+                        break;
+                    };
+                    cur_x = next_x;
+                    col = 0;
+                    state = CsvState::FieldStart;
+                }
+            },
+            other => match state {
+                CsvState::FieldStart => {
+                    buf.push(other);
+                    state = CsvState::Unquoted;
+                }
+                CsvState::InQuotes | CsvState::Unquoted => buf.push(other),
+                CsvState::AfterQuote => {}
+            },
+        }
+    }
+
+    if state == CsvState::Unquoted && row_idx < max_rows {
+        commit_cell(cur_x, col, &buf)?;
+    }
+    Ok(out)
+}
+
+fn xy_cell_budget_err() -> WorldError {
+    WorldError::DatabaseLimit(format!(
+        "XY array cell budget exceeded ({MAX_XY_ARRAY_CELLS} cells)"
+    ))
+}
+
+fn shift_indices_up<V>(map: &mut BTreeMap<u32, V>, start: u32, count: u32) {
+    let old = std::mem::take(map);
+    for (k, v) in old {
+        map.insert(
+            if k >= start {
+                k.saturating_add(count)
+            } else {
+                k
+            },
+            v,
+        );
+    }
+}
+
+fn delete_indices_range<V>(map: &mut BTreeMap<u32, V>, start: u32, count: u32) {
+    let cut_end = start.saturating_add(count);
+    let old = std::mem::take(map);
+    for (k, v) in old {
+        if k < start {
+            map.insert(k, v);
+        } else if k >= cut_end {
+            map.insert(k - count, v);
+        }
     }
 }
 
@@ -596,56 +869,36 @@ fn apply_xy_257_y_axis(
     mode: u32,
     descending: bool,
     arg4: i32,
-) {
+    total_cells: usize,
+) -> Result<(), WorldError> {
     let Some(row) = table.get_mut(&x) else {
-        return;
+        return Ok(());
     };
     match mode {
-        // Insert `count` zeroed cells at `y_idx`, shifting `y >= y_idx` up by `count`.
-        0 => {
-            if arg4 <= 0 {
-                return;
-            }
-            let count = (arg4 as u32).min(100_000);
-            let old = std::mem::take(row);
-            for (k, v) in old {
-                let new_k = if k >= y_idx {
-                    k.saturating_add(count)
-                } else {
-                    k
-                };
-                row.insert(new_k, v);
+        0 if arg4 > 0 => shift_indices_up(row, y_idx, (arg4 as u32).min(MAX_XY_CSV_ROWS)),
+        1 if arg4 > 0 => {
+            delete_indices_range(row, y_idx, arg4 as u32);
+            if row.is_empty() {
+                table.remove(&x);
             }
         }
-        // Delete `count` cells starting at `y_idx`, shifting `y >= y_idx + count` down.
-        1 => {
-            if arg4 <= 0 {
-                return;
+        2 if arg4 >= 0 => {
+            let src_val = row.get(&(arg4 as u32)).copied().unwrap_or(0);
+            if !row.contains_key(&y_idx) && total_cells >= MAX_XY_ARRAY_CELLS {
+                return Err(xy_cell_budget_err());
             }
-            let count = arg4 as u32;
-            let cut_end = y_idx.saturating_add(count);
-            let old = std::mem::take(row);
-            for (k, v) in old {
-                if k < y_idx {
-                    row.insert(k, v);
-                } else if k >= cut_end {
-                    row.insert(k - count, v);
-                }
-            }
+            row.insert(y_idx, src_val);
         }
-        // Copy cell `src = arg4` to `dst = y_idx`.
-        2 => {
-            if arg4 >= 0 {
-                let src_val = row.get(&(arg4 as u32)).copied().unwrap_or(0);
-                row.insert(y_idx, src_val);
+        3 if arg4 > 1 => {
+            let count = (arg4 as u32).min(MAX_XY_CSV_ROWS);
+            let existing = (0..count)
+                .filter(|&o| row.contains_key(&y_idx.saturating_add(o)))
+                .count();
+            if total_cells.saturating_add((count as usize).saturating_sub(existing))
+                > MAX_XY_ARRAY_CELLS
+            {
+                return Err(xy_cell_budget_err());
             }
-        }
-        // Sort cells `[y_idx .. y_idx + count]` numerically.
-        3 => {
-            if arg4 <= 1 {
-                return;
-            }
-            let count = (arg4 as u32).min(100_000);
             let mut vals: Vec<i32> = (0..count)
                 .map(|o| row.get(&(y_idx.saturating_add(o))).copied().unwrap_or(0))
                 .collect();
@@ -654,8 +907,9 @@ fn apply_xy_257_y_axis(
                 row.insert(y_idx.saturating_add(o as u32), val);
             }
         }
-        _ => unreachable!(),
+        _ => {}
     }
+    Ok(())
 }
 
 fn apply_xy_257_x_axis(
@@ -665,63 +919,32 @@ fn apply_xy_257_x_axis(
     mode: u32,
     descending: bool,
     arg4: i32,
-) {
+    total_cells: usize,
+) -> Result<(), WorldError> {
     match mode {
-        // Insert `count` empty rows at `x_idx`, shifting `x >= x_idx` up by `count`.
-        0 => {
-            if arg4 <= 0 {
-                return;
+        0 if arg4 > 0 => shift_indices_up(table, x_idx, (arg4 as u32).min(MAX_XY_CSV_ROWS)),
+        1 if arg4 > 0 => delete_indices_range(table, x_idx, arg4 as u32),
+        2 if arg4 >= 0 => {
+            let src_row = table.get(&(arg4 as u32)).cloned().unwrap_or_default();
+            let dst_len = table.get(&x_idx).map_or(0, BTreeMap::len);
+            if total_cells.saturating_add(src_row.len().saturating_sub(dst_len))
+                > MAX_XY_ARRAY_CELLS
+            {
+                return Err(xy_cell_budget_err());
             }
-            let count = (arg4 as u32).min(100_000);
-            let old = std::mem::take(table);
-            for (k, v) in old {
-                let new_k = if k >= x_idx {
-                    k.saturating_add(count)
-                } else {
-                    k
-                };
-                table.insert(new_k, v);
-            }
-        }
-        // Delete `count` rows starting at `x_idx`, shifting `x >= x_idx + count` down.
-        1 => {
-            if arg4 <= 0 {
-                return;
-            }
-            let count = arg4 as u32;
-            let cut_end = x_idx.saturating_add(count);
-            let old = std::mem::take(table);
-            for (k, v) in old {
-                if k < x_idx {
-                    table.insert(k, v);
-                } else if k >= cut_end {
-                    table.insert(k - count, v);
-                }
+            if src_row.is_empty() {
+                table.remove(&x_idx);
+            } else {
+                table.insert(x_idx, src_row);
             }
         }
-        // Copy row `src = arg4` to `dst = x_idx`.
-        2 => {
-            if arg4 >= 0 {
-                let src_row = table.get(&(arg4 as u32)).cloned().unwrap_or_default();
-                if src_row.is_empty() {
-                    table.remove(&x_idx);
-                } else {
-                    table.insert(x_idx, src_row);
-                }
-            }
-        }
-        // Sort rows `[x_idx .. x_idx + count]` by Y column `sort_col = arg2`.
-        3 => {
-            if arg4 <= 1 || arg2 < 0 {
-                return;
-            }
-            let count = (arg4 as u32).min(100_000);
+        3 if arg4 > 1 && arg2 >= 0 => {
+            let count = (arg4 as u32).min(MAX_XY_CSV_ROWS);
             let sort_y = arg2 as u32;
             let mut slice: Vec<(i32, BTreeMap<u32, i32>)> = (0..count)
                 .map(|o| {
                     let r = table.remove(&(x_idx.saturating_add(o))).unwrap_or_default();
-                    let key_val = r.get(&sort_y).copied().unwrap_or(0);
-                    (key_val, r)
+                    (r.get(&sort_y).copied().unwrap_or(0), r)
                 })
                 .collect();
             slice.sort_by(|a, b| {
@@ -737,11 +960,12 @@ fn apply_xy_257_x_axis(
                 }
             }
         }
-        _ => unreachable!(),
+        _ => {}
     }
+    Ok(())
 }
 
-fn xy_256_warn(code: &'static str, msg: String) -> DbCommandOutcome {
+fn xy_warn(code: &'static str, msg: String) -> DbCommandOutcome {
     DbCommandOutcome {
         warning: Some((code, msg)),
         ..DbCommandOutcome::default()

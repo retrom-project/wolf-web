@@ -158,3 +158,75 @@ fn parse_args_supports_check_invariants_on_boot_subcommands() {
     .expect("parse inspect-game --dxa-key");
     assert_eq!(keyed.dxa_keys, vec!["custom-key-1", "custom-key-2"]);
 }
+
+#[test]
+fn parse_args_supports_build_synth_game() {
+    let synth = parse_args(
+        [
+            "wolf-cli",
+            "build-synth-game",
+            "--output",
+            "/tmp/out.zip",
+            "--bgm-seconds",
+            "6",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )
+    .expect("parse build-synth-game");
+    assert!(synth.json);
+    assert!(matches!(
+        synth.command,
+        Command::BuildSynthGame { bgm_seconds: 6, .. }
+    ));
+
+    let positional = parse_args(
+        ["wolf-cli", "build-synth-game", "/tmp/pos.zip"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .expect("parse positional build-synth-game");
+    assert!(matches!(
+        positional.command,
+        Command::BuildSynthGame { bgm_seconds: 4, .. }
+    ));
+
+    assert!(
+        parse_args(
+            [
+                "wolf-cli",
+                "build-synth-game",
+                "--output",
+                "/tmp/out.zip",
+                "--bgm-seconds",
+                "0"
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .is_err()
+    );
+    assert!(
+        parse_args(
+            [
+                "wolf-cli",
+                "inspect-game",
+                "game.zip",
+                "--output",
+                "/tmp/x.zip"
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .is_err()
+    );
+    assert!(
+        parse_args(
+            ["wolf-cli", "inspect-game", "game.zip", "--bgm-seconds", "2"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .is_err()
+    );
+}

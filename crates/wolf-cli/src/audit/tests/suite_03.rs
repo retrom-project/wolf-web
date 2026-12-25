@@ -1,4 +1,5 @@
 use super::*;
+use crate::audit::tables::is_wolf_core_handled_pro_1000_submode;
 
 #[test]
 fn proactive_inline_image_tag_stripping_and_malformed_detection() {
@@ -512,7 +513,9 @@ fn compat_regression_scan_detects_shadow_query_pro1002_and_expanded_touch() {
                 cmd(124, vec![1_600_010, 0x1000, -1, 8], vec![], None),
                 cmd(1000, vec![2], vec!["Save/A.sav", "Save/B.sav"], None),
                 cmd(1000, vec![3], vec!["Save/A.sav"], None),
+                cmd(1000, vec![4], vec!["Save/shot.png"], None),
                 cmd(1000, vec![5, 50], vec![], None),
+                cmd(1000, vec![9, 500, 120], vec![], None),
                 cmd(1002, vec![], vec![], None),
             ],
             features_count: 3,
@@ -590,9 +593,22 @@ fn compat_regression_scan_detects_shadow_query_pro1002_and_expanded_touch() {
         3
     );
     assert_eq!(
+        report.wolf3x_compat_audit.signals["op1000:pro_screenshot_png"].hits,
+        3
+    );
+    assert_eq!(
         report.wolf3x_compat_audit.signals["op1000:pro_freeze_ms"].hits,
         3
     );
+    assert_eq!(
+        report.wolf3x_compat_audit.signals["op1000:pro_gamepad_vibration"].hits,
+        3
+    );
+    assert!(is_wolf_core_handled_pro_1000_submode(4));
+    assert!(is_wolf_core_handled_pro_1000_submode(9));
+    assert!(!is_wolf_core_handled_pro_1000_submode(6));
+    assert!(!is_wolf_core_handled_pro_1000_submode(7));
+    assert!(!is_wolf_core_handled_pro_1000_submode(8));
     assert_eq!(
         report.wolf3x_compat_audit.signals["op1002:pro_force_abort_main"].hits,
         3

@@ -15,7 +15,7 @@ pub use effects::{
 pub use surface::{SoftwareSurface, SoftwareTexture, SoftwareTextureStore};
 
 use crate::RenderError;
-use crate::filter::{apply_hsb_rgba_slice_mode, blur_rgba_region_scaled};
+use crate::filter::{apply_hsb_rgb_f32_mode, apply_hsb_rgba_slice_mode, blur_rgba_region_scaled};
 use effects::apply_transition;
 use rasterize::{BakedFilterCache, RasterStyle, rasterize_axis_aligned, rasterize_quad};
 use std::borrow::Cow;
@@ -179,7 +179,8 @@ impl SoftwareRenderer {
                 None
             };
             let filter_ops = scene.quad_conversion_ops(&effective_quad);
-            let bilinear = quad_uses_bilinear(scene, &effective_quad);
+            let bilinear =
+                quad_uses_bilinear(scene, &effective_quad, [tex.width, tex.height], scale);
             let scaled_quad = scale_quad_geometry(effective_quad, scale);
             let mut style = RasterStyle::for_quad(&scaled_quad, mask_ref, &filter_ops, bilinear);
             if quad.layer.is_map_pass() {
@@ -286,18 +287,81 @@ fn blit_map_surface(target: &mut SoftwareSurface, map: &SoftwareSurface, scene: 
     if map.width == 0 || map.height == 0 {
         return;
     }
-    let mut map_tex = map.to_texture();
     if scene.has_map_blur_filter() {
-        let (_, _, blurred) = blur_rgba_region_scaled(
-            map_tex.width,
-            map_tex.height,
-            &map_tex.rgba,
-            [0, 0, map_tex.width, map_tex.height],
+        // Match GPU `map_target` -> `fs_blur_1d` -> `fs_zoom_blit`:
+        // 1. Convert straight RGBA in `map` to premultiplied RGBA so transparent letterbox borders
+        //    and translucent map sprites weight correctly during Gaussian blur.
+        let mut premul = map.rgba.clone();
+        for px in premul.as_chunks_mut::<4>().0 {
+            let a = u32::from(px[3]);
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else if a < 255 {
+                px[0] = ((u32::from(px[0]) * a + 127) / 255) as u8;
+                px[1] = ((u32::from(px[1]) * a + 127) / 255) as u8;
+                px[2] = ((u32::from(px[2]) * a + 127) / 255) as u8;
+            }
+        }
+        // 2. Separable 2-pass Gaussian blur on premultiplied RGBA.
+        let (_, _, mut blurred) = blur_rgba_region_scaled(
+            map.width,
+            map.height,
+            &premul,
+            [0, 0, map.width, map.height],
             scene.map_blur_radius,
             scale,
         );
-        map_tex.rgba = blurred;
+        // 3. Optional map HSB on unpremultiplied RGB, then re-premultiply (matching `fs_zoom_blit`).
+        if scene.has_map_hsb_filter() {
+            for px in blurred.as_chunks_mut::<4>().0 {
+                let a_u8 = px[3];
+                if a_u8 == 0 {
+                    continue;
+                }
+                let a = f32::from(a_u8) / 255.0;
+                let unpremul = [
+                    (f32::from(px[0]) / 255.0 / a).clamp(0.0, 1.0),
+                    (f32::from(px[1]) / 255.0 / a).clamp(0.0, 1.0),
+                    (f32::from(px[2]) / 255.0 / a).clamp(0.0, 1.0),
+                ];
+                let filtered =
+                    apply_hsb_rgb_f32_mode(unpremul, scene.map_hsb_filter, scene.map_hsb_hue_lock);
+                px[0] = (filtered[0] * a * 255.0).round().clamp(0.0, 255.0) as u8;
+                px[1] = (filtered[1] * a * 255.0).round().clamp(0.0, 255.0) as u8;
+                px[2] = (filtered[2] * a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        // 4. Composite premultiplied RGBA onto `target` (`PREMULTIPLIED_ALPHA_BLENDING`:
+        //    `out = src_premul + dst * (1 - src_a)`), avoiding double-premultiplication.
+        for (dst, src) in target
+            .rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(blurred.as_chunks::<4>().0.iter())
+        {
+            let a = u32::from(src[3]);
+            if a == 0 {
+                continue;
+            }
+            if a == 255 {
+                dst.copy_from_slice(src);
+            } else {
+                let inv_a = 255 - a;
+                for c in 0..3 {
+                    let blended = u32::from(src[c]) + (u32::from(dst[c]) * inv_a + 127) / 255;
+                    dst[c] = blended.min(255) as u8;
+                }
+                let out_a = a + (u32::from(dst[3]) * inv_a + 127) / 255;
+                dst[3] = out_a.min(255) as u8;
+            }
+        }
+        return;
     }
+
+    let mut map_tex = map.to_texture();
     if scene.has_map_hsb_filter() {
         apply_hsb_rgba_slice_mode(
             &mut map_tex.rgba,
@@ -338,20 +402,24 @@ fn resolve_scene_texture<'a>(
     }
 }
 
-fn quad_uses_bilinear(scene: &RenderScene, quad: &DrawQuad) -> bool {
-    if matches!(quad.texture, TextureRef::SolidWhite) {
-        return false;
-    }
+fn quad_uses_bilinear(
+    scene: &RenderScene,
+    quad: &DrawQuad,
+    tex_dims: [u32; 2],
+    render_scale: u32,
+) -> bool {
     let map_zoomed = scene
         .scene_zoom
         .is_some_and(|z| (z.scale_percent - 100.0).abs() > 1e-3);
-    if quad.layer.is_map_pass() {
-        scene.map_smooth_zoom && map_zoomed
-    } else if quad.layer.picture_id().is_some() {
-        scene.smooth_scaling
-    } else {
-        false
-    }
+    crate::quad_uses_linear_filter(
+        quad,
+        quad.geometry,
+        Some(tex_dims),
+        render_scale,
+        scene.smooth_scaling,
+        scene.map_smooth_zoom,
+        map_zoomed,
+    )
 }
 
 #[cfg(test)]

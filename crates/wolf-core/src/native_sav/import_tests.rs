@@ -11,24 +11,24 @@ use crate::world::VarContext;
 use std::collections::BTreeMap;
 use wolf_data::{RawCommand, TextEncoding};
 
-struct TestAssets {
+pub(super) struct TestAssets {
     files: BTreeMap<String, Vec<u8>>,
     dims: BTreeMap<String, [u32; 2]>,
 }
 
 impl TestAssets {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             files: BTreeMap::new(),
             dims: BTreeMap::new(),
         }
     }
 
-    fn insert_file(&mut self, path: &str, bytes: Vec<u8>) {
+    pub(super) fn insert_file(&mut self, path: &str, bytes: Vec<u8>) {
         self.files.insert(path.to_owned(), bytes);
     }
 
-    fn insert_image(&mut self, path: &str, size: [u32; 2]) {
+    pub(super) fn insert_image(&mut self, path: &str, size: [u32; 2]) {
         self.files.insert(path.to_owned(), vec![1, 2, 3, 4]);
         self.dims.insert(path.to_owned(), size);
     }
@@ -129,6 +129,7 @@ fn push_sver128_chara(out: &mut Vec<u8>, c: &CharaSpec<'_>) {
 fn encrypt_mode00(payload: &[u8], is_utf8: bool) -> Vec<u8> {
     let mut raw = vec![0u8; 20];
     raw[0] = 5;
+    raw[2] = payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
     raw[3] = 9;
     raw[6] = if is_utf8 { 0x55 } else { 0x00 };
     raw[8] = 0x00;
@@ -501,7 +502,7 @@ fn build_test_mps(w: u32, h: u32, fill_tile: i32, with_event0: bool) -> Vec<u8> 
     m
 }
 
-fn setup_two_map_engine(assets: &mut TestAssets) -> (WolfEngine, InMemorySaveStore) {
+pub(super) fn setup_two_map_engine(assets: &mut TestAssets) -> (WolfEngine, InMemorySaveStore) {
     // GBK bytes for "魔界国弗雷尔哈迪斯" so project auto-detects GBK!
     let gbk_title = b"\xc4\xa7\xbd\xe7\xb9\xfa\xb8\xa5\xc0\xd7\xb6\xfb\xb9\xfe\xb5\xcf\xcb\xb9";
     assets.insert_file("BasicData/Game.dat", build_test_game_dat(gbk_title));
@@ -700,11 +701,13 @@ fn native_sav_mixed_gbk_narrative_and_cp932_asset_paths_resolve_losslessly() {
             .resolve_asset(TextEncoding::Gbk, Some(&assets)),
         "Picture/ベースウィンドウ.png"
     );
+    let decoded_rich_pic = decoded.pictures[1]
+        .content
+        .decode_picture_text(TextEncoding::Gbk);
+    assert_eq!(decoded_rich_pic, "\\-[3]\\E\\c[4]\\f[25]卡露亚山贼团基地");
     assert_eq!(
-        decoded.pictures[1]
-            .content
-            .decode_picture_text(TextEncoding::Gbk),
-        "卡露亚山贼团基地"
+        crate::rich_text::extract_visible_text(&decoded_rich_pic, None, 16),
+        ("卡露亚山贼团基地".to_owned(), 25)
     );
 
     // A GBK-encoded asset filename also resolves cleanly against VFS when CP932 misses!

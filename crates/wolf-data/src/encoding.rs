@@ -213,8 +213,7 @@ fn detect_best_legacy_from(candidates: &[TextEncoding], samples: &[&[u8]]) -> Te
             if had_errors {
                 score -= 200;
             }
-            score += score_decoded_text(&decoded, candidate);
-            score += score_raw_mbcs_bytes(sample, candidate);
+            score += score_legacy_sample(sample, &decoded, candidate);
         }
         if score > best_score {
             best_score = score;
@@ -487,8 +486,7 @@ fn try_decode_truncated_cjk(bytes: &[u8], cp932_text: &str) -> Option<(String, T
     let cp932_has_jp_hw_markers = cp932_text
         .chars()
         .any(|c| matches!(c, '\u{FF70}' | '\u{FF9E}' | '\u{FF9F}'));
-    let cp932_score = score_decoded_text(cp932_text, TextEncoding::Cp932)
-        + score_raw_mbcs_bytes(bytes, TextEncoding::Cp932);
+    let cp932_score = score_legacy_sample(bytes, cp932_text, TextEncoding::Cp932);
 
     let mut best: Option<(String, TextEncoding, i64)> = None;
     for candidate in [TextEncoding::Gbk, TextEncoding::Big5] {
@@ -511,8 +509,7 @@ fn try_decode_truncated_cjk(bytes: &[u8], cp932_text: &str) -> Option<(String, T
         {
             continue;
         }
-        let cand_score =
-            score_decoded_text(&decoded, candidate) + score_raw_mbcs_bytes(&repaired, candidate);
+        let cand_score = score_legacy_sample(&repaired, &decoded, candidate);
         if cand_score >= cp932_score + 15 && best.as_ref().is_none_or(|(_, _, s)| cand_score > *s) {
             best = Some((decoded, candidate, cand_score));
         }
@@ -616,18 +613,67 @@ fn looks_like_misdecoded_cp932(text: &str) -> bool {
     non_ascii >= 2 && (halfwidth_kana + halfwidth_punct) * 2 >= non_ascii && fullwidth_kana == 0
 }
 
-fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
+pub(super) fn score_legacy_sample(raw: &[u8], decoded: &str, candidate: TextEncoding) -> i64 {
+    score_decoded_text(raw, decoded, candidate) + score_raw_mbcs_bytes(raw, candidate)
+}
+
+/// Counts Shift-JIS JIS-L1 kanji lead-byte pairs (`0x88..=0x98`, disjoint from GB2312/Big5).
+pub(super) fn count_cp932_jis_l1_kanji_pairs(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 || (0xA1..=0xDF).contains(&b0) {
+            i += 1;
+            continue;
+        }
+        if ((0x81..=0x9F).contains(&b0) || (0xE0..=0xFC).contains(&b0)) && i + 1 < bytes.len() {
+            let b1 = bytes[i + 1];
+            if (0x40..=0x7E).contains(&b1) || (0x80..=0xFC).contains(&b1) {
+                if (0x88..=0x98).contains(&b0) {
+                    count += 1;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+fn classify_jp_hw_marker(ch: char, prev: Option<char>) -> Option<bool> {
+    match ch {
+        '\u{FF9E}' => Some(prev.is_some_and(|p| {
+            matches!(
+                p,
+                '\u{FF73}' | '\u{FF76}'..='\u{FF84}' | '\u{FF8A}'..='\u{FF8E}'
+            )
+        })),
+        '\u{FF9F}' => Some(prev.is_some_and(|p| matches!(p, '\u{FF8A}'..='\u{FF8E}'))),
+        '\u{FF70}' => Some(prev.is_some_and(|p| {
+            matches!(
+                p,
+                '\u{FF66}'..='\u{FF6E}' | '\u{FF71}'..='\u{FF9C}' | '\u{FF9E}' | '\u{FF9F}'
+            )
+        })),
+        _ => None,
+    }
+}
+
+fn score_decoded_text(raw: &[u8], text: &str, candidate: TextEncoding) -> i64 {
     let mut score: i64 = 0;
     let mut halfwidth_punct: i64 = 0;
     let mut halfwidth_kana: i64 = 0;
     let mut valid_jp_hw_markers: i64 = 0;
+    let mut invalid_jp_hw_markers: i64 = 0;
     let mut fullwidth_kana: i64 = 0;
     let mut cjk_ideographs: i64 = 0;
-    let mut prev_hw_kana = false;
+    let mut prev_hw_kana: Option<char> = None;
 
     for ch in text.chars() {
         if ch.is_ascii() {
-            prev_hw_kana = false;
+            prev_hw_kana = None;
             if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
                 score -= 50;
             }
@@ -636,12 +682,12 @@ fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
         match ch {
             '\u{FFFD}' => {
                 score -= 500;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             '\u{E000}'..='\u{F8FF}' => {
                 // Private Use Area characters are a strong sign of wrong codepage.
                 score -= 200;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' => {
                 // Hiragana & Katakana: native to CP932 AND also encoded in GBK (0xA4xx/0xA5xx)
@@ -653,12 +699,12 @@ fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
                     TextEncoding::Gbk => 10,
                     _ => 4,
                 };
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             '\u{4E00}'..='\u{9FFF}' => {
                 cjk_ideographs += 1;
                 score += 8;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             // Core CJK prose & fullwidth sentence punctuation (`　、。，．：；？！（）－「」『』《》…—‘’“”·`).
             // Excludes `U+301E` (`〞`) and rare fullwidth ASCII (`＃`, etc.) which are classic
@@ -670,7 +716,7 @@ fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
             | '\u{2026}'
             | '\u{00B7}' => {
                 score += 8;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             '\u{FF01}'
             | '\u{FF08}'
@@ -683,11 +729,11 @@ fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
             | '\u{FF21}'..='\u{FF3A}'
             | '\u{FF41}'..='\u{FF5A}' => {
                 score += 7;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             '\u{FF02}'..='\u{FF5E}' => {
                 score += 1;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             // Strong cross-codepage mojibake indicators:
             // - Bopomofo (`ㄐ..ㄩ`) & tone marks (`ˋ` etc.) from Big5 reading GBK `！`/`：`/`？`
@@ -695,27 +741,29 @@ fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
             // - `U+301E` (`〞`) from Big5 reading GBK em-dash `—`
             '\u{3105}'..='\u{312F}' => {
                 score -= 24;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             '\u{02C7}' | '\u{02CA}' | '\u{02CB}' | '\u{02D9}' => {
                 score -= 20;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             '\u{FE10}'..='\u{FE19}' | '\u{FE30}'..='\u{FE6B}' => {
                 score -= 16;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             '\u{FF61}'..='\u{FF65}' => {
                 halfwidth_punct += 1;
                 score -= 18;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             '\u{FF66}'..='\u{FF9F}' => {
                 halfwidth_kana += 1;
-                if matches!(ch, '\u{FF70}' | '\u{FF9E}' | '\u{FF9F}') && prev_hw_kana {
-                    valid_jp_hw_markers += 1;
+                match classify_jp_hw_marker(ch, prev_hw_kana) {
+                    Some(true) => valid_jp_hw_markers += 1,
+                    Some(false) => invalid_jp_hw_markers += 1,
+                    None => {}
                 }
-                prev_hw_kana = !matches!(ch, '\u{FF9E}' | '\u{FF9F}');
+                prev_hw_kana = Some(ch);
                 score -= 3;
             }
             // Common game UI symbols (`★☆○●◎◇□■△▲▽▼→←↑↓♪※`) stay mildly positive, while
@@ -724,28 +772,35 @@ fn score_decoded_text(text: &str, candidate: TextEncoding) -> i64 {
             '★' | '☆' | '○' | '●' | '◎' | '◇' | '□' | '■' | '△' | '▲' | '▽' | '▼' | '→' | '←'
             | '↑' | '↓' | '♪' | '※' => {
                 score += 2;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             '\u{301E}' | '\u{0370}'..='\u{04FF}' | '\u{2200}'..='\u{257F}' => {
                 score -= 8;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             c if c.is_control() => {
                 score -= 50;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
             _ => {
                 score += 1;
-                prev_hw_kana = false;
+                prev_hw_kana = None;
             }
         }
     }
 
     if candidate == TextEncoding::Cp932 && halfwidth_kana > 0 && fullwidth_kana == 0 {
-        // Only grant a mild offset for real JP halfwidth katakana when paired with common
-        // CP932 kanji (never pure GB2312 byte pairs like `吉野` -> `ｼｪﾒｰ` or `无法` -> `ﾎﾞｷｨ`).
-        if valid_jp_hw_markers > 0 && halfwidth_punct == 0 && cjk_ideographs >= 2 {
-            score += valid_jp_hw_markers * 4;
+        // Real JP halfwidth katakana (e.g. `万能ｳｨﾝﾄﾞｳ一時DB`, `ﾒｯｾｰｼﾞｳｨﾝﾄﾞｳ ﾍﾞｰｽ画像`,
+        // `ﾊﾟｯｼﾌﾞ設定1`) carries valid dakuten/handakuten/prolonged markers paired with
+        // JIS-L1 kanji (`0x88..=0x98`, disjoint from GB2312/Big5) and zero halfwidth punctuation.
+        // Pure GB2312 pairs (e.g. `吉野` -> `ｼｪﾒｰ`, `无法` -> `ﾎﾞｷｨ`) have 0 JIS-L1 kanji pairs.
+        if valid_jp_hw_markers > 0
+            && invalid_jp_hw_markers == 0
+            && halfwidth_punct == 0
+            && cjk_ideographs >= 2
+            && count_cp932_jis_l1_kanji_pairs(raw) >= 2
+        {
+            score += halfwidth_kana * 16 + valid_jp_hw_markers * 6;
         } else {
             score -= halfwidth_kana * 6;
         }

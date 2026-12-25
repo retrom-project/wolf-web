@@ -1221,14 +1221,28 @@ fn video_picture_op150_emits_open_uploads_frames_and_closes_end_to_end() {
 #[test]
 fn pro_op1000_sub0_screenshot_and_sub1_mkdir_write_virtual_save_store() {
     let mut auto_cmds = Vec::new();
-    // 1. Virtual mkdir (`sub=1`) on Save/shots (valid) + traversal path (rejected with warning).
+    // 1. Virtual mkdir (`sub=1`) on Save/shots (valid) + traversal path (rejected with warning),
+    //    verified via `op=122 <<GET_DIRECTORY_EXIST>>Save/shots` -> S[0] == "1".
     push_cmd(&mut auto_cmds, 1000, &[1], 0, &["Save/shots"]);
     push_cmd(&mut auto_cmds, 1000, &[1], 0, &["../escape_dir"]);
-    // 2. Virtual screenshot (`sub=0`) to PNG and JPEG inside Save/, plus rejected traversal & protected paths.
-    push_cmd(&mut auto_cmds, 1000, &[0], 0, &["Save/shots/cap.png"]);
+    push_cmd(
+        &mut auto_cmds,
+        122,
+        &[3_000_000, 0x500],
+        0,
+        &["<<GET_DIRECTORY_EXIST>>Save/shots"],
+    );
+    // 2. Virtual screenshots: `sub=4` PNG (`Save/shots/cap.png`), `sub=0` JPEG q=85
+    //    (`Save/shots/cap.jpg` AND default empty path -> `Save/ScreenShot.jpg`), plus rejected
+    //    traversal & protected paths.
+    push_cmd(&mut auto_cmds, 1000, &[4], 0, &["Save/shots/cap.png"]);
     push_cmd(&mut auto_cmds, 1000, &[0], 0, &["Save/shots/cap.jpg"]);
-    push_cmd(&mut auto_cmds, 1000, &[0], 0, &["../escape.png"]);
+    push_cmd(&mut auto_cmds, 1000, &[0], 0, &[""]);
+    push_cmd(&mut auto_cmds, 1000, &[4], 0, &["../escape.png"]);
     push_cmd(&mut auto_cmds, 1000, &[0], 0, &["BasicData/Game.dat"]);
+    // 3. Gamepad vibration (`sub=9`): rumble (600, 350ms) and stop (0, 0ms).
+    push_cmd(&mut auto_cmds, 1000, &[9, 600, 350], 0, &[]);
+    push_cmd(&mut auto_cmds, 1000, &[9, 0, 0], 0, &[]);
     // Set V[1] = 1 so autorun finishes cleanly after 1 pass.
     push_cmd(&mut auto_cmds, 121, &[2_000_001, 1, 0, 0], 0, &[]);
 
@@ -1271,7 +1285,7 @@ fn pro_op1000_sub0_screenshot_and_sub1_mkdir_write_virtual_save_store() {
     map.extend_from_slice(&cond0);
     map.extend_from_slice(&[2, 3, 3, 0, 0x02, 0x00]);
     push_u32(&mut map, 0);
-    push_u32(&mut map, 7);
+    push_u32(&mut map, 11);
     map.extend_from_slice(&auto_cmds);
     push_u32(&mut map, 4);
     map.extend_from_slice(&[0, 0, 0, 0]);
@@ -1298,24 +1312,45 @@ fn pro_op1000_sub0_screenshot_and_sub1_mkdir_write_virtual_save_store() {
 
     bridge.step_engine_tick().unwrap();
 
-    // PNG screenshot must exist in virtual SaveStore and match the rendered framebuffer dimensions.
+    // `op=1000 sub=1` mkdir makes `<<GET_DIRECTORY_EXIST>>Save/shots` return "1".
+    assert_eq!(bridge.engine().unwrap().world.globals.string(0), "1");
+
+    // `sub=4` PNG screenshot must exist in virtual SaveStore and match rendered dimensions.
     let png_bytes = bridge
         .save_store()
         .read_file("Save/shots/cap.png")
         .unwrap()
-        .expect("op=1000 sub=0 must write PNG into SaveStore");
+        .expect("op=1000 sub=4 must write PNG into SaveStore");
     assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     let decoded = decode_image(png_bytes).unwrap();
     let expected = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
     assert_eq!(decoded.dimensions(), expected.dimensions());
 
-    // JPEG screenshot must exist with SOI header.
+    // `sub=0` JPEG screenshot (explicit path and default empty path) must exist with SOI header.
     let jpg_bytes = bridge
         .save_store()
         .read_file("Save/shots/cap.jpg")
         .unwrap()
-        .expect("op=1000 sub=0 must write JPEG when .jpg extension requested");
+        .expect("op=1000 sub=0 must write JPEG");
     assert!(jpg_bytes.starts_with(&[0xFF, 0xD8]));
+    let default_jpg_bytes = bridge
+        .save_store()
+        .read_file("Save/ScreenShot.jpg")
+        .unwrap()
+        .expect("op=1000 sub=0 with empty path must default to Save/ScreenShot.jpg");
+    assert!(default_jpg_bytes.starts_with(&[0xFF, 0xD8]));
+
+    // `sub=9` gamepad haptic commands must be drained with exact native parameters.
+    assert_eq!(
+        bridge.drain_haptic_commands(),
+        vec![
+            wolf_core::host::HapticCommand::Rumble {
+                power: 600,
+                duration_ms: 350,
+            },
+            wolf_core::host::HapticCommand::Stop,
+        ]
+    );
 
     // Screenshots must NOT falsely flip gameplay progress status.
     assert!(!bridge.save_store().status().progress);
@@ -1325,6 +1360,7 @@ fn pro_op1000_sub0_screenshot_and_sub1_mkdir_write_virtual_save_store() {
     assert_eq!(
         saved_names,
         vec![
+            "save/screenshot.jpg".to_owned(),
             "save/shots/cap.jpg".to_owned(),
             "save/shots/cap.png".to_owned()
         ]

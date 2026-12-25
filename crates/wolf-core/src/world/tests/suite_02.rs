@@ -238,8 +238,8 @@ fn wave9_opcode_250_oob_read_compat_vs_strict_across_all_banks() {
         ));
     }
 
-    // Write mode (`0x0000`) OOB: Strict fails fast, Compat degrades Mutable/User OOB write to
-    // no-op + DB_250_OOB_WRITE warning, and System write ALWAYS fails with ReadOnlyBank!
+    // Write mode (`0x0000`) OOB: Strict fails fast, Compat degrades Mutable/User/System OOB write
+    // to no-op + DB_250_OOB_WRITE warning; `op=252` row-op on System fails with ReadOnlyBank.
     world.execution_mode = ExecutionMode::Strict;
     let oob_write_mut = raw_cmd(250, vec![0, 0, 73, 0x0000, 1], vec![]);
     assert!(matches!(
@@ -254,17 +254,21 @@ fn wave9_opcode_250_oob_read_compat_vs_strict_across_all_banks() {
         out_write.warning.as_ref().map(|(c, _)| *c),
         Some("DB_250_OOB_WRITE")
     );
-    let sys_write = raw_cmd(250, vec![0, 0, 73, 0x0100, 1], vec![]);
+    let sys_oob_write = raw_cmd(250, vec![0, 0, 73, 0x0100, 1], vec![]);
     let out_sys = world
-        .execute_database_command_with_outcome(&sys_write, ctx)
+        .execute_database_command_with_outcome(&sys_oob_write, ctx)
         .unwrap();
     assert_eq!(
         out_sys.warning.as_ref().map(|(c, _)| *c),
-        Some("DB_250_READONLY_BANK")
+        Some("DB_250_OOB_WRITE")
     );
     world.execution_mode = ExecutionMode::Strict;
     assert!(matches!(
-        world.execute_database_command_with_outcome(&sys_write, ctx),
+        world.execute_database_command_with_outcome(&sys_oob_write, ctx),
+        Err(WorldError::InvalidField { .. })
+    ));
+    assert!(matches!(
+        world.execute_database_row_op_252(&raw_cmd(252, vec![0, 0, 0, 0x0100, 1], vec![]), ctx),
         Err(WorldError::ReadOnlyBank(DatabaseKind::System))
     ));
     world.execution_mode = ExecutionMode::Compat;

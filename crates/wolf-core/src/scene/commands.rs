@@ -26,12 +26,16 @@ impl MapScene {
         }
         let row_idx = preset_row as usize;
         let read_preset = |field: usize| -> Result<i32, SceneError> {
-            Ok(world.databases.read_number(DatabaseAddress {
+            let raw = world.databases.read_number(DatabaseAddress {
                 kind: DatabaseKind::System,
                 type_id: 7,
                 row: row_idx,
                 field,
-            })?)
+            })?;
+            // Native `GamePro.exe` `0xa2a100..0xa2a173`: SysDB[7] preset map_id/x/y fields
+            // pass through variable resolution (`resolve_operand`), and x/y are always full
+            // tiles (`* 2`, ignoring `flags & 1`).
+            Ok(world.resolve_operand(raw, ctx)?)
         };
         let target_map = read_preset(0)?;
         let px = read_preset(1)?;
@@ -41,11 +45,10 @@ impl MapScene {
         } else {
             target_map as u32
         };
-        let factor = 2 - (flags & 1);
         let req = MapTransferRequest {
             map_id,
-            x_half_tiles: px.saturating_mul(factor),
-            y_half_tiles: py.saturating_mul(factor),
+            x_half_tiles: px.saturating_mul(2),
+            y_half_tiles: py.saturating_mul(2),
             direction,
             transition: flags,
         };
@@ -54,6 +57,10 @@ impl MapScene {
             self.player.render_quarters = half_to_quarters(self.player.position, self.tile_px);
             self.player.step = None;
             self.player.jump = None;
+            self.player_trail.clear();
+            self.player_pixel_trail.clear();
+            self.pending_pixel_move = false;
+            self.last_player_step_dir = 0;
             if let Some(d) = direction {
                 self.player.direction = d;
             }
@@ -115,22 +122,40 @@ impl MapScene {
         let x_half_tiles = x.saturating_mul(factor);
         let y_half_tiles = y.saturating_mul(factor);
 
-        // NOTE: In WOLF opcode `130` (`A18560`), `-1` is the Player and `-2` is ThisEvent
-        // (opposite to `201`/`124` where `PLAYER_ACTOR_ID == -2` and `THIS_EVENT_ACTOR_ID == -1`).
-        let target_resolved = if raw_target < 0 {
-            raw_target
-        } else {
-            world.resolve_operand(raw_target, ctx)?
+        // Native `GamePro.exe` `0xa29eb1..0xa29f60`:
+        // - Literal `-1`: Player transfer using `args[3]` (`map_id`, or `-1` = current map).
+        // - Literal `-2`: ThisEvent relocation (`THIS_EVENT_ACTOR_ID == -1`) on current map.
+        // - Other (event ID, follower `-7..=-3`, or variable `>= 1_000_000`): resolve via
+        //   `resolve_operand`, using standard WOLF character IDs (`<= -1000` no-op, `-2` = Player
+        //   forced on current map, `-1` = ThisEvent, `-7..=-3` = follower, `>= 0` = map event).
+        let (is_player_transfer, force_current_map, mapped_actor_selector) = match raw_target {
+            -1 => (true, false, PLAYER_ACTOR_ID),
+            -2 => (false, true, THIS_EVENT_ACTOR_ID),
+            _ => {
+                let resolved = world.resolve_operand(raw_target, ctx)?;
+                if resolved <= -1000 {
+                    return Ok(None);
+                }
+                if resolved == PLAYER_ACTOR_ID {
+                    (true, true, PLAYER_ACTOR_ID)
+                } else {
+                    (false, true, resolved)
+                }
+            }
         };
-        if target_resolved == -1 {
-            let map_id = match cmd.args.get(3).copied() {
-                None | Some(-1) => self.map_id,
-                Some(raw_map) => {
-                    let resolved = world.resolve_operand(raw_map, ctx)?;
-                    if resolved < 0 {
-                        self.map_id
-                    } else {
-                        resolved as u32
+        if is_player_transfer {
+            let map_id = if force_current_map {
+                self.map_id
+            } else {
+                match cmd.args.get(3).copied() {
+                    None | Some(-1) => self.map_id,
+                    Some(raw_map) => {
+                        let resolved = world.resolve_operand(raw_map, ctx)?;
+                        if resolved < 0 {
+                            self.map_id
+                        } else {
+                            resolved as u32
+                        }
                     }
                 }
             };
@@ -158,12 +183,7 @@ impl MapScene {
             return Ok(Some(req));
         }
 
-        // Non-player actor relocation (`-2` = ThisEvent, `-3..=-7` = follower, `>= 0` = MapEvent)
-        let mapped_actor_selector = if target_resolved == -2 {
-            THIS_EVENT_ACTOR_ID
-        } else {
-            target_resolved
-        };
+        // Non-player actor relocation (`-1` = ThisEvent, `-3..=-7` = follower, `>= 0` = MapEvent)
         let tile_px = self.tile_px;
         if let Ok(actor_id) = self.resolve_actor_id(mapped_actor_selector, ctx)
             && let Some(actor) = self.actor_mut(actor_id)
@@ -500,15 +520,15 @@ impl MapScene {
     }
 
     /// Executes WOLF opcode `280` (`MapEffect` — deterministic screen shake per `GamePro.exe`
-    /// `0x4bd130`/`0x4a6dd0`).
+    /// `0xa3e400..0xa3e479` / `0xa0d190..0xa0d3b1`).
     ///
     /// Wire args: `[flags, duration?]`:
     /// - `power_nibble = flags & 0x0F` -> `amplitude = 1 << power_nibble.min(10)`
-    /// - `speed_nibble = (flags >> 4) & 0x0F` -> `speed = speed_nibble + 1`
+    /// - `speed_nibble = (flags >> 4) & 0x0F` -> `speed = 1 << speed_nibble.min(10)` (`pow(2.0, nibble)`)
     /// - `mode = (flags >> 8) & 0x0F`:
-    ///   - `0` = Horizontal shake (`remaining_ticks = duration + 1`)
-    ///   - `1` = Vertical shake (`vertical_remaining_ticks = duration + 1`)
-    ///   - `2` = Stop both horizontal and vertical shakes immediately (`0x4a6e80`)
+    ///   - `0` = Horizontal shake (`remaining_ticks = duration + 1`; `>= 100_000` is infinite)
+    ///   - `1` = Vertical shake (`vertical_remaining_ticks = duration + 1`; `>= 100_000` is infinite)
+    ///   - `2` = Stop both horizontal and vertical shakes immediately (`0xa0d228`)
     pub fn execute_map_effect_command(
         &mut self,
         cmd: &RawCommand,
@@ -533,7 +553,7 @@ impl MapScene {
         let speed_nibble = (flags >> 4) & 0x0F;
         let mode = (flags >> 8) & 0x0F;
         let amp = 1_i32 << power_nibble.min(10);
-        let speed = speed_nibble as i32 + 1;
+        let speed = 1_i32 << speed_nibble.min(10);
         let remaining = duration.saturating_add(1);
         match mode {
             0 => {
@@ -561,6 +581,33 @@ impl MapScene {
     }
 }
 
+fn remap_route_target_addr(arg: i32, target: i32) -> i32 {
+    if (1_100_000..1_200_000).contains(&arg) && (0..10_000).contains(&target) {
+        1_000_000_i32
+            .wrapping_add(target.wrapping_mul(10))
+            .wrapping_add(arg % 10)
+    } else if (9_190_000..=9_199_999).contains(&arg) {
+        // Native `GamePro.exe` `0xa102b5` / `0xa103e4` / `0xa10834`: bind "This Event"
+        // `ActorProp` (`9_190_000..=9_199_999`) to the route's target actor.
+        // Map event slots are strictly `0..8_000`; `>= 8_000` must not alias Player
+        // (`9_180_000`), Followers (`9_180_010..=9_180_059`), or ThisEvent (`9_190_000`).
+        let prop = arg % 10;
+        if (0..8_000).contains(&target) {
+            9_100_000_i32
+                .wrapping_add(target.wrapping_mul(10))
+                .wrapping_add(prop)
+        } else if target == PLAYER_ACTOR_ID {
+            9_180_000 + prop
+        } else if (-7..=-3).contains(&target) {
+            9_180_000 + (-(target + 2)).wrapping_mul(10) + prop
+        } else {
+            arg
+        }
+    } else {
+        arg
+    }
+}
+
 fn bind_route_commands(
     routes: &[RouteCommand],
     target: i32,
@@ -571,22 +618,15 @@ fn bind_route_commands(
     for command in &mut out {
         for (index, arg) in command.args.iter_mut().enumerate() {
             if index == 0 && matches!(command.opcode, 28 | 55) {
-                if (1_100_000..1_200_000).contains(arg) && target >= 0 {
-                    *arg = arg
-                        .wrapping_sub(100_000)
-                        .wrapping_add(target.wrapping_mul(10));
-                }
+                *arg = remap_route_target_addr(*arg, target);
                 continue;
             }
-            if (1_100_000..1_200_000).contains(arg) {
-                if target >= 0 {
-                    *arg = arg
-                        .wrapping_sub(100_000)
-                        .wrapping_add(target.wrapping_mul(10));
-                }
+            if (1_100_000..1_200_000).contains(arg) || (9_190_000..=9_199_999).contains(arg) {
+                *arg = remap_route_target_addr(*arg, target);
             } else if *arg >= 1_000_000
                 && !(1_000_000..1_100_000).contains(arg)
                 && !(2_000_000..3_000_000).contains(arg)
+                && !(9_100_000..=9_189_999).contains(arg)
                 && let Ok(v) = world.resolve_operand(*arg, ctx)
             {
                 *arg = v;

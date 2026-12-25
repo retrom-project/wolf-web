@@ -79,12 +79,16 @@ export function createDialogController(canvas, submitAnswer) {
       "outline:none",
     ].join(";");
 
+    const canCancel = spec?.canCancel !== false;
+    overlay.dataset.canCancel = canCancel ? "true" : "false";
+
     const actions = doc.createElement("div");
     actions.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:14px;";
 
     const cancelBtn = doc.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.textContent = "Cancel";
+    cancelBtn.disabled = !canCancel;
     cancelBtn.style.cssText = [
       "padding:7px 14px",
       "border-radius:6px",
@@ -111,6 +115,7 @@ export function createDialogController(canvas, submitAnswer) {
 
     const finish = accepted => {
       if (activeOverlay !== overlay) return;
+      if (!accepted && !canCancel) return;
       const id = activeId;
       let value = null;
       if (accepted) {
@@ -128,7 +133,11 @@ export function createDialogController(canvas, submitAnswer) {
     overlay.addEventListener("pointerdown", event => {
       if (event.target === overlay) {
         event.preventDefault();
-        finish(false);
+        if (canCancel) {
+          finish(false);
+        } else {
+          input.focus({preventScroll: true});
+        }
       }
     });
     input.addEventListener("keydown", event => {
@@ -139,12 +148,16 @@ export function createDialogController(canvas, submitAnswer) {
         if (!event.repeat) finish(true);
       } else if (event.key === "Escape") {
         event.preventDefault();
-        if (!event.repeat) finish(false);
+        if (canCancel && !event.repeat) finish(false);
       }
     });
     input.addEventListener("keyup", event => event.stopPropagation());
 
-    actions.append(cancelBtn, confirmBtn);
+    if (canCancel) {
+      actions.append(cancelBtn, confirmBtn);
+    } else {
+      actions.append(confirmBtn);
+    }
     panel.append(heading, input, actions);
     overlay.append(panel);
     host.append(overlay);

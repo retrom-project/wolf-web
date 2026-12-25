@@ -462,10 +462,12 @@ fn issues_99_101_sysdb_policy_db_compat_degradation_utf16_cp932_op140_op270_op29
             // op=122 write encoding 2 (CP932) then read encoding 2 (CP932)
             cmd(122, vec![3_000_000, 0x0600, 0, 2], 0, vec!["Save/jp.txt"]),
             cmd(122, vec![3_000_001, 0x0500, 0, 2], 0, vec!["Save/jp.txt"]),
-            // #99: SysDB writes via op=250, op=122, op=251, and row>=10000 all degrade cleanly in Compat
+            // Native `GamePro.exe` (`0x9eee1f`/`0xa350cf`/`0xa37855`): transient SysDB writes via
+            // op=250, op=122, and op=251 succeed in memory; op=252 on SysDB (`0xa38644`) and
+            // row>=10000 degrade cleanly to DB_COMPAT_DEGRADED in Compat (#99).
             cmd(250, vec![0, 0, 0, 0x0100, 123], 0, vec![]),
-            cmd(122, vec![1_300_000_000, 0x0000], 0, vec!["mutate_sysdb"]),
-            cmd(251, vec![0, 0, 0, 0x0100], 0, vec!["Save/sys.csv"]),
+            cmd(122, vec![1_300_000_000, 0x0000], 0, vec!["456"]),
+            cmd(252, vec![0, 0, 0, 0x0100, 1], 0, vec![]),
             cmd(250, vec![0, 10_000, 0, 0x0000, 42], 0, vec![]),
             // #101: op=140 negative duration degrades cleanly in Compat
             cmd(140, vec![0x0000, -10, 0], 0, vec![]),
@@ -1305,4 +1307,127 @@ fn p2_op123_pov_mode4_tracks_hold_duration_and_resets_on_release_or_disable() {
     vm.tick(&lib, &mut world, &pov_up, &mut VmSubsystems::default())
         .unwrap();
     assert_eq!(world.globals.number(5), 0);
+}
+
+#[test]
+fn unpaired_break_continue_are_clean_noops_and_notfound_queries_do_not_degrade_and_hazards_surface()
+{
+    use crate::vm::compat_degrade::{CompatDegradeRisk, classify_fault_risk};
+
+    // 1. Unpaired 171 / 176 outside any loop execute as clean PC+1 no-ops in BOTH Strict & Compat.
+    for mode in [ExecutionMode::Strict, ExecutionMode::Compat] {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("unpaired_171_176".into());
+        lib.register_program(
+            prog.clone(),
+            "unpaired_171_176",
+            vec![
+                cmd(171, vec![], 0, vec![]),
+                cmd(121, vec![2_000_000, 11, 0, 0], 0, vec![]),
+                cmd(176, vec![], 0, vec![]),
+                cmd(121, vec![2_000_001, 22, 0, 0], 0, vec![]),
+            ],
+        );
+        let mut vm = Vm::new(VmConfig {
+            execution_mode: mode,
+            ..VmConfig::default()
+        });
+        let mut world = WorldState::new();
+        world.execution_mode = mode;
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        let report = vm
+            .tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
+            .unwrap();
+        assert_eq!((world.globals.number(0), world.globals.number(1)), (11, 22));
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "STRUCTURAL_BLOCK_ERROR"),
+            "unpaired 171/176 must never emit STRUCTURAL_BLOCK_ERROR: {:?}",
+            report.diagnostics
+        );
+    }
+
+    // 2. `<<GET_FILENAME_FROM_PICTURE>>` and `<<GET_TILE_FILENAME>>` returning `<<NotFound>>`
+    //    must NOT emit `OP122_QUERY_DEGRADED`, while `op=255` invalid dst in Compat emits
+    //    `XY_255_INVALID_DST`.
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Named("queries_and_xy_dst".into());
+    lib.register_program(
+        prog.clone(),
+        "queries_and_xy_dst",
+        vec![
+            cmd(
+                122,
+                vec![3_000_000, 0x40200],
+                0,
+                vec!["<<GET_FILENAME_FROM_PICTURE>>90100"],
+            ),
+            cmd(
+                122,
+                vec![3_000_001, 0x40200],
+                0,
+                vec!["<<GET_TILE_FILENAME>>99"],
+            ),
+            // op=255 read to cself[0] (`1_600_000`) outside any common event -> XY_255_INVALID_DST
+            cmd(255, vec![0, 0, 0, 0x11000, 1_600_000], 0, vec!["", "grid"]),
+        ],
+    );
+    let mut vm = Vm::new(VmConfig {
+        execution_mode: ExecutionMode::Compat,
+        ..VmConfig::default()
+    });
+    let mut world = WorldState::new();
+    world.execution_mode = ExecutionMode::Compat;
+    let mut pics = PictureManager::new(320, 240).unwrap();
+    let mut scene = minimal_scene(&world);
+    vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+        .unwrap();
+    let report = vm
+        .tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems {
+                scene: Some(&mut scene),
+                pictures: Some(&mut pics),
+                ..VmSubsystems::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(0), "<<NotFound>>");
+    assert_eq!(world.globals.string(1), "<<NotFound>>");
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "OP122_QUERY_DEGRADED"),
+        "<<NotFound>> from picture/tile introspection must not emit OP122_QUERY_DEGRADED: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "XY_255_INVALID_DST"),
+        "compat op=255 invalid destination must emit XY_255_INVALID_DST: {:?}",
+        report.diagnostics
+    );
+
+    // 3. M9: `UNSUPPORTED_ROUTE_OPCODE` & `UNSUPPORTED_PARTY_MODE` are `LogicHazard`.
+    assert_eq!(
+        classify_fault_risk("UNSUPPORTED_ROUTE_OPCODE"),
+        CompatDegradeRisk::LogicHazard
+    );
+    assert_eq!(
+        classify_fault_risk("UNSUPPORTED_PARTY_MODE"),
+        CompatDegradeRisk::LogicHazard
+    );
 }

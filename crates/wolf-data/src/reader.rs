@@ -66,7 +66,7 @@ impl Default for Limits {
 pub struct ParseOptions {
     pub limits: Limits,
     pub encoding: TextEncoding,
-    /// Optional project-wide dominant legacy Chinese codepage (`Gbk` or `Big5`) used by
+    /// Optional project-wide dominant legacy CJK codepage (`Cp932`, `Gbk`, or `Big5`) used by
     /// `harmonize_legacy_cjk_with_hint` under `TextEncoding::Auto` so single-string maps and
     /// schema files stay byte-consistent with the rest of the project.
     #[serde(default)]
@@ -92,7 +92,7 @@ impl ParseOptions {
 
     pub fn with_cjk_hint(mut self, cjk_hint: Option<TextEncoding>) -> Self {
         self.cjk_hint = match cjk_hint {
-            Some(enc @ (TextEncoding::Gbk | TextEncoding::Big5)) => Some(enc),
+            Some(enc @ (TextEncoding::Cp932 | TextEncoding::Gbk | TextEncoding::Big5)) => Some(enc),
             _ => None,
         };
         self

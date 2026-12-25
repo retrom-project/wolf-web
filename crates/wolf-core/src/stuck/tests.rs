@@ -1163,8 +1163,8 @@ fn p3_compat_logic_hazard_surfaces_in_stuck_recent_events_while_cosmetic_and_ass
             prog.clone(),
             "compat_cosmetic_and_asset",
             vec![
-                // Cosmetic: optional external op=1000 submode=4
-                cmd(1000, vec![4], 0, vec![]),
+                // Cosmetic: optional external op=1000 submode=6 (desktop exe restart)
+                cmd(1000, vec![6], 0, vec![]),
                 // Cosmetic: invalid picture args
                 cmd(150, vec![0], 0, vec![]),
                 // AssetMissing: op=160 mask referencing nonexistent file

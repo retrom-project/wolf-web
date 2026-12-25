@@ -491,7 +491,8 @@ fn wave13_route_59_61_62_pathfinding_and_absolute_jump() {
         "Route 59 must ignore blocking NPC and reach tile (4,1)"
     );
 
-    // 2. Route 61 uses 8-way diagonal A* even though cfg[1]=cfg[2]=4!
+    // 2. Route 61 respects cfg[2]=4 (cardinal movement, NOT forced diagonal per GamePro.exe
+    //    `0xa00cc0`) while expanding the A* budget by +15_000 nodes; explicit 8-way helper still works.
     let diag_path = scene
         .find_path_with_options(3, [0, 6], [2, 5], false, true, false, true)
         .expect("8-way diagonal path should succeed");
@@ -507,13 +508,13 @@ fn wave13_route_59_61_62_pathfinding_and_absolute_jump() {
     scene
         .execute_route_command(&route_61, &mut world, VarContext::default())
         .unwrap();
-    // First step from (0,3) toward (2,5) must be diagonal DR -> tile (1,4) = half [2,8]!
-    assert_eq!(
-        scene.events[&3].actor.position,
-        [2, 8],
-        "Route 61 first step must move diagonally to half-tile [2, 8]"
+    // On a 4-dir map (cfg[1]=cfg[2]=4), Route 61 first step from (0,3) is strictly cardinal.
+    let first_pos = scene.events[&3].actor.position;
+    assert!(
+        first_pos == [2, 6] || first_pos == [0, 8],
+        "Route 61 on 4-dir map must take a cardinal step, got {first_pos:?}"
     );
-    for _ in 0..40 {
+    for _ in 0..80 {
         scene
             .tick_with_options(
                 &mut world,

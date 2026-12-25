@@ -512,9 +512,14 @@ fn wolf35_op122_0x40000_strip_codes_op256_257_xy_array_and_compat_dst_zero() {
     assert_eq!(world.globals.string(0), "Hello World!");
 
     // #42: `op=256` CSV import/export into XY array + `\xy[]` expansion + `op=257` X-row sort
+    // Native `GamePro.exe` (`0xa9dbe0` / `0xaa66a0`): line 0 is header `"Array Data,\r\n"`,
+    // export prefixes UTF-8 BOM and appends trailing `,` to every column cell.
     let mut store = InMemorySaveStore::default();
     store
-        .write_named("scores.csv", b"30,3\r\n10,1\r\n20,2\r\n")
+        .write_named(
+            "scores.csv",
+            b"\xEF\xBB\xBFArray Data,\r\n30,3,\r\n10,1,\r\n20,2,\r\n",
+        )
         .unwrap();
     // op=256: `[key=5, start_x=0, unused=0, flags=0x0000 (import), max_rows=3]`, path="scores.csv"
     world
@@ -551,7 +556,7 @@ fn wolf35_op122_0x40000_strip_codes_op256_257_xy_array_and_compat_dst_zero() {
         .unwrap();
     assert_eq!(
         store.read_named("sorted.csv").unwrap().as_deref(),
-        Some(b"10,1\r\n20,2\r\n30,3".as_slice())
+        Some(b"\xEF\xBB\xBFArray Data,\r\n10,1,\r\n20,2,\r\n30,3,\r\n".as_slice())
     );
 
     // #32: Compat mode degrades `InvalidAddress(0)` cleanly in `op=122`
@@ -574,6 +579,9 @@ impl AssetHost for MockMediaHost {
     }
     fn exists(&self, path: &str) -> bool {
         self.files.contains_key(path)
+    }
+    fn list_paths(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
     }
     fn image_dimensions(&mut self, path: &str) -> Result<[u32; 2], HostError> {
         let b = self.read_bytes(path)?;
@@ -920,4 +928,530 @@ fn owh_op122_empty_file_read_returns_no_file_and_write_is_noop() {
         )
         .unwrap();
     assert_eq!(world.globals.string(1), "0");
+}
+
+#[test]
+fn op256_native_csv_quoting_vfs_fallback_and_in_place_merge() {
+    let mut world = WorldState::new();
+    let ctx = VarContext::default();
+    let mut store = InMemorySaveStore::default();
+    let mut host = MockMediaHost {
+        files: BTreeMap::new(),
+    };
+
+    // 1. Pre-populate string-keyed XY array `"grid"` cell (0, 5) = 999 to verify in-place merge
+    world
+        .execute_xy_array_255(
+            &raw_cmd(255, vec![0, 0, 5, 0x10000, 999], vec!["", "grid"]),
+            ctx,
+        )
+        .unwrap();
+
+    // 2. VFS fallback (strips `Data/` prefix) with RFC4180 quotes, tab delimiter, trailing comma,
+    //    escaped `""`, negative int, and no trailing newline on final row.
+    host.files.insert(
+        "csv/stage.csv".to_owned(),
+        b"HeaderIgnored,ColB\r\n\"42\"\t-7,\r\n\"100\",,\"25\"".to_vec(),
+    );
+    world
+        .execute_xy_array_csv_256(
+            &raw_cmd(
+                256,
+                vec![0, 0, 0, 0x10000, 5],
+                vec!["Data/csv/stage.csv", "grid"],
+            ),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+        )
+        .unwrap();
+    assert_eq!(
+        world
+            .expand_text(
+                "\\xyN[grid:0:0],\\xyN[grid:0:1],\\xyN[grid:0:2],\\xyN[grid:0:5],\\xyN[grid:1:0],\\xyN[grid:1:1],\\xyN[grid:1:2]",
+                ctx,
+            )
+            .unwrap(),
+        "42,-7,0,999,100,0,25",
+        "in-place CSV import must preserve untouched cell (0,5) and avoid phantom trailing columns"
+    );
+
+    // 3. Export rectangular grid starting at x=0 with max_rows=10 (clamped to x_len=2, global max_y=6)
+    world
+        .execute_xy_array_csv_256(
+            &raw_cmd(
+                256,
+                vec![0, 0, 0, 0x11000, 10],
+                vec!["Save/grid_out.csv", "grid"],
+            ),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_named("Save/grid_out.csv").unwrap().as_deref(),
+        Some(b"\xEF\xBB\xBFArray Data,\r\n42,-7,0,0,0,999,\r\n100,0,25,0,0,0,\r\n".as_slice())
+    );
+
+    // 4. SaveStore takes precedence over VFS when the same path exists in both
+    store
+        .write_named("Data/csv/stage.csv", b"OverrideHeader,\r\n777,888,\r\n")
+        .unwrap();
+    world
+        .execute_xy_array_csv_256(
+            &raw_cmd(
+                256,
+                vec![0, 0, 0, 0x10000, 1],
+                vec!["Data/csv/stage.csv", "grid"],
+            ),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+        )
+        .unwrap();
+    assert_eq!(
+        world
+            .expand_text("\\xyN[grid:0:0],\\xyN[grid:0:1]", ctx)
+            .unwrap(),
+        "777,888"
+    );
+}
+
+#[test]
+fn op256_legacy_encodings_reserved_s_suffix_and_bounds() {
+    let mut world = WorldState::new();
+    let ctx = VarContext::default();
+    let mut store = InMemorySaveStore::default();
+
+    // 1. Legacy CP932, GBK, Big5, and UTF-16LE BOM CSV headers decode cleanly without corruption
+    let mut cp932_csv = wolf_data::encode_cp932("配列データ,\r\n");
+    cp932_csv.extend_from_slice(b"11,22,\r\n");
+    store.write_named("Save/cp932.csv", &cp932_csv).unwrap();
+    world
+        .execute_xy_array_csv_256(
+            &raw_cmd(256, vec![10, 0, 0, 0, 2], vec!["Save/cp932.csv"]),
+            ctx,
+            Some(&mut store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.expand_text("\\xy[10:0:0],\\xy[10:0:1]", ctx).unwrap(),
+        "11,22"
+    );
+
+    // GBK header bytes (`数组数据` in GBK: CA FD D7 E9 CA FD BE DD) + data row
+    let mut gbk_csv = vec![0xCA, 0xFD, 0xD7, 0xE9, 0xCA, 0xFD, 0xBE, 0xDD];
+    gbk_csv.extend_from_slice(b",\r\n33,44,\r\n");
+    store.write_named("Save/gbk.csv", &gbk_csv).unwrap();
+    world.text_encoding = TextEncoding::Gbk;
+    world
+        .execute_xy_array_csv_256(
+            &raw_cmd(256, vec![11, 0, 0, 0, 2], vec!["Save/gbk.csv"]),
+            ctx,
+            Some(&mut store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.expand_text("\\xy[11:0:0],\\xy[11:0:1]", ctx).unwrap(),
+        "33,44"
+    );
+
+    // Big5 header bytes (`資料` in Big5: B8 EA AE C6) + data row
+    let mut big5_csv = vec![0xB8, 0xEA, 0xAE, 0xC6];
+    big5_csv.extend_from_slice(b",\r\n55,66,\r\n");
+    store.write_named("Save/big5.csv", &big5_csv).unwrap();
+    world.text_encoding = TextEncoding::Big5;
+    world
+        .execute_xy_array_csv_256(
+            &raw_cmd(256, vec![12, 0, 0, 0, 2], vec!["Save/big5.csv"]),
+            ctx,
+            Some(&mut store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.expand_text("\\xy[12:0:0],\\xy[12:0:1]", ctx).unwrap(),
+        "55,66"
+    );
+
+    // UTF-16LE BOM CSV overrides explicit legacy encoding cleanly
+    let mut utf16_csv = vec![0xFF, 0xFE];
+    for cu in "Array Data,\r\n77,88,\r\n".encode_utf16() {
+        utf16_csv.extend_from_slice(&cu.to_le_bytes());
+    }
+    store.write_named("Save/utf16.csv", &utf16_csv).unwrap();
+    world
+        .execute_xy_array_csv_256(
+            &raw_cmd(256, vec![13, 0, 0, 0, 2], vec!["Save/utf16.csv"]),
+            ctx,
+            Some(&mut store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.expand_text("\\xy[13:0:0],\\xy[13:0:1]", ctx).unwrap(),
+        "77,88"
+    );
+    world.text_encoding = TextEncoding::Auto;
+
+    // 2. Native WOLF rejects reserved `"<S>"` suffix uniformly across op=255, op=256, op=257
+    let w255 = world
+        .execute_xy_array_255(
+            &raw_cmd(255, vec![0, 0, 0, 0x10000, 9], vec!["", "names<S>"]),
+            ctx,
+        )
+        .unwrap();
+    assert_eq!(
+        w255.warning.as_ref().map(|(c, _)| *c),
+        Some("XY_RESERVED_SUFFIX_S")
+    );
+    let w256 = world
+        .execute_xy_array_csv_256(
+            &raw_cmd(
+                256,
+                vec![0, 0, 0, 0x10000, 2],
+                vec!["Save/cp932.csv", "names<S>"],
+            ),
+            ctx,
+            Some(&mut store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        w256.warning.as_ref().map(|(c, _)| *c),
+        Some("XY_RESERVED_SUFFIX_S")
+    );
+    let w257 = world
+        .execute_xy_array_row_op_257(
+            &raw_cmd(257, vec![0, 0, 0, 0x10000, 1], vec!["", "names<S>"]),
+            ctx,
+        )
+        .unwrap();
+    assert_eq!(
+        w257.warning.as_ref().map(|(c, _)| *c),
+        Some("XY_RESERVED_SUFFIX_S")
+    );
+    assert!(!world.xy_arrays_str.contains_key("names<S>"));
+
+    // 3. Unsupported `op=256` mode > 1 and protected write paths return errors
+    let bad_mode = world.execute_xy_array_csv_256(
+        &raw_cmd(256, vec![10, 0, 0, 0x2000, 2], vec!["Save/x.csv"]),
+        ctx,
+        Some(&mut store),
+        None,
+    );
+    assert!(matches!(
+        bad_mode,
+        Err(WorldError::InvalidCommand { opcode: 256, .. })
+    ));
+
+    let protected = world.execute_xy_array_csv_256(
+        &raw_cmd(
+            256,
+            vec![10, 0, 0, 0x1000, 2],
+            vec!["Data/BasicData/Game.dat"],
+        ),
+        ctx,
+        Some(&mut store),
+        None,
+    );
+    assert!(matches!(protected, Err(WorldError::ProtectedPath(_))));
+
+    // 4. Export starting past x_len writes only BOM + header line
+    world
+        .execute_xy_array_csv_256(
+            &raw_cmd(
+                256,
+                vec![10, 50, 0, 0x1000, 5],
+                vec!["Save/empty_range.csv"],
+            ),
+            ctx,
+            Some(&mut store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_named("Save/empty_range.csv").unwrap().as_deref(),
+        Some(b"\xEF\xBB\xBFArray Data,\r\n".as_slice())
+    );
+}
+
+#[test]
+fn op122_trailing_slash_file_read_returns_no_file_and_dir_exist_accepts_trailing_slash() {
+    let mut world = WorldState::new();
+    let ctx = VarContext::default();
+    let mut store = InMemorySaveStore::default();
+    let mut host = MockMediaHost {
+        files: BTreeMap::from([("Picture/Faces/hero.png".to_owned(), vec![1, 2, 3])]),
+    };
+
+    // Safe relative directory path with trailing slash in `op=122 0x500` (e.g. `"\sysS[52]\cself[8]"`
+    // expanding to `"Data/"` when `\cself[8]` is empty) returns `"<NoFile>"` cleanly without ProtectedPath.
+    world
+        .execute_string_command_with_context(
+            &raw_cmd(122, vec![3_000_000, 0x500], vec!["Data/"]),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+            SpecialQueryContext::default(),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(0), "<NoFile>");
+
+    world
+        .execute_string_command_with_context(
+            &raw_cmd(122, vec![3_000_000, 0x500], vec!["Data\\"]),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+            SpecialQueryContext::default(),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(0), "<NoFile>");
+
+    // Traversal / absolute trailing-slash paths MUST still be rejected with ProtectedPath!
+    assert!(matches!(
+        world.execute_string_command_with_context(
+            &raw_cmd(122, vec![3_000_000, 0x500], vec!["../escape/"]),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+            SpecialQueryContext::default(),
+        ),
+        Err(WorldError::ProtectedPath(_))
+    ));
+    assert!(matches!(
+        world.execute_string_command_with_context(
+            &raw_cmd(122, vec![3_000_000, 0x500], vec!["/abs/"]),
+            ctx,
+            Some(&mut store),
+            Some(&mut host),
+            SpecialQueryContext::default(),
+        ),
+        Err(WorldError::ProtectedPath(_))
+    ));
+
+    // `<<GET_DIRECTORY_EXIST>>` accepts trailing slashes (`Data/`, `Data/Picture/Faces/`, `Save/`)
+    // while continuing to reject leading slash / traversal.
+    for (query, expected) in [
+        ("<<GET_DIRECTORY_EXIST>>Data/", "1"),
+        ("<<GET_DIRECTORY_EXIST>>Data/Picture/Faces/", "1"),
+        ("<<GET_DIRECTORY_EXIST>>Save/", "1"),
+        ("<<GET_DIRECTORY_EXIST>>NoSuchDir/", "0"),
+        ("<<GET_DIRECTORY_EXIST>>../Data/", "0"),
+        ("<<GET_DIRECTORY_EXIST>>/Picture/", "0"),
+    ] {
+        world
+            .execute_string_command_with_context(
+                &raw_cmd(122, vec![3_000_001, 0x500], vec![query]),
+                ctx,
+                Some(&mut store),
+                Some(&mut host),
+                SpecialQueryContext::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            world.globals.string(1),
+            expected,
+            "unexpected <<GET_DIRECTORY_EXIST>> result for {query:?}"
+        );
+    }
+}
+
+#[test]
+fn transient_sysdb_runtime_writes_op122_op250_op251_succeed_while_op252_stays_cdb_only() {
+    let mut world = WorldState::new();
+    let ctx = VarContext::default();
+    let sys_db = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: vec![DatabaseType {
+            span: Span::new(0, 0),
+            tag: 0,
+            extra: None,
+            fields: vec![1000, 2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![10],
+                strings: vec![ws("CharaChip/orig.png")],
+            }],
+        }],
+        terminator: 0xC4,
+    };
+    world
+        .databases
+        .load(DatabaseKind::System, &sys_db, None)
+        .unwrap();
+    world.databases.freeze_boot_static_baseline();
+
+    // 1. `Drago Noka`-style `op=122` string write to SysDB[0][0][1] (`1_300_000_001`) succeeds in memory
+    world
+        .execute_string_command(
+            &raw_cmd(122, vec![1_300_000_001, 0x000], vec!["CharaChip/dyn.png"]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world
+            .databases
+            .read_text(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 1,
+            })
+            .unwrap(),
+        "CharaChip/dyn.png"
+    );
+
+    // 2. `PEDESTAL Remake`-style `op=251` CSV import into SysDB (`flags = 0x0100`) succeeds in memory
+    let mut store = InMemorySaveStore::default();
+    store
+        .write_named(
+            "Save/sys_override.csv",
+            b"Id,Path\r\n42,CharaChip/csv.png\r\n",
+        )
+        .unwrap();
+    assert!(
+        world
+            .execute_database_csv_251(
+                &raw_cmd(251, vec![0, 0, 0, 0x0100], vec!["Save/sys_override.csv"]),
+                ctx,
+                None,
+                Some(&mut store),
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        world
+            .databases
+            .read_text(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 1,
+            })
+            .unwrap(),
+        "CharaChip/csv.png"
+    );
+
+    // 3. `op=250` reset (`row = -2`) restores SysDB back to clean initial `.dat` values
+    world
+        .execute_database_command(&raw_cmd(250, vec![0, -2, 0, 0x0100, 0], vec![]), ctx)
+        .unwrap();
+    assert_eq!(
+        world
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        10
+    );
+    assert_eq!(
+        world
+            .databases
+            .read_text(DatabaseAddress {
+                kind: DatabaseKind::System,
+                type_id: 0,
+                row: 0,
+                field: 1,
+            })
+            .unwrap(),
+        "CharaChip/orig.png"
+    );
+
+    // 4. `op=252` row ops remain strictly Mutable/CDB-only (`GamePro.exe` `0xa38644`)
+    assert!(matches!(
+        world.execute_database_row_op_252(&raw_cmd(252, vec![0, 0, 0, 0x0100, 1], vec![]), ctx),
+        Err(WorldError::ReadOnlyBank(DatabaseKind::System))
+    ));
+}
+
+#[test]
+fn get_directory_exist_recognizes_virtual_dirs_and_save_store_named_prefixes() {
+    use crate::host::{InMemorySaveStore, SaveStore};
+
+    let mut world = WorldState::new();
+    let mut store = InMemorySaveStore::new();
+    let ctx = VarContext::default();
+
+    // Absent directory returns "0".
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_000, 0x500],
+                vec!["<<GET_DIRECTORY_EXIST>>Save/shots"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(0), "0");
+
+    // Writing a file into `SaveStore` directly makes its parent directory exist even without mkdir.
+    store
+        .write_named("Save/photos/album/cap.png", b"png")
+        .unwrap();
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_001, 0x500],
+                vec!["<<GET_DIRECTORY_EXIST>>Save/photos"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_002, 0x500],
+                vec!["<<GET_DIRECTORY_EXIST>>Save/photos/album/"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(1), "1");
+    assert_eq!(world.globals.string(2), "1");
+
+    // Recording a virtual dir (e.g. `op=1000 sub=1`) makes it and its ancestors exist immediately.
+    world.record_virtual_dir("Save/shots/run1");
+    world
+        .execute_string_command(
+            &raw_cmd(
+                122,
+                vec![3_000_003, 0x500],
+                vec!["<<GET_DIRECTORY_EXIST>>Save/shots"],
+            ),
+            ctx,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert_eq!(world.globals.string(3), "1");
 }

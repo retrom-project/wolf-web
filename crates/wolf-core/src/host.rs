@@ -215,6 +215,31 @@ pub struct ActiveTextInput {
     pub can_cancel: bool,
 }
 
+/// Gamepad haptic vibration command emitted by WOLF Pro `op=1000` `sub=9` (`GamePro.exe 0xa41adc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HapticCommand {
+    /// `StartJoypadVibration`: `power` in `1..=1000`, `duration_ms` in `1..=60_000`.
+    Rumble { power: u16, duration_ms: u32 },
+    /// `StopJoypadVibration`: cancel any active gamepad vibration immediately.
+    Stop,
+}
+
+/// Explicit framebuffer encoding format for WOLF Pro `op=1000` screenshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProScreenshotFormat {
+    /// `op=1000 sub=0` (`GamePro.exe 0xa4029a`: `SaveDrawScreenToJPEG`, default quality `85`).
+    Jpeg { quality: u8 },
+    /// `op=1000 sub=4` (`GamePro.exe 0xa41276`: `SaveDrawScreenToPNG`).
+    Png,
+}
+
+/// Virtual `SaveStore` screenshot save request queued by WOLF Pro `op=1000` `sub=0` / `sub=4`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProScreenshotRequest {
+    pub path: String,
+    pub format: ProScreenshotFormat,
+}
+
 /// Platform-agnostic persistent save storage (virtual `Save/` directory / Retrom `GAME_SAVE`).
 pub trait SaveStore {
     /// Reads a numbered save slot (e.g., `SaveData01.sav`), returning `Ok(None)` if absent.

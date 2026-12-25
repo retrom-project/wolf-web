@@ -369,10 +369,17 @@ impl Vm {
         }
     }
 
-    /// `171`: Break loop.
+    /// `171`: Break loop (`GamePro.exe 0xa2cf50 -> 0xa2ce90`: clean PC+1 no-op when outside loop).
     fn exec_break_171(&mut self, frame: &StepFrame<'_>) {
-        let start_pc = frame.program.index.enclosing_loop[&frame.pc];
-        let exit_pc = frame.program.index.block_end[&start_pc] + 1;
+        let Some(&start_pc) = frame.program.index.enclosing_loop.get(&frame.pc) else {
+            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+            return;
+        };
+        let Some(&end_pc) = frame.program.index.block_end.get(&start_pc) else {
+            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+            return;
+        };
+        let exit_pc = end_pc + 1;
         if let Some(call_frame) = self.fibers[frame.fiber_idx].stack.last_mut() {
             if let Some(pos) = call_frame
                 .loops
@@ -385,10 +392,17 @@ impl Vm {
         }
     }
 
-    /// `176`: Continue loop (jump to matching `498` so iteration decrements properly).
+    /// `176`: Continue loop (jump to matching `498`; `GamePro.exe 0xa2cf60 -> 0xa2cdf0`: clean
+    /// PC+1 no-op when outside loop).
     fn exec_continue_176(&mut self, frame: &StepFrame<'_>) {
-        let start_pc = frame.program.index.enclosing_loop[&frame.pc];
-        let end_pc = frame.program.index.block_end[&start_pc];
+        let Some(&start_pc) = frame.program.index.enclosing_loop.get(&frame.pc) else {
+            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+            return;
+        };
+        let Some(&end_pc) = frame.program.index.block_end.get(&start_pc) else {
+            self.set_frame_pc(frame.fiber_idx, frame.pc + 1);
+            return;
+        };
         self.set_frame_pc(frame.fiber_idx, end_pc);
     }
 

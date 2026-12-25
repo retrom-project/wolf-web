@@ -233,6 +233,8 @@ impl WorldState {
             return Ok(true);
         }
         // --- WOLF 3.5+ Picture / Tileset introspection (#36, #39) ---
+        // Returning `"<<NotFound>>"` when a picture/tile slot is empty is normal native API
+        // behavior (scripts explicitly test `== "<<NotFound>>"`), never a degraded warning.
         if let Some(rest) = query.strip_prefix("<<GET_FILENAME_FROM_PICTURE>>") {
             let pic_id = WolfInteger::parse_native_integer(rest.trim()).unwrap_or(-1);
             let result = query_ctx
@@ -240,7 +242,6 @@ impl WorldState {
                 .and_then(|p| p.picture_filename_for_query(pic_id))
                 .unwrap_or("<<NotFound>>")
                 .to_owned();
-            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }
@@ -257,7 +258,6 @@ impl WorldState {
                 })
                 .unwrap_or("<<NotFound>>")
                 .to_owned();
-            self.maybe_record_122_degraded_diag(query, &result, true);
             self.write_122_destination(dst_raw, result, ctx)?;
             return Ok(true);
         }

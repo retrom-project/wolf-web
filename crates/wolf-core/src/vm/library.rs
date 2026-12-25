@@ -116,17 +116,11 @@ impl ProgramIndex {
                     }
                 }
                 171 | 176 => {
+                    // Native `GamePro.exe` (`0x9eb0e1`/`0x9eb2c5`, runtime `0xa2ce90`/`0xa2cdf0`):
+                    // unpaired `171` (BreakLoop) / `176` (ContinueLoop) outside any loop are left
+                    // raw and execute as a clean PC+1 no-op rather than a structural fault.
                     if let Some(enclosing) = stack.iter().rev().find(|b| b.is_loop) {
                         index.enclosing_loop.insert(pc, enclosing.start);
-                    } else {
-                        index.structural_errors.insert(
-                            pc,
-                            if cmd.opcode == 171 {
-                                "break (171) outside loop".to_owned()
-                            } else {
-                                "continue (176) outside loop".to_owned()
-                            },
-                        );
                     }
                 }
                 212 => {

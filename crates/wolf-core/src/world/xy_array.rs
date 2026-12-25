@@ -343,16 +343,32 @@ impl WorldState {
                 Err(ArithmeticError::MissingCommonContext(_))
                     if self.execution_mode == ExecutionMode::Compat =>
                 {
-                    Ok(DbCommandOutcome::default())
+                    Ok(DbCommandOutcome {
+                        actor_write: None,
+                        warning: Some((
+                            "XY_255_INVALID_DST",
+                            format!(
+                                "255 XY read destination {dst_raw} has no active common-event context; ignored in compat mode"
+                            ),
+                        )),
+                    })
                 }
                 Err(_) => {
                     let dst = match decode_numeric_address(dst_raw, ctx.common_event) {
                         Ok(addr) => addr,
                         Err(
-                            ArithmeticError::MissingCommonContext(_)
-                            | ArithmeticError::InvalidAddress(_),
+                            err @ (ArithmeticError::MissingCommonContext(_)
+                            | ArithmeticError::InvalidAddress(_)),
                         ) if self.execution_mode == ExecutionMode::Compat => {
-                            return Ok(DbCommandOutcome::default());
+                            return Ok(DbCommandOutcome {
+                                actor_write: None,
+                                warning: Some((
+                                    "XY_255_INVALID_DST",
+                                    format!(
+                                        "255 XY read destination {dst_raw} invalid ({err}); ignored in compat mode"
+                                    ),
+                                )),
+                            });
                         }
                         Err(err) => return Err(err.into()),
                     };

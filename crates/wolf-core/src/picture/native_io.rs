@@ -579,6 +579,11 @@ impl PictureManager {
         }
     }
 
+    /// Restores active screen tone & flash state from a PC native WOLF `.sav` Section 3 entry.
+    pub(crate) fn set_native_screen_tone(&mut self, tone: super::ScreenToneFlash) {
+        self.screen = tone;
+    }
+
     /// Restores persisted Section 6 ScreenMask replay operations (`sver >= 147`).
     pub(crate) fn restore_native_screen_mask_ops(
         &mut self,

@@ -270,6 +270,18 @@ fn assert_redecoded_matches(
         "{tag} {entry_name}"
     );
     assert_eq!(
+        redecoded.map.tile_flags, decoded.map.tile_flags,
+        "{tag} tile_flags {entry_name}"
+    );
+    assert_eq!(
+        redecoded.media.screen_tone, decoded.media.screen_tone,
+        "{tag} screen_tone {entry_name}"
+    );
+    assert_eq!(
+        redecoded.media.key_assigns, decoded.media.key_assigns,
+        "{tag} key_assigns {entry_name}"
+    );
+    assert_eq!(
         redecoded.hero.hero.half_pos, decoded.hero.hero.half_pos,
         "{tag} {entry_name}"
     );

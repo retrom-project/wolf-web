@@ -2,6 +2,11 @@
 //! sections (Sections 1..=8), verified against `GamePro.exe` serialization routines.
 
 use super::reader::NativeSavPath;
+use crate::picture::ScreenToneFlash;
+
+/// Standard WOLF RPG Editor default key-assign words (`Sec 3 sver >= 101`, 6 × `i32`):
+/// Decide (`144`, Pad A `16`), Cancel (`145`, Pad B `32`), Sub (`146`, Pad C `64`).
+pub const DEFAULT_NATIVE_KEY_ASSIGNS: [i32; 6] = [144, 16, 145, 32, 146, 64];
 
 /// One step inside a serialized native `CMoveRoute` (`0x574db0` / `0x575150`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +167,9 @@ pub struct NativeMapState {
     pub tiles: Option<Vec<i32>>,
     pub base_tile: NativeSavPath,
     pub autotiles: Vec<NativeSavPath>,
+    /// Per-tile passability & overhead priority bitflags (`TileSet.flags`, `Map+0x9ea4`,
+    /// serialized as `i32` for `sver >= 100` or `u8` for `sver < 100`).
+    pub tile_flags: Vec<i32>,
     pub events: Vec<NativeChara>,
     /// Optional steady-state scene zoom `[center_x, center_y, percent]` (`sver >= 114`).
     pub zoom: Option<([i32; 2], i32)>,
@@ -179,11 +187,27 @@ pub struct NativeAudioTrack {
     pub loop_start_ms: i32,
 }
 
-/// Decoded Section 3 media state (active BGM and BGS channels).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// Decoded Section 3 media, screen tone/flash, and key-assignment state.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSystemMedia {
     pub bgm: Option<NativeAudioTrack>,
     pub bgs: Vec<NativeAudioTrack>,
+    /// Section 3 32-byte screen tone & flash block (`Game.exe` `0x8f4..0x914`, `0x4b0398..0x4b057d`).
+    pub screen_tone: ScreenToneFlash,
+    /// Section 3 `sver >= 101` 24-byte key-assignment table (`6 × i32`, default
+    /// [`DEFAULT_NATIVE_KEY_ASSIGNS`]).
+    pub key_assigns: [i32; 6],
+}
+
+impl Default for NativeSystemMedia {
+    fn default() -> Self {
+        Self {
+            bgm: None,
+            bgs: Vec::new(),
+            screen_tone: ScreenToneFlash::default(),
+            key_assigns: DEFAULT_NATIVE_KEY_ASSIGNS,
+        }
+    }
 }
 
 /// Decoded Section 5 hero, party followers, and caterpillar trail history.

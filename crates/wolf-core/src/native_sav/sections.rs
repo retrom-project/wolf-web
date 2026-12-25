@@ -9,10 +9,11 @@ use wolf_data::{Database, DatabaseRow, DatabaseType, Span};
 use super::reader::SavReader;
 use super::sections_chara::read_chara;
 use super::types::{
-    NativeAudioTrack, NativeHeroState, NativeMapState, NativeReplayEntry, NativeReplayStream,
-    NativeSystemMedia, NativeZoomTween,
+    DEFAULT_NATIVE_KEY_ASSIGNS, NativeAudioTrack, NativeHeroState, NativeMapState,
+    NativeReplayEntry, NativeReplayStream, NativeSystemMedia, NativeZoomTween,
 };
 use super::{CDB_MARKER, CDB_TYPE_SEPARATOR};
+use crate::picture::ScreenToneFlash;
 use crate::world::WorldState;
 
 /// Hard cap on decoded map tiles (`layers * width * height`) to bound untrusted save imports.
@@ -92,6 +93,26 @@ pub(super) fn read_sec1_xy_arrays(
     Some(())
 }
 
+fn read_sec2_tile_flags(r: &mut SavReader<'_>, sver: u16) -> Option<Vec<i32>> {
+    let n_tags = r.count_i32()?;
+    if n_tags > MAX_SAV_TILES {
+        return None;
+    }
+    let mut tile_flags = Vec::with_capacity(n_tags.min(4096));
+    if sver >= 100 {
+        let raw_flags = r.take(n_tags.checked_mul(4)?)?;
+        for &chunk in raw_flags.as_chunks::<4>().0 {
+            tile_flags.push(i32::from_le_bytes(chunk));
+        }
+    } else {
+        let raw_flags = r.take(n_tags)?;
+        for &b in raw_flags {
+            tile_flags.push(i32::from(b));
+        }
+    }
+    Some(tile_flags)
+}
+
 pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMapState> {
     let map_id = r.i32()?;
     let cam_x = r.i32()?;
@@ -132,9 +153,7 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMa
     for _ in 0..n_auto {
         autotiles.push(r.path_u32()?);
     }
-    let n_tags = r.count_i32()?;
-    let tag_stride = if sver >= 100 { 4usize } else { 1usize };
-    r.skip(n_tags.checked_mul(tag_stride)?)?;
+    let tile_flags = read_sec2_tile_flags(r, sver)?;
     let n_ev = r.count_i32()?;
     let mut events = Vec::with_capacity(n_ev.min(4096));
     for _ in 0..n_ev {
@@ -176,13 +195,19 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMa
         tiles,
         base_tile,
         autotiles,
+        tile_flags,
         events,
         zoom,
         zoom_tween,
     })
 }
 
-fn read_sec3_system_base(r: &mut SavReader<'_>, sver: u16, world: &mut WorldState) -> Option<()> {
+fn read_sec3_system_base(
+    r: &mut SavReader<'_>,
+    sver: u16,
+    world: &mut WorldState,
+    media: &mut NativeSystemMedia,
+) -> Option<()> {
     r.skip(2)?;
     world.systems.set_number(29, r.i32()?);
     r.skip(8)?;
@@ -196,7 +221,35 @@ fn read_sec3_system_base(r: &mut SavReader<'_>, sver: u16, world: &mut WorldStat
     for idx in [0, 1, 2, 3, 4, 17, 18, 19, 7] {
         world.systems.set_number(idx, r.i32()?);
     }
-    r.skip(18 + 2 + 2 + 6 + 2 + 2)?;
+    // 32-byte screen tone & flash block (`Game.exe` `0x8f4..0x914`, `0x4b0398..0x4b057d`).
+    let current_tone = [r.i16()?, r.i16()?, r.i16()?];
+    let target_tone = [r.i16()?, r.i16()?, r.i16()?];
+    let start_tone = [r.i16()?, r.i16()?, r.i16()?];
+    let raw_tone_rem = r.i16()?;
+    let raw_tone_dur = r.i16()?;
+    let flash_rgb = [r.i16()?, r.i16()?, r.i16()?];
+    let raw_flash_rem = r.i16()?;
+    let raw_flash_dur = r.i16()?;
+    let (tone_remaining, tone_duration) = if raw_tone_rem < 0 || raw_tone_dur <= 0 {
+        (-1, if raw_tone_dur > 0 { raw_tone_dur } else { 1 })
+    } else {
+        (raw_tone_rem, raw_tone_dur)
+    };
+    let (flash_remaining, flash_duration) = if raw_flash_rem <= 0 || raw_flash_dur <= 0 {
+        (0, 1)
+    } else {
+        (raw_flash_rem, raw_flash_dur)
+    };
+    media.screen_tone = ScreenToneFlash {
+        current_tone,
+        target_tone,
+        start_tone,
+        tone_remaining,
+        tone_duration,
+        flash_rgb,
+        flash_remaining,
+        flash_duration,
+    };
     world.systems.set_number(8, r.i32()?);
     for idx in [66, 67, 68, 61, 62, 63, 64, 65] {
         world.systems.set_number(idx, r.i32()?);
@@ -301,7 +354,14 @@ fn read_sec3_system_v100_to_v119(
         world.systems.set_number(59, r.i32()?);
         world.systems.set_number(60, r.i32()?);
     }
-    r.skip_if(sver >= 101, 24)?;
+    if sver >= 101 {
+        let keys = [r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?];
+        media.key_assigns = if keys == [0; 6] {
+            DEFAULT_NATIVE_KEY_ASSIGNS
+        } else {
+            keys
+        };
+    }
     if sver >= 102 {
         world.systems.set_number(37, i32::from(r.i16()?));
     }
@@ -414,7 +474,7 @@ pub(super) fn read_sec3_system(
     world: &mut WorldState,
 ) -> Option<NativeSystemMedia> {
     let mut media = NativeSystemMedia::default();
-    read_sec3_system_base(r, sver, world)?;
+    read_sec3_system_base(r, sver, world, &mut media)?;
     read_sec3_system_v100_to_v119(r, sver, world, &mut media)?;
     read_sec3_system_v120_to_v136(r, sver, world)?;
     read_sec3_system_v137_plus(r, sver, world)?;

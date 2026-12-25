@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use super::reader::NativeSavPath;
 use super::sections_chara::write_chara;
 use super::types::{
-    NativeHeroState, NativeMapState, NativeReplayEntry, NativeReplayStream, NativeSystemMedia,
-    NativeZoomTween,
+    DEFAULT_NATIVE_KEY_ASSIGNS, NativeHeroState, NativeMapState, NativeReplayEntry,
+    NativeReplayStream, NativeSystemMedia, NativeZoomTween,
 };
 use super::writer::SavWriter;
 use super::{CDB_MARKER, CDB_TYPE_SEPARATOR};
@@ -154,7 +154,18 @@ pub(super) fn write_sec2_map(
         let p = map.autotiles.get(i).unwrap_or(&empty_path);
         w.path_u32(p)?;
     }
-    w.i32(0); // n_tags
+    let n_tags = i32::try_from(map.tile_flags.len())
+        .map_err(|_| SaveError::CorruptSnapshot("map tile flag count exceeds i32::MAX".into()))?;
+    w.i32(n_tags);
+    if sver >= 100 {
+        for &flag in &map.tile_flags {
+            w.i32(flag);
+        }
+    } else {
+        for &flag in &map.tile_flags {
+            w.u8(flag as u8);
+        }
+    }
     let n_ev = i32::try_from(map.events.len())
         .map_err(|_| SaveError::CorruptSnapshot("map event count exceeds i32::MAX".into()))?;
     w.i32(n_ev);
@@ -266,7 +277,40 @@ pub(super) fn write_sec3_system(
     for idx in [0, 1, 2, 3, 4, 17, 18, 19, 7] {
         w.i32(sys(idx));
     }
-    w.zeros(32);
+    // 32-byte screen tone & flash block (`Game.exe` `0x8f4..0x914`, `0x4cc0ae..0x4cc146`):
+    // idle sentinel for `tone_remaining` (`+18`) and `flash_remaining` (`+28`) MUST be `-1`
+    // (never `0` with `duration == 0`, which causes `idiv 0` at `Game.exe 0x004CC11A`).
+    let st = media.screen_tone;
+    for v in st.current_tone {
+        w.i16(v);
+    }
+    for v in st.target_tone {
+        w.i16(v);
+    }
+    for v in st.start_tone {
+        w.i16(v);
+    }
+    if st.tone_remaining < 0 {
+        w.i16(-1);
+        w.i16(if st.tone_duration > 1 {
+            st.tone_duration
+        } else {
+            -1
+        });
+    } else {
+        w.i16(st.tone_remaining);
+        w.i16(st.tone_duration.max(1));
+    }
+    for v in st.flash_rgb {
+        w.i16(v);
+    }
+    if st.flash_remaining <= 0 {
+        w.i16(-1);
+        w.i16(-1);
+    } else {
+        w.i16(st.flash_remaining);
+        w.i16(st.flash_duration.max(1));
+    }
     w.i32(sys(8));
     for idx in [66, 67, 68, 61, 62, 63, 64, 65] {
         w.i32(sys(idx));
@@ -303,7 +347,14 @@ pub(super) fn write_sec3_system(
         w.i32(sys(60));
     }
     if sver >= 101 {
-        w.zeros(24);
+        let keys = if media.key_assigns == [0; 6] {
+            DEFAULT_NATIVE_KEY_ASSIGNS
+        } else {
+            media.key_assigns
+        };
+        for k in keys {
+            w.i32(k);
+        }
     }
     if sver >= 102 {
         w.i16(clamp_i16(sys(37)));

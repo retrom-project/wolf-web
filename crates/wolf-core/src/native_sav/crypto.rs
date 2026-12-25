@@ -152,7 +152,14 @@ pub fn decrypt_native_sav(raw: &[u8]) -> Option<(bool, Vec<u8>)> {
         return None;
     }
 
-    if (1..=199).contains(&mode) {
+    if mode == 0x00 {
+        // Native WOLF 2.x `Game.exe` (`0x41ce9e..0x41d0b5`): 1-byte additive checksum over
+        // decrypted payload bytes `[20..]` stored in `header[2]`.
+        let actual = payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        if actual != raw[2] {
+            return None;
+        }
+    } else if (1..=199).contains(&mode) {
         let expected = (u16::from(raw[4]) << 8) | u16::from(raw[7]);
         let xor_all = payload.iter().fold(0u8, |acc, &b| acc ^ b);
         let actual = compute_sav_checksum(xor_all, raw[9]);
@@ -290,6 +297,8 @@ pub fn encrypt_native_sav(
     header[8] = mode;
 
     if mode == 0x00 {
+        // Native WOLF 2.x `Game.exe` (`0x41ce9e..0x41d0b5`) validates `header[2] == sum(payload) & 0xFF`.
+        header[2] = payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
         let mut buf = Vec::with_capacity(20 + payload.len());
         buf.extend_from_slice(&header);
         buf.extend_from_slice(payload);

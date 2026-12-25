@@ -352,6 +352,9 @@ fn build_scene_from_native(
             }
         }
     }
+    if !decoded.map.tile_flags.is_empty() && decoded.map.tile_flags.len() == tileset.flags.len() {
+        tileset.flags.clone_from(&decoded.map.tile_flags);
+    }
 
     let hero_tile = decoded.hero_tile();
     let mut scene = MapScene::load(
@@ -519,6 +522,7 @@ fn build_pictures_from_native(
     } else if let Some((center, percent)) = decoded.map.zoom {
         pictures.set_native_scene_zoom(center, percent);
     }
+    pictures.set_native_screen_tone(decoded.media.screen_tone);
     pictures.restore_native_screen_mask_ops(
         &decoded.screen_mask_ops,
         ctx.text_encoding,

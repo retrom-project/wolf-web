@@ -210,7 +210,11 @@ fn encrypt_native_sav_all_modes_checksum_branches_and_tamper_rejection() {
             assert_eq!(is_utf8, mode != 0x00);
             assert_eq!(dec, payload, "payload mismatch mode={mode} s={s_byte}");
 
-            if mode >= 0x01 {
+            if mode == 0x00 {
+                let mut tampered_cksum = enc.clone();
+                tampered_cksum[2] ^= 0x01;
+                assert!(decrypt_native_sav(&tampered_cksum).is_none());
+            } else {
                 let mut tampered_cksum = enc.clone();
                 tampered_cksum[7] ^= 0x01;
                 assert!(decrypt_native_sav(&tampered_cksum).is_none());

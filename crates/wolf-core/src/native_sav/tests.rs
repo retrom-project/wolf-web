@@ -243,9 +243,10 @@ fn native_sav_modes_00_01_02_03_checksums_and_full_payload_decode() {
     let payload = build_synthetic_sver146_payload(20, "日本語テスト", 4242);
     let bank = DatabaseBank::default();
 
-    // Mode 0x00 (WOLF 2.x 3-seed MSVC LCG)
+    // Mode 0x00 (WOLF 2.x 3-seed MSVC LCG + 1-byte additive checksum in `header[2]`)
     let mut raw00 = vec![0u8; 20];
     raw00[0] = 5;
+    raw00[2] = payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
     raw00[3] = 9;
     raw00[6] = 0x55;
     raw00[8] = 0x00;
@@ -880,4 +881,231 @@ fn chara_hidden_flag_zeroed_active_self_vars_and_leading_neg1_tile_sentinel() {
     let dec_neg1_back = decode_native_sav(&raw_neg1, &DatabaseBank::default())
         .expect("leading -1 tile must not desync Sec 2 stream");
     assert!(dec_neg1_back.map.tiles.is_none());
+}
+
+#[test]
+fn native_pc_export_compiled_richtext_matches_real_game_exe_packets_and_roundtrips() {
+    use super::writer::compile_picture_text_bytes;
+    use wolf_data::TextEncoding;
+
+    // 1. Exact byte-for-byte match against real `魔界国 SaveData03.sav` (`Game.exe`) HUD packets!
+    assert_eq!(
+        compile_picture_text_bytes("\\font[1]\\f[26]509", false, TextEncoding::Gbk),
+        vec![
+            0x01, 0x04, 0x11, 0x0f, 0x01, 0x01, 0x05, 0x03, 0x0e, 0x28, 0x01, b'5', b'0', b'9'
+        ]
+    );
+    assert_eq!(
+        compile_picture_text_bytes("\\c[3]\\font[1]\\f[16]10", false, TextEncoding::Gbk),
+        vec![
+            0x01, 0x06, 0x02, 0x0e, 0x0e, 0x11, 0x01, 0x01, 0x04, 0x11, 0x0f, 0x01, 0x01, 0x05,
+            0x03, 0x0e, 0x1e, 0x01, b'1', b'0'
+        ]
+    );
+    assert_eq!(
+        compile_picture_text_bytes(
+            " \\ax[140]\n<R>\\ay[0]\\f[20]1317\\f[16] G",
+            false,
+            TextEncoding::Gbk
+        ),
+        vec![
+            0x20, 0x01, 0x05, 0x1d, 0x5e, 0x22, 0x01, 0x0a, 0x01, 0x02, 0x15, 0x01, 0x05, 0x1e,
+            0x5c, 0x16, 0x01, 0x01, 0x05, 0x03, 0x0e, 0x22, 0x01, b'1', b'3', b'1', b'7', 0x01,
+            0x05, 0x03, 0x0e, 0x1e, 0x01, b' ', b'G'
+        ]
+    );
+
+    // 2. Full tag coverage compile -> decode roundtrip with GBK (`Auto`) & UTF-8 text.
+    let full = concat!(
+        "<C>\\font[1]\\f[17]\\c[3]\\E\\-[3]HP 509 古代遗迹\\N\\sh+\\sh-\\A+\\A-",
+        "\\space[-5]\\mx[-10]\\my[12]\\ax[140]\\ay[-20]\\bx[5]\\f+[-2]",
+        "\\cE[2]\\wE[3]\\cS[1]\\cR[4]\\fR[8]\\i[7]\\iS[9]\\isize[120]\\sp[80]\\m[24]",
+        "<L><R>\\r[漢,かん]\\img[Picture/a.png]\\imgS[Picture/b.png]\\\\\\<\\>\\.\\!\\^"
+    );
+    for (is_utf8, enc) in [(true, TextEncoding::Utf8), (false, TextEncoding::Auto)] {
+        let compiled = compile_picture_text_bytes(full, is_utf8, enc);
+        assert!(
+            !compiled.windows(3).any(|w| w == b"\\c[" || w == b"\\f["),
+            "compiled bytes must not leak literal \\c[/\\f[ escapes"
+        );
+        let decoded = NativeSavPath {
+            raw: compiled,
+            is_utf8,
+        }
+        .decode_picture_text(if is_utf8 {
+            TextEncoding::Utf8
+        } else {
+            TextEncoding::Gbk
+        });
+        assert_eq!(decoded, full, "roundtrip mismatch is_utf8={is_utf8}");
+    }
+}
+
+#[test]
+fn native_pc_export_tile_flags_screen_tone_key_assigns_and_mode00_checksum() {
+    use super::import_tests::{TestAssets, setup_two_map_engine};
+    use crate::host::AssetHost;
+    use crate::picture::{NativePicCommon, NativeTextPicRestore, PictureManager, ScreenToneFlash};
+    use crate::render_scene::BlendMode;
+    use crate::rich_text::TextReveal;
+    use crate::vm::VmConfig;
+    use wolf_data::TextEncoding;
+
+    let mut assets = TestAssets::new();
+    let (mut engine, _) = setup_two_map_engine(&mut assets);
+    let ts_bytes = assets.read_bytes("BasicData/TileSetData.dat").unwrap();
+    let tilesets =
+        wolf_data::parse_tilesets(&ts_bytes, &wolf_data::ParseOptions::default()).unwrap();
+    let game_dat_bytes = assets.read_bytes("BasicData/Game.dat").unwrap();
+    let game_config =
+        wolf_data::parse_game(&game_dat_bytes, &wolf_data::ParseOptions::default()).unwrap();
+
+    // Give active Map 0 distinctive passability/priority flags (`0x0F`, `0x10`, `0x100`, `0x200`).
+    let sc = engine.scene.as_mut().unwrap();
+    sc.tileset.flags = vec![0, 0x0F, 0x10, 0x100, 0x200, 0x0F, 0, 0x10];
+
+    // Add a styled HUD text picture to verify exported `.sav` uses compiled `0x01` packets.
+    let mut pics = PictureManager::new(320, 240).unwrap();
+    let hud_text = "\\-[3]\\E\\c[4]\\f[25]古代遗迹";
+    let layout = crate::vm::picture_cmd::layout_picture_text(
+        hud_text,
+        16,
+        false,
+        &pics,
+        &engine.world,
+        Some(&mut assets),
+        None,
+    )
+    .unwrap();
+    let mut reveal = TextReveal::from_layout_styled_with_shadow(
+        &layout,
+        0,
+        &engine.world.text_color_palette(),
+        0,
+        1,
+    );
+    reveal.reveal_all();
+    pics.restore_native_text_picture(NativeTextPicRestore {
+        id: 5,
+        source_text: hud_text.into(),
+        reveal,
+        common: NativePicCommon {
+            anchor: 0,
+            blend: BlendMode::Normal,
+            pos: [16, 16],
+            opacity: 255,
+            scale: [100, 100],
+            rotation: 0,
+            color: [100, 100, 100],
+            map_relative: false,
+            masked: false,
+        },
+    });
+    // Start with default idle screen tone (`tone_remaining == -1`).
+    let mut snap = engine.create_snapshot();
+    snap.pictures = pics;
+
+    // 1. Export as WOLF 2.x `sver=128, mode=0x00, is_utf8=false, Auto` (exact `魔界国` target!).
+    let opts = NativeSavExportOptions {
+        save_version: 128,
+        encryption_mode: 0x00,
+        is_utf8: false,
+        text_encoding: TextEncoding::Auto,
+        ..NativeSavExportOptions::default()
+    };
+    let raw = export_snapshot_to_native_sav(&snap, &opts).unwrap();
+    let (is_utf8, plain) = decrypt_native_sav(&raw).expect("mode=0x00 checksum must verify");
+    assert!(!is_utf8);
+    assert_eq!(
+        raw[2],
+        plain.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)),
+        "header[2] must hold 1-byte additive payload checksum for Game.exe"
+    );
+    let mut bad_hdr2 = raw.clone();
+    bad_hdr2[2] ^= 0x01;
+    assert!(
+        decrypt_native_sav(&bad_hdr2).is_none(),
+        "corrupted mode=0x00 header[2] checksum must be rejected"
+    );
+
+    // Wire check: idle 32-byte tone block contains `-1i16, -1i16` at +18..+22 & +28..+32, and
+    // default key-assigns `[144, 16, 145, 32, 146, 64]` appear intact!
+    let idle_tone_needle = [
+        0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0,
+        0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+    ];
+    assert!(
+        plain
+            .windows(idle_tone_needle.len())
+            .any(|w| w == idle_tone_needle),
+        "Sec 3 idle 32B screen tone block must write -1 sentinels (never 0/0 idiv crash)"
+    );
+    let keys_needle: Vec<u8> = DEFAULT_NATIVE_KEY_ASSIGNS
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    assert!(
+        plain.windows(keys_needle.len()).any(|w| w == keys_needle),
+        "Sec 3 sver>=101 key-assign block must write default [144,16,145,32,146,64]"
+    );
+
+    let dec = decode_native_sav_with_encoding(&raw, &engine.world.databases, TextEncoding::Gbk)
+        .expect("decode exported sver=128 sav");
+    assert_eq!(
+        dec.map.tile_flags,
+        vec![0, 0x0F, 0x10, 0x100, 0x200, 0x0F, 0, 0x10]
+    );
+    assert_eq!(dec.media.key_assigns, DEFAULT_NATIVE_KEY_ASSIGNS);
+    assert_eq!(dec.media.screen_tone.tone_remaining, -1);
+    assert_eq!(dec.pictures.len(), 1);
+    assert!(
+        dec.pictures[0]
+            .content
+            .raw_bytes()
+            .starts_with(&[0x01, 0x03, 0x07, 0x7b]),
+        "exported DynamicText must be compiled into native 0x01 binary rich-text packets"
+    );
+    assert_eq!(
+        dec.pictures[0]
+            .content
+            .decode_picture_text(TextEncoding::Gbk),
+        hud_text
+    );
+
+    // 2. Active screen tone fade + flash + custom key assigns roundtrip cleanly!
+    let mut dec_custom = dec;
+    dec_custom.media.screen_tone = ScreenToneFlash {
+        current_tone: [-40, -20, 10],
+        target_tone: [-100, -50, 0],
+        start_tone: [0, 0, 20],
+        tone_remaining: 12,
+        tone_duration: 24,
+        flash_rgb: [255, 200, 128],
+        flash_remaining: 5,
+        flash_duration: 10,
+    };
+    dec_custom.media.key_assigns = [144, 32, 145, 16, 146, 64];
+    let raw_custom = encode_native_sav(&dec_custom, &opts).unwrap();
+    let dec_back =
+        decode_native_sav_with_encoding(&raw_custom, &engine.world.databases, TextEncoding::Gbk)
+            .unwrap();
+    assert_eq!(dec_back.media.screen_tone, dec_custom.media.screen_tone);
+    assert_eq!(dec_back.media.key_assigns, [144, 32, 145, 16, 146, 64]);
+
+    let ctx = NativeSavImportCtx {
+        game_identity: &engine.game_identity,
+        parse_opts: &wolf_data::ParseOptions::default(),
+        game_config: &game_config,
+        tilesets: &tilesets,
+        viewport: [320, 240],
+        base_screen_scale: 1,
+        boot_static_databases: &engine.world.databases,
+        vm_config: VmConfig::default(),
+        text_encoding: TextEncoding::Gbk,
+    };
+    let reimp = import_decoded_native_sav_to_snapshot(&dec_back, &ctx, &mut assets).unwrap();
+    assert_eq!(
+        reimp.pictures.export_native_screen_tone(),
+        dec_custom.media.screen_tone
+    );
 }

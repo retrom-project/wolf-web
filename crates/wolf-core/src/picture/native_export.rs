@@ -238,6 +238,7 @@ fn export_single_picture(
     id: i32,
     entry: &PictureEntry,
     encode_str: &dyn Fn(&str) -> Vec<u8>,
+    encode_pic_text: &dyn Fn(&str) -> Vec<u8>,
     is_utf8: bool,
 ) -> Option<NativePicture> {
     let meta = export_source_meta(entry)?;
@@ -272,6 +273,11 @@ fn export_single_picture(
         duration: entry.color_transition.duration,
         remaining: entry.color_transition.remaining,
     };
+    let content_raw = if meta.pic_type == 1 {
+        encode_pic_text(&meta.content_text)
+    } else {
+        encode_str(&meta.content_text)
+    };
 
     Some(NativePicture {
         id,
@@ -281,7 +287,7 @@ fn export_single_picture(
         pic_type: meta.pic_type,
         special_flag: meta.special_flag,
         content: NativeSavPath {
-            raw: encode_str(&meta.content_text),
+            raw: content_raw,
             is_utf8,
         },
         position: [entry.to.x, entry.to.y],
@@ -374,6 +380,11 @@ fn export_single_picture(
 }
 
 impl PictureManager {
+    /// Exports active screen tone & flash state for Section 3 native `.sav` serialization.
+    pub(crate) const fn export_native_screen_tone(&self) -> super::ScreenToneFlash {
+        self.screen
+    }
+
     /// Exports the active `scene_zoom` tween for Section 2 native `.sav` serialization.
     pub(crate) fn export_native_scene_zoom(&self) -> Option<NativeZoomTween> {
         if self.scene_zoom.is_neutral() {
@@ -451,6 +462,7 @@ impl PictureManager {
     pub(crate) fn export_native_pictures(
         &self,
         encode_str: &dyn Fn(&str) -> Vec<u8>,
+        encode_pic_text: &dyn Fn(&str) -> Vec<u8>,
         is_utf8: bool,
     ) -> Vec<NativePicture> {
         let mut out = Vec::with_capacity(self.pictures.len());
@@ -458,7 +470,9 @@ impl PictureManager {
             if entry.deleted() {
                 continue;
             }
-            if let Some(native) = export_single_picture(id, entry, encode_str, is_utf8) {
+            if let Some(native) =
+                export_single_picture(id, entry, encode_str, encode_pic_text, is_utf8)
+            {
                 out.push(native);
             }
         }

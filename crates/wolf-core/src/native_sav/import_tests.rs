@@ -129,6 +129,7 @@ fn push_sver128_chara(out: &mut Vec<u8>, c: &CharaSpec<'_>) {
 fn encrypt_mode00(payload: &[u8], is_utf8: bool) -> Vec<u8> {
     let mut raw = vec![0u8; 20];
     raw[0] = 5;
+    raw[2] = payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
     raw[3] = 9;
     raw[6] = if is_utf8 { 0x55 } else { 0x00 };
     raw[8] = 0x00;

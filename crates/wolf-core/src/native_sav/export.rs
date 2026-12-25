@@ -17,10 +17,10 @@ use super::export_sections::{
 use super::reader::NativeSavPath;
 use super::sections_pic::write_sec6_pictures;
 use super::types::{
-    NativeAudioTrack, NativeChara, NativeHeroState, NativeMapState, NativeMoveRoute,
-    NativeReplayStream, NativeRouteCommand, NativeSystemMedia, NativeZoomTween,
+    DEFAULT_NATIVE_KEY_ASSIGNS, NativeAudioTrack, NativeChara, NativeHeroState, NativeMapState,
+    NativeMoveRoute, NativeReplayStream, NativeRouteCommand, NativeSystemMedia, NativeZoomTween,
 };
-use super::writer::{SavWriter, encode_text_bytes};
+use super::writer::{SavWriter, compile_picture_text_bytes, encode_text_bytes};
 use super::{DecodedNativeSav, SAV_MARKER};
 use crate::audio::AudioController;
 use crate::render_scene::BlendMode;
@@ -265,7 +265,12 @@ fn export_audio_media(
             bgs.push(track);
         }
     }
-    NativeSystemMedia { bgm, bgs }
+    NativeSystemMedia {
+        bgm,
+        bgs,
+        screen_tone: crate::picture::ScreenToneFlash::default(),
+        key_assigns: DEFAULT_NATIVE_KEY_ASSIGNS,
+    }
 }
 
 fn export_scene_and_hero(
@@ -285,6 +290,7 @@ fn export_scene_and_hero(
                 tiles: None,
                 base_tile: NativeSavPath::default(),
                 autotiles: Vec::new(),
+                tile_flags: Vec::new(),
                 events: Vec::new(),
                 zoom: None,
                 zoom_tween: None,
@@ -336,6 +342,7 @@ fn export_scene_and_hero(
         tiles: sc.tiles.clone(),
         base_tile,
         autotiles,
+        tile_flags: sc.tileset.flags.clone(),
         events,
         zoom,
         zoom_tween,
@@ -374,6 +381,7 @@ pub fn snapshot_to_decoded_native_sav(
     opts: &NativeSavExportOptions,
 ) -> DecodedNativeSav {
     let encode_str = |s: &str| encode_text_bytes(s, opts.is_utf8, opts.text_encoding);
+    let encode_pic_text = |s: &str| compile_picture_text_bytes(s, opts.is_utf8, opts.text_encoding);
     let zoom_tween = snapshot.pictures.export_native_scene_zoom();
     let (map, hero) = export_scene_and_hero(
         snapshot.scene.as_ref(),
@@ -381,13 +389,15 @@ pub fn snapshot_to_decoded_native_sav(
         opts.is_utf8,
         opts.text_encoding,
     );
-    let pictures = snapshot
-        .pictures
-        .export_native_pictures(&encode_str, opts.is_utf8);
+    let pictures =
+        snapshot
+            .pictures
+            .export_native_pictures(&encode_str, &encode_pic_text, opts.is_utf8);
     let screen_mask_ops = snapshot
         .pictures
         .export_native_screen_mask_ops(&encode_str, opts.is_utf8);
-    let media = export_audio_media(&snapshot.audio, opts.is_utf8, opts.text_encoding);
+    let mut media = export_audio_media(&snapshot.audio, opts.is_utf8, opts.text_encoding);
+    media.screen_tone = snapshot.pictures.export_native_screen_tone();
 
     let mut world = snapshot.world.clone();
     if world.systems.number(29) == 0 && snapshot.header.tick_count > 0 {

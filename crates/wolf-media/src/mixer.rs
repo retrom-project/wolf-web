@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use crate::MediaError;
 use crate::audio::{
-    AudioClip, AudioStream, MidiSynth, resolve_loop_bounds, resolve_loop_bounds_u64,
-    validate_sample_rate,
+    AudioClip, AudioStream, AudioStreamStats, MidiSynth, resolve_loop_bounds,
+    resolve_loop_bounds_u64, validate_sample_rate,
 };
 
 pub use params::{
@@ -97,6 +97,16 @@ impl SoftwareMixer {
         self.voices
             .get(&id)
             .map(|v| matches!(v.source, VoiceSource::Stream(_)))
+    }
+
+    /// Query cumulative decode/cache/seek statistics of an active streaming voice, or `None`
+    /// if the voice is inactive or backed by a pre-decoded [`AudioClip`].
+    #[inline]
+    pub fn voice_stream_stats(&self, id: VoiceId) -> Option<AudioStreamStats> {
+        self.voices.get(&id).and_then(|v| match &v.source {
+            VoiceSource::Stream(stream) => Some(stream.stats()),
+            VoiceSource::Clip(_) => None,
+        })
     }
 
     /// Number of currently active streaming voices.
@@ -257,12 +267,14 @@ impl SoftwareMixer {
         }
 
         if params.looping {
-            stream.set_watched_loop_start(Some(loop_start));
-            // If starting past `loop_start`, capture its 8-byte boundary sample once up front
+            stream.set_loop_region(loop_start, loop_end);
+            // If starting past `loop_start`, capture its boundary sample once up front
             // so linear interpolation across `loop_end - 1 -> loop_start` is bit-exact.
             if cursor > loop_start as f64 && stream.cached_loop_start_sample(loop_start).is_none() {
                 let _ = stream.ensure_frame(loop_start)?;
             }
+        } else {
+            stream.clear_loop_region();
         }
 
         let start_idx = cursor.floor() as u64;
@@ -276,7 +288,7 @@ impl SoftwareMixer {
             loop_start = ls;
             loop_end = Some(le);
             if params.looping {
-                stream.set_watched_loop_start(Some(ls));
+                stream.set_loop_region(ls, Some(le));
                 cursor = normalize_cursor_u64(cursor, true, ls, le, total);
                 if cursor > ls as f64 && stream.cached_loop_start_sample(ls).is_none() {
                     let _ = stream.ensure_frame(ls)?;
@@ -459,7 +471,7 @@ impl SoftwareMixer {
                     state.loop_start = ls;
                     state.loop_end = Some(le);
                     if state.looping {
-                        stream.set_watched_loop_start(Some(ls));
+                        stream.set_loop_region(ls, Some(le));
                         target = normalize_cursor_u64(target, true, ls, le, total);
                         stream.seek_to_frame(target.floor() as u64)?;
                         state.finished = false;

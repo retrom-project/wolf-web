@@ -152,6 +152,9 @@ fn render_stream_voice(
     }
     if !state.finished {
         stream.discard_before(state.cursor.floor() as u64);
+        if stream.step_pending_loop_seek(1).is_err() {
+            state.finished = true;
+        }
     }
 }
 
@@ -173,7 +176,7 @@ fn fetch_stream_frame0(
             let (ls, le) = resolve_loop_bounds_u64(total, state.loop_start_opt, state.loop_len_opt);
             state.loop_start = ls;
             state.loop_end = Some(le);
-            stream.set_watched_loop_start(Some(ls));
+            stream.set_loop_region(ls, Some(le));
             pos = normalize_cursor_u64(pos, true, ls, le, total);
             state.cursor = pos;
             i0 = pos.floor() as u64;
@@ -214,7 +217,7 @@ fn fetch_stream_frame1(
                     resolve_loop_bounds_u64(total, state.loop_start_opt, state.loop_len_opt);
                 state.loop_start = ls;
                 state.loop_end = Some(le);
-                stream.set_watched_loop_start(Some(ls));
+                stream.set_loop_region(ls, Some(le));
                 stream.cached_loop_start_sample(ls).unwrap_or(s0)
             } else {
                 s0

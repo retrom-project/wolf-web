@@ -1,4 +1,5 @@
-//! Chunked streaming stereo `f32` audio decoder with sliding PCM window and primed seeking.
+//! Chunked streaming stereo `f32` audio decoder with sliding PCM window, `LOOPSTART` hot-zone
+//! cache, bounded sparse seek anchor table, and primed seeking.
 
 use std::io;
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use std::sync::Arc;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::Decoder;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatReader, SeekMode, SeekTo};
+use symphonia::core::formats::FormatReader;
 
 use crate::MediaError;
 
@@ -15,18 +16,43 @@ use super::decode::{
     probe_byte_source,
 };
 use super::format::{AudioFormat, frames_to_duration_ms};
+use super::loop_cache::LoopHotCache;
 use super::loop_tags::{finalize_loop_tags, scan_metadata};
 use super::opus::{OpusTrimInfo, trim_opus_interleaved};
+use super::seek_anchors::{SeekAnchor, SeekAnchorTable};
 use super::source::{
     AudioByteSource, detect_audio_format_from_source, parse_wav_smpl_loop_from_source,
 };
+use super::stream_seek::PendingLoopSeek;
 use super::{AudioDecodeLimits, validate_sample_rate};
 
 /// Threshold of consumed leading frames before compacting an [`AudioStream`]'s sliding PCM window.
 const STREAM_WINDOW_COMPACT_FRAMES: usize = 4096;
 /// Pre-roll frames decoded before a non-zero seek target so Vorbis MDCT overlap-add and
 /// MP3 synthesis filterbank / bit reservoir converge to bit-exact linear-decode samples.
-const STREAM_SEEK_PRIMING_FRAMES: u64 = 4096;
+pub(super) const STREAM_SEEK_PRIMING_FRAMES: u64 = 4096;
+/// Pre-roll frames for Opus seeking (256 ms @ 48 kHz ~= 13 packets): RFC 6716 CELT inter-frame
+/// log-energy prediction (`alpha = 0.8` per 20 ms frame) and SILK/Hybrid LTP predictors retain
+/// ~0.5 dB residual at 85 ms (4,096 frames) but converge to `< 2e-5` by 256 ms (12,288 frames),
+/// eliminating amplitude steps at the `loop_start + 4096` hot-cache handoff seam.
+pub(super) const OPUS_SEEK_PRIMING_FRAMES: u64 = 12_288;
+
+/// Cumulative decoding, loop-head hot-cache, and seeking telemetry for an [`AudioStream`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioStreamStats {
+    /// Total audio packets decoded through the underlying codec (sequential + seek priming).
+    pub packets_decoded: u64,
+    /// Total PCM frames decoded through the underlying codec (including pre-roll priming frames).
+    pub frames_decoded: u64,
+    /// Total stereo frame reads served directly from the `LOOPSTART` hot-zone cache.
+    pub hot_cache_hits: u64,
+    /// Number of random-access container seek operations performed.
+    pub container_seeks: u64,
+    /// Number of seeks performed via the bounded sparse seek anchor table or loop-head anchor.
+    pub anchor_seeks: u64,
+    /// Number of fallback linear seeks reopened from stream start (`frame 0`).
+    pub linear_fallback_seeks: u64,
+}
 
 /// Compute audio duration in whole milliseconds for any supported non-MIDI format.
 ///
@@ -62,34 +88,38 @@ pub fn audio_duration_ms_from_source(
 
 /// Streaming chunked stereo `f32` audio decoder backed by `symphonia` (+ pure-Rust `rusty-opus`).
 ///
-/// Retains only a reopenable [`Arc<dyn AudioByteSource>`] and a small sliding PCM
-/// window (~64 KiB) instead of materializing full compressed tracks or full-track PCM,
-/// while supporting sample-accurate primed seeking and loop-point wrapping.
+/// Retains only a reopenable [`Arc<dyn AudioByteSource>`], a small sliding PCM window (~64 KiB),
+/// an optional bounded `LOOPSTART` hot-zone cache (<= 32 KiB), and a bounded sparse seek anchor
+/// table (<= 256 entries) while supporting sample-accurate primed seeking and glitch-free loops.
 pub struct AudioStream {
-    source: Arc<dyn AudioByteSource>,
-    hint_ext: Option<String>,
-    detected: Option<AudioFormat>,
-    limits: AudioDecodeLimits,
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn Decoder>,
-    track_id: u32,
-    sample_rate: u32,
-    loop_start_frames: Option<u64>,
-    loop_length_frames: Option<u64>,
-    total_frames_hint: Option<u64>,
-    known_total_frames: Option<u64>,
-    ts_origin: u64,
-    ts_matches_frames: bool,
-    opus_trim: Option<OpusTrimInfo>,
-    opus_raw_cursor: u64,
-    sample_buf: Option<SampleBuffer<f32>>,
-    window: Vec<f32>,
-    window_start_frame: u64,
-    window_head_frames: usize,
-    eof_reached: bool,
-    first_frame: [f32; 2],
-    watched_loop_start: Option<u64>,
-    cached_loop_start: Option<(u64, [f32; 2])>,
+    pub(super) source: Arc<dyn AudioByteSource>,
+    pub(super) hint_ext: Option<String>,
+    pub(super) detected: Option<AudioFormat>,
+    pub(super) limits: AudioDecodeLimits,
+    pub(super) format: Box<dyn FormatReader>,
+    pub(super) decoder: Box<dyn Decoder>,
+    pub(super) track_id: u32,
+    pub(super) sample_rate: u32,
+    pub(super) loop_start_frames: Option<u64>,
+    pub(super) loop_length_frames: Option<u64>,
+    pub(super) total_frames_hint: Option<u64>,
+    pub(super) known_total_frames: Option<u64>,
+    pub(super) ts_origin: u64,
+    pub(super) ts_matches_frames: bool,
+    pub(super) opus_trim: Option<OpusTrimInfo>,
+    pub(super) opus_raw_cursor: u64,
+    pub(super) sample_buf: Option<SampleBuffer<f32>>,
+    pub(super) window: Vec<f32>,
+    pub(super) window_start_frame: u64,
+    pub(super) window_head_frames: usize,
+    pub(super) eof_reached: bool,
+    pub(super) first_frame: [f32; 2],
+    pub(super) first_packet_anchor: SeekAnchor,
+    pub(super) first_packet_frames: u64,
+    pub(super) loop_hot_cache: LoopHotCache,
+    pub(super) seek_anchors: SeekAnchorTable,
+    pub(super) pending_seek: Option<PendingLoopSeek>,
+    pub(super) stats: AudioStreamStats,
 }
 
 impl std::fmt::Debug for AudioStream {
@@ -102,9 +132,134 @@ impl std::fmt::Debug for AudioStream {
             .field("loop_length_frames", &self.loop_length_frames)
             .field("window_start_frame", &self.window_start_frame)
             .field("buffered_frames", &self.buffered_frames())
+            .field("hot_cache_frames", &self.loop_hot_cache.filled_frames())
+            .field("seek_anchors", &self.seek_anchors.len())
             .field("known_total_frames", &self.known_total_frames)
             .finish()
     }
+}
+
+struct FirstPacketInit {
+    opus_raw_cursor: u64,
+    sample_rate: Option<u32>,
+    sample_buf: Option<SampleBuffer<f32>>,
+    window: Vec<f32>,
+    ts_origin: Option<u64>,
+    eof_reached: bool,
+    known_total_frames: Option<u64>,
+    first_packet_anchor: SeekAnchor,
+    first_packet_frames: u64,
+    stats: AudioStreamStats,
+}
+
+fn decode_first_packet(
+    probed: &mut super::decode::ProbedStream,
+    detected: Option<AudioFormat>,
+    limits: AudioDecodeLimits,
+) -> Result<FirstPacketInit, MediaError> {
+    let opus_trim = probed.opus_trim;
+    let mut init = FirstPacketInit {
+        opus_raw_cursor: probed.codec_params.start_ts,
+        sample_rate: probed.codec_params.sample_rate,
+        sample_buf: None,
+        window: Vec::with_capacity(STREAM_WINDOW_COMPACT_FRAMES * 4),
+        ts_origin: opus_trim.map(|t| t.start_granule),
+        eof_reached: false,
+        known_total_frames: None,
+        first_packet_anchor: SeekAnchor {
+            packet_ts: probed.codec_params.start_ts,
+            exact_pcm_frame: 0,
+            raw_cursor: probed.codec_params.start_ts,
+        },
+        first_packet_frames: 0,
+        stats: AudioStreamStats::default(),
+    };
+
+    // Decode only until the first non-empty audio packet so sample rate & OGG/Opus comment
+    // metadata headers are guaranteed to be observed without decoding the whole file.
+    let mut consecutive_decode_errors = 0u32;
+    loop {
+        let packet = match probed.format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                probed.decoder.reset();
+                continue;
+            }
+            Err(err) => return Err(MediaError::AudioDecode(err.to_string())),
+        };
+        scan_metadata(probed.format.metadata(), &mut probed.loop_tags);
+        if packet.track_id() != probed.track_id {
+            continue;
+        }
+        let pkt_ts = packet.ts();
+        let decoded = match probed.decoder.decode(&packet) {
+            Ok(decoded) => {
+                consecutive_decode_errors = 0;
+                decoded
+            }
+            Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                probed.decoder.reset();
+                continue;
+            }
+            Err(SymphoniaError::DecodeError(_))
+                if detected == Some(AudioFormat::Mp3) && consecutive_decode_errors < 32 =>
+            {
+                consecutive_decode_errors += 1;
+                continue;
+            }
+            Err(err) => return Err(MediaError::AudioDecode(err.to_string())),
+        };
+        let (interleaved, channels, frames, rate) =
+            copy_decoded_interleaved(decoded, &mut init.sample_buf)?;
+        if init.sample_rate.is_none() {
+            init.sample_rate = Some(rate);
+        }
+        if frames == 0 {
+            continue;
+        }
+        init.stats.packets_decoded = init.stats.packets_decoded.saturating_add(1);
+        init.stats.frames_decoded = init.stats.frames_decoded.saturating_add(frames as u64);
+        let pkt_raw_start = init.opus_raw_cursor;
+        init.opus_raw_cursor = init.opus_raw_cursor.saturating_add(frames as u64);
+        let (trimmed, _trim_front, effective_frames, reached_end) =
+            trim_opus_interleaved(interleaved, channels, frames, pkt_raw_start, opus_trim);
+        if effective_frames == 0 {
+            if reached_end {
+                init.eof_reached = true;
+                break;
+            }
+            continue;
+        }
+        if effective_frames > limits.max_frames {
+            return Err(MediaError::AudioFrameLimitExceeded {
+                frames: effective_frames,
+                limit: limits.max_frames,
+            });
+        }
+        if init.ts_origin.is_none() {
+            init.ts_origin = Some(pkt_ts);
+        }
+        init.first_packet_anchor = SeekAnchor {
+            packet_ts: pkt_ts,
+            exact_pcm_frame: 0,
+            raw_cursor: pkt_raw_start,
+        };
+        init.first_packet_frames = effective_frames as u64;
+        append_interleaved_stereo(&mut init.window, trimmed, channels, 0);
+        if reached_end {
+            init.eof_reached = true;
+            init.known_total_frames = Some(effective_frames as u64);
+        }
+        break;
+    }
+
+    Ok(init)
 }
 
 impl AudioStream {
@@ -152,95 +307,14 @@ impl AudioStream {
 
         let mut probed = probe_byte_source(Arc::clone(&source), hint_ext, detected)?;
         let opus_trim = probed.opus_trim;
-        let mut opus_raw_cursor = probed.codec_params.start_ts;
-        let mut sample_rate = probed.codec_params.sample_rate;
-        let mut sample_buf: Option<SampleBuffer<f32>> = None;
-        let mut window: Vec<f32> = Vec::with_capacity(STREAM_WINDOW_COMPACT_FRAMES * 4);
-        let mut ts_origin: Option<u64> = opus_trim.map(|t| t.start_granule);
-        let mut eof_reached = false;
-        let mut known_total_frames: Option<u64> = None;
-
-        // Decode only until the first non-empty audio packet so sample rate & OGG/Opus comment
-        // metadata headers are guaranteed to be observed without decoding the whole file.
-        let mut consecutive_decode_errors = 0u32;
-        loop {
-            let packet = match probed.format.next_packet() {
-                Ok(packet) => packet,
-                Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    break;
-                }
-                Err(SymphoniaError::ResetRequired) => {
-                    probed.decoder.reset();
-                    continue;
-                }
-                Err(err) => return Err(MediaError::AudioDecode(err.to_string())),
-            };
-            scan_metadata(probed.format.metadata(), &mut probed.loop_tags);
-            if packet.track_id() != probed.track_id {
-                continue;
-            }
-            let pkt_ts = packet.ts();
-            let decoded = match probed.decoder.decode(&packet) {
-                Ok(decoded) => {
-                    consecutive_decode_errors = 0;
-                    decoded
-                }
-                Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    break;
-                }
-                Err(SymphoniaError::ResetRequired) => {
-                    probed.decoder.reset();
-                    continue;
-                }
-                Err(SymphoniaError::DecodeError(_))
-                    if detected == Some(AudioFormat::Mp3) && consecutive_decode_errors < 32 =>
-                {
-                    consecutive_decode_errors += 1;
-                    continue;
-                }
-                Err(err) => return Err(MediaError::AudioDecode(err.to_string())),
-            };
-            let (interleaved, channels, frames, rate) =
-                copy_decoded_interleaved(decoded, &mut sample_buf)?;
-            if sample_rate.is_none() {
-                sample_rate = Some(rate);
-            }
-            if frames == 0 {
-                continue;
-            }
-            let pkt_raw_start = opus_raw_cursor;
-            opus_raw_cursor = opus_raw_cursor.saturating_add(frames as u64);
-            let (trimmed, _trim_front, effective_frames, reached_end) =
-                trim_opus_interleaved(interleaved, channels, frames, pkt_raw_start, opus_trim);
-            if effective_frames == 0 {
-                if reached_end {
-                    eof_reached = true;
-                    break;
-                }
-                continue;
-            }
-            if effective_frames > limits.max_frames {
-                return Err(MediaError::AudioFrameLimitExceeded {
-                    frames: effective_frames,
-                    limit: limits.max_frames,
-                });
-            }
-            if ts_origin.is_none() {
-                ts_origin = Some(pkt_ts);
-            }
-            append_interleaved_stereo(&mut window, trimmed, channels, 0);
-            if reached_end {
-                eof_reached = true;
-                known_total_frames = Some(effective_frames as u64);
-            }
-            break;
-        }
+        let init = decode_first_packet(&mut probed, detected, limits)?;
 
         scan_metadata(probed.format.metadata(), &mut probed.loop_tags);
-        let rate =
-            sample_rate.ok_or_else(|| MediaError::AudioDecode("missing sample rate".into()))?;
+        let rate = init
+            .sample_rate
+            .ok_or_else(|| MediaError::AudioDecode("missing sample rate".into()))?;
         validate_sample_rate(rate)?;
-        if window.is_empty() {
+        if init.window.is_empty() {
             return Err(MediaError::InvalidPcm(
                 "decoded audio stream contained zero frames".into(),
             ));
@@ -253,7 +327,30 @@ impl AudioStream {
             .is_none_or(|tb| tb.numer == 1 && tb.denom == rate);
         let (loop_start_frames, loop_length_frames) =
             finalize_loop_tags(probed.loop_tags, wav_smpl_loop);
-        let first_frame = [window[0], window[1]];
+        let first_frame = [init.window[0], init.window[1]];
+
+        let mut seek_anchors = SeekAnchorTable::new();
+        if !ts_matches_frames || !matches!(detected, Some(AudioFormat::Wav)) {
+            seek_anchors.maybe_record(
+                init.first_packet_anchor.packet_ts,
+                0,
+                init.first_packet_anchor.raw_cursor,
+            );
+        }
+
+        let mut loop_hot_cache = LoopHotCache::default();
+        if let Some(tag_start) = loop_start_frames {
+            let tag_end = loop_length_frames
+                .filter(|&len| len > 0)
+                .map(|len| tag_start.saturating_add(len));
+            loop_hot_cache.configure(tag_start, tag_end, init.known_total_frames);
+            loop_hot_cache.maybe_record_start_anchor(
+                0,
+                init.first_packet_frames,
+                init.first_packet_anchor,
+            );
+            loop_hot_cache.capture_from_window(0, &init.window);
+        }
 
         Ok(Self {
             source,
@@ -267,19 +364,23 @@ impl AudioStream {
             loop_start_frames,
             loop_length_frames,
             total_frames_hint,
-            known_total_frames,
-            ts_origin: ts_origin.unwrap_or(0),
+            known_total_frames: init.known_total_frames,
+            ts_origin: init.ts_origin.unwrap_or(0),
             ts_matches_frames,
             opus_trim,
-            opus_raw_cursor,
-            sample_buf,
-            window,
+            opus_raw_cursor: init.opus_raw_cursor,
+            sample_buf: init.sample_buf,
+            window: init.window,
             window_start_frame: 0,
             window_head_frames: 0,
-            eof_reached,
+            eof_reached: init.eof_reached,
             first_frame,
-            watched_loop_start: None,
-            cached_loop_start: None,
+            first_packet_anchor: init.first_packet_anchor,
+            first_packet_frames: init.first_packet_frames,
+            loop_hot_cache,
+            seek_anchors,
+            pending_seek: None,
+            stats: init.stats,
         })
     }
 
@@ -297,6 +398,11 @@ impl AudioStream {
                     | AudioFormat::Mp4
             )
         )
+    }
+
+    #[inline]
+    fn should_record_seek_anchors(&self) -> bool {
+        !self.ts_matches_frames || !matches!(self.detected, Some(AudioFormat::Wav))
     }
 
     /// Source sample rate in Hz (`8000..=192000`).
@@ -353,29 +459,70 @@ impl AudioStream {
         self.window.capacity() * size_of::<f32>()
     }
 
+    /// Cumulative decoding, hot-cache, and seeking statistics for this stream.
     #[inline]
-    fn window_frames(&self) -> usize {
+    pub fn stats(&self) -> AudioStreamStats {
+        self.stats
+    }
+
+    /// Number of stereo frames currently populated in the `LOOPSTART` hot-zone cache (`<= 4096`).
+    #[inline]
+    pub fn loop_hot_cache_frames(&self) -> usize {
+        self.loop_hot_cache.filled_frames()
+    }
+
+    /// Current heap allocation size of the `LOOPSTART` hot-zone cache in bytes (`<= 32 KiB`).
+    #[inline]
+    pub fn loop_hot_cache_bytes(&self) -> usize {
+        self.loop_hot_cache.allocated_bytes()
+    }
+
+    /// Number of checkpoints currently held in the bounded sparse seek anchor table (`<= 256`).
+    #[inline]
+    pub fn seek_anchor_count(&self) -> usize {
+        self.seek_anchors.len()
+    }
+
+    /// Current effective stride (in PCM frames) of the bounded sparse seek anchor table.
+    #[inline]
+    pub fn seek_anchor_stride(&self) -> u64 {
+        self.seek_anchors.stride()
+    }
+
+    /// Configure (or tighten) the active loop region `[loop_start, loop_end)` for the bounded
+    /// `LOOPSTART` hot-zone cache (at most 4,096 stereo frames / 32 KiB).
+    ///
+    /// Calling with an unchanged `loop_start` preserves already-captured frames.
+    pub fn set_loop_region(&mut self, loop_start: u64, loop_end: Option<u64>) {
+        if self.loop_hot_cache.loop_start() != Some(loop_start) {
+            self.pending_seek = None;
+        }
+        self.loop_hot_cache
+            .configure(loop_start, loop_end, self.known_total_frames);
+        self.loop_hot_cache.maybe_record_start_anchor(
+            0,
+            self.first_packet_frames,
+            self.first_packet_anchor,
+        );
+        if self.pending_seek.is_none() {
+            self.capture_hot_cache_from_window();
+        }
+    }
+
+    /// Disable the `LOOPSTART` hot-zone cache and release its sample buffer (e.g. for one-shot SE).
+    pub fn clear_loop_region(&mut self) {
+        self.loop_hot_cache.clear();
+        self.pending_seek = None;
+    }
+
+    #[inline]
+    pub(super) fn window_frames(&self) -> usize {
         self.window.len() / 2
     }
 
     #[inline]
-    fn window_end_frame(&self) -> u64 {
+    pub(super) fn window_end_frame(&self) -> u64 {
         self.window_start_frame + self.window_frames() as u64
-    }
-
-    /// Register a loop start frame so the stream passively caches its single stereo sample
-    /// (8 bytes) when decoded, enabling pop-free boundary interpolation on wrap.
-    pub(crate) fn set_watched_loop_start(&mut self, frame: Option<u64>) {
-        self.watched_loop_start = frame;
-        if let Some(target) = frame {
-            if target == 0 {
-                self.cached_loop_start = Some((0, self.first_frame));
-            } else if self.cached_loop_start.is_none_or(|(f, _)| f != target)
-                && let Some(sample) = self.frame_in_window(target)
-            {
-                self.cached_loop_start = Some((target, sample));
-            }
-        }
     }
 
     #[inline]
@@ -383,10 +530,7 @@ impl AudioStream {
         if frame == 0 {
             return Some(self.first_frame);
         }
-        match self.cached_loop_start {
-            Some((cached_frame, sample)) if cached_frame == frame => Some(sample),
-            _ => None,
-        }
+        self.loop_hot_cache.get_frame(frame)
     }
 
     #[inline]
@@ -398,18 +542,22 @@ impl AudioStream {
         Some([self.window[idx], self.window[idx + 1]])
     }
 
-    fn maybe_capture_watched_loop_start(&mut self) {
-        if let Some(target) = self.watched_loop_start
-            && self.cached_loop_start.is_none_or(|(f, _)| f != target)
-            && let Some(sample) = self.frame_in_window(target)
-        {
-            self.cached_loop_start = Some((target, sample));
-        }
+    #[inline]
+    pub(super) fn capture_hot_cache_from_window(&mut self) {
+        self.loop_hot_cache
+            .capture_from_window(self.window_start_frame, &self.window);
     }
 
     /// Discard already-consumed frames prior to `keep_from_frame` and compact the sliding
     /// window in place once consumed slack reaches [`STREAM_WINDOW_COMPACT_FRAMES`].
     pub(crate) fn discard_before(&mut self, keep_from_frame: u64) {
+        if self.pending_seek.is_some() {
+            return;
+        }
+        self.discard_before_unchecked(keep_from_frame);
+    }
+
+    pub(super) fn discard_before_unchecked(&mut self, keep_from_frame: u64) {
         if keep_from_frame <= self.window_start_frame {
             return;
         }
@@ -423,7 +571,7 @@ impl AudioStream {
         }
     }
 
-    fn compact_window(&mut self) {
+    pub(super) fn compact_window(&mut self) {
         if self.window_head_frames == 0 {
             return;
         }
@@ -437,14 +585,40 @@ impl AudioStream {
         self.window_head_frames = 0;
     }
 
-    /// Ensure source frame `frame` is decoded in the sliding window and return its stereo
-    /// sample, or `Ok(None)` if `frame` is at/beyond stream EOF.
+    /// Ensure source frame `frame` is decoded and return its stereo sample, or `Ok(None)` if
+    /// `frame` is at/beyond stream EOF.
+    ///
+    /// Serves directly from the `LOOPSTART` hot-zone cache when `frame` is outside the active
+    /// sequential sliding window (e.g. immediately after a loop wrap).
     pub(crate) fn ensure_frame(&mut self, frame: u64) -> Result<Option<[f32; 2]>, MediaError> {
+        let readable_start = self.window_start_frame + self.window_head_frames as u64;
+        if self.pending_seek.is_none() && frame >= readable_start && frame < self.window_end_frame()
+        {
+            return Ok(self.frame_in_window(frame));
+        }
+
+        if let Some(sample) = self.loop_hot_cache.get_frame(frame) {
+            self.stats.hot_cache_hits = self.stats.hot_cache_hits.saturating_add(1);
+            return Ok(Some(sample));
+        }
+
+        if let Some(pending_target) = self.pending_seek.as_ref().map(|p| p.target_frame) {
+            if frame >= pending_target
+                && frame < pending_target.saturating_add(STREAM_WINDOW_COMPACT_FRAMES as u64)
+            {
+                self.finish_pending_loop_seek()?;
+            } else {
+                self.pending_seek = None;
+                self.seek_to_frame(frame)?;
+            }
+        }
+
         let readable_start = self.window_start_frame + self.window_head_frames as u64;
         if frame < self.window_start_frame {
             self.seek_to_frame(frame)?;
         } else if frame < readable_start {
             self.window_head_frames = (frame - self.window_start_frame) as usize;
+            self.capture_hot_cache_from_window();
         }
 
         while frame >= self.window_end_frame() && !self.eof_reached {
@@ -458,28 +632,20 @@ impl AudioStream {
         Ok(self.frame_in_window(frame))
     }
 
-    fn mark_eof(&mut self) {
+    pub(super) fn mark_eof(&mut self) {
         self.eof_reached = true;
         if self.known_total_frames.is_none() {
-            self.known_total_frames = Some(self.window_end_frame());
+            let total = self.window_end_frame();
+            self.known_total_frames = Some(total);
+            self.loop_hot_cache.clamp_total_frames(total);
         }
     }
 
-    fn finish_seek_at_eof(&mut self, target_frame: u64) -> Result<(), MediaError> {
-        if self.known_total_frames.is_none() {
-            return self.linear_seek_from_start(target_frame);
-        }
-        self.window.clear();
-        self.window_start_frame = target_frame;
-        self.window_head_frames = 0;
-        self.eof_reached = true;
-        Ok(())
-    }
-
-    fn decode_next_packet(&mut self) -> Result<bool, MediaError> {
+    pub(super) fn decode_next_packet(&mut self) -> Result<bool, MediaError> {
         if self.eof_reached {
             return Ok(false);
         }
+        let record_anchors = self.should_record_seek_anchors();
         let mut consecutive_decode_errors = 0u32;
         loop {
             let packet = match self.format.next_packet() {
@@ -498,6 +664,7 @@ impl AudioStream {
             if packet.track_id() != self.track_id {
                 continue;
             }
+            let pkt_ts = packet.ts();
 
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
@@ -525,6 +692,9 @@ impl AudioStream {
             if frames == 0 {
                 continue;
             }
+            self.stats.packets_decoded = self.stats.packets_decoded.saturating_add(1);
+            self.stats.frames_decoded = self.stats.frames_decoded.saturating_add(frames as u64);
+
             let pkt_raw_start = self.opus_raw_cursor;
             self.opus_raw_cursor = self.opus_raw_cursor.saturating_add(frames as u64);
             let (trimmed, _trim_front, effective_frames, reached_end) =
@@ -537,6 +707,21 @@ impl AudioStream {
                 continue;
             }
 
+            let anchor = SeekAnchor {
+                packet_ts: pkt_ts,
+                exact_pcm_frame: cur_end,
+                raw_cursor: pkt_raw_start,
+            };
+            if record_anchors {
+                self.seek_anchors
+                    .maybe_record(pkt_ts, cur_end, pkt_raw_start);
+            }
+            self.loop_hot_cache.maybe_record_start_anchor(
+                cur_end,
+                cur_end.saturating_add(effective_frames as u64),
+                anchor,
+            );
+
             let next_end = cur_end.saturating_add(effective_frames as u64);
             if next_end > self.limits.max_frames as u64 {
                 let allowed = (self.limits.max_frames as u64).saturating_sub(cur_end) as usize;
@@ -547,14 +732,14 @@ impl AudioStream {
                         channels,
                         0,
                     );
-                    self.maybe_capture_watched_loop_start();
+                    self.capture_hot_cache_from_window();
                 }
                 self.mark_eof();
                 return Ok(allowed > 0);
             }
 
             append_interleaved_stereo(&mut self.window, trimmed, channels, 0);
-            self.maybe_capture_watched_loop_start();
+            self.capture_hot_cache_from_window();
             if reached_end {
                 self.mark_eof();
             }
@@ -562,7 +747,7 @@ impl AudioStream {
         }
     }
 
-    fn reopen_at_start(&mut self) -> Result<(), MediaError> {
+    pub(super) fn reopen_at_start(&mut self) -> Result<(), MediaError> {
         let probed = probe_byte_source(
             Arc::clone(&self.source),
             self.hint_ext.as_deref(),
@@ -580,39 +765,33 @@ impl AudioStream {
         Ok(())
     }
 
-    fn linear_seek_from_start(&mut self, target_frame: u64) -> Result<(), MediaError> {
-        self.reopen_at_start()?;
-        if target_frame == 0 {
-            return Ok(());
-        }
-        while self.window_end_frame() <= target_frame && !self.eof_reached {
-            // Keep memory strictly bounded while skipping forward linearly.
-            let drop_to = self.window_end_frame();
-            self.discard_before(drop_to);
-            self.compact_window();
-            if !self.decode_next_packet()? {
-                break;
-            }
-        }
-        if target_frame < self.window_end_frame() && target_frame >= self.window_start_frame {
-            self.window_head_frames = (target_frame - self.window_start_frame) as usize;
-        } else {
-            self.window.clear();
-            self.window_start_frame = target_frame;
-            self.window_head_frames = 0;
-        }
-        Ok(())
-    }
-
-    /// Position the stream at exact source frame `target_frame` using primed accurate
-    /// container seeking (matching full linear decode bit-for-bit across OGG Vorbis, MP3,
-    /// and WAV), falling back to bounded linear skip if container seeking is unavailable.
+    /// Position the stream at exact source frame `target_frame`.
+    ///
+    /// When `target_frame` falls inside the populated `LOOPSTART` hot-zone cache, returns
+    /// immediately with zero synchronous seek latency while arming an incremental seek for
+    /// `loop_start + 4096` onward (or doing nothing when the entire loop fits in the hot cache).
+    /// Otherwise uses primed accurate container seeking with sparse seek anchor recovery and
+    /// bounded linear fallback only when the container supports zero random packet seeking.
     pub fn seek_to_frame(&mut self, target_frame: u64) -> Result<(), MediaError> {
-        if target_frame >= self.window_start_frame && target_frame < self.window_end_frame() {
-            self.window_head_frames = (target_frame - self.window_start_frame) as usize;
-            self.maybe_capture_watched_loop_start();
+        if self.loop_hot_cache.contains_frame(target_frame) {
+            if let Some(resume_target) = self.loop_hot_cache.resume_frame_after_cache() {
+                self.arm_loop_resume_seek(resume_target);
+            } else {
+                self.pending_seek = None;
+            }
             return Ok(());
         }
+
+        if self.pending_seek.is_none()
+            && target_frame >= self.window_start_frame
+            && target_frame < self.window_end_frame()
+        {
+            self.window_head_frames = (target_frame - self.window_start_frame) as usize;
+            self.capture_hot_cache_from_window();
+            return Ok(());
+        }
+
+        self.pending_seek = None;
         if target_frame == 0 {
             return self.reopen_at_start();
         }
@@ -626,118 +805,6 @@ impl AudioStream {
             return Ok(());
         }
 
-        if !self.ts_matches_frames {
-            return self.linear_seek_from_start(target_frame);
-        }
-
-        // Prime Vorbis/AAC/Opus MDCT overlap-add & MP3 bit reservoir/synthesis filterbank by seeking
-        // STREAM_SEEK_PRIMING_FRAMES earlier and discarding pre-roll frames up to target_frame.
-        let seek_ts = self
-            .ts_origin
-            .saturating_add(target_frame)
-            .saturating_sub(STREAM_SEEK_PRIMING_FRAMES);
-        if self.opus_trim.is_some() && seek_ts <= self.ts_origin {
-            return self.linear_seek_from_start(target_frame);
-        }
-        let seek_ok = self
-            .format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::TimeStamp {
-                    ts: seek_ts,
-                    track_id: self.track_id,
-                },
-            )
-            .is_ok();
-
-        if !seek_ok {
-            return self.linear_seek_from_start(target_frame);
-        }
-
-        self.decoder.reset();
-        self.window.clear();
-        self.window_head_frames = 0;
-        self.eof_reached = false;
-
-        let mut running_frame: Option<u64> = None;
-        let mut running_raw: Option<u64> = None;
-        loop {
-            let packet = match self.format.next_packet() {
-                Ok(packet) => packet,
-                Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    return self.finish_seek_at_eof(target_frame);
-                }
-                Err(SymphoniaError::ResetRequired) => {
-                    self.decoder.reset();
-                    continue;
-                }
-                Err(_) => return self.linear_seek_from_start(target_frame),
-            };
-            if packet.track_id() != self.track_id {
-                continue;
-            }
-            let pkt_ts = packet.ts();
-            let decoded = match self.decoder.decode(&packet) {
-                Ok(decoded) => decoded,
-                Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    return self.finish_seek_at_eof(target_frame);
-                }
-                Err(SymphoniaError::ResetRequired) => {
-                    self.decoder.reset();
-                    continue;
-                }
-                Err(_) => return self.linear_seek_from_start(target_frame),
-            };
-
-            let (interleaved, channels, frames, _) =
-                copy_decoded_interleaved(decoded, &mut self.sample_buf)?;
-            if frames == 0 {
-                continue;
-            }
-            let pkt_raw_start = running_raw.unwrap_or(pkt_ts);
-            let pkt_raw_end = pkt_raw_start.saturating_add(frames as u64);
-            running_raw = Some(pkt_raw_end);
-            let (trimmed, trim_front, effective_frames, reached_end) =
-                trim_opus_interleaved(interleaved, channels, frames, pkt_raw_start, self.opus_trim);
-            if effective_frames == 0 {
-                if reached_end {
-                    return self.finish_seek_at_eof(target_frame);
-                }
-                continue;
-            }
-
-            let raw_start = pkt_raw_start
-                .saturating_add(trim_front as u64)
-                .saturating_sub(self.ts_origin);
-            let pkt_start = match running_frame {
-                None => {
-                    if raw_start > target_frame {
-                        // Container seek overshot target_frame: fall back to exact linear skip.
-                        return self.linear_seek_from_start(target_frame);
-                    }
-                    raw_start
-                }
-                Some(expected) => raw_start.max(expected),
-            };
-            let pkt_end = pkt_start.saturating_add(effective_frames as u64);
-            running_frame = Some(pkt_end);
-
-            if pkt_end <= target_frame {
-                if reached_end {
-                    return self.finish_seek_at_eof(target_frame);
-                }
-                continue;
-            }
-
-            let skip_frames = (target_frame - pkt_start) as usize;
-            self.opus_raw_cursor = pkt_raw_end;
-            self.window_start_frame = target_frame;
-            append_interleaved_stereo(&mut self.window, trimmed, channels, skip_frames);
-            self.maybe_capture_watched_loop_start();
-            if reached_end {
-                self.mark_eof();
-            }
-            return Ok(());
-        }
+        self.run_sync_seek(target_frame)
     }
 }

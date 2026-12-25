@@ -13,12 +13,14 @@ pub mod image;
 pub mod mixer;
 
 pub use audio::{
-    AudioByteSource, AudioClip, AudioDecodeLimits, AudioFormat, AudioStream, MAX_AUDIO_FRAMES,
-    MAX_AUDIO_INPUT_BYTES, MAX_SAMPLE_RATE, MAX_SF2_BYTES, MIN_SAMPLE_RATE, MidiHeader, MidiSynth,
-    NullMidiSynth, OpusHead, RustySynthMidi, SoundFontBank, audio_duration_ms,
-    audio_duration_ms_from_source, decode_audio, decode_audio_with_hint, decode_audio_with_limits,
-    detect_audio_format, is_midi, is_supported_audio, is_supported_audio_extension,
-    normalize_audio_extension_hint, parse_midi_header, parse_opus_head, validate_sample_rate,
+    AudioByteSource, AudioClip, AudioDecodeLimits, AudioFormat, AudioStream, AudioStreamStats,
+    DEFAULT_SEEK_ANCHOR_STRIDE_FRAMES, LOOP_HOT_CACHE_FRAMES, MAX_AUDIO_FRAMES,
+    MAX_AUDIO_INPUT_BYTES, MAX_SAMPLE_RATE, MAX_SEEK_ANCHORS, MAX_SF2_BYTES, MIN_SAMPLE_RATE,
+    MidiHeader, MidiSynth, NullMidiSynth, OpusHead, RustySynthMidi, SoundFontBank,
+    audio_duration_ms, audio_duration_ms_from_source, decode_audio, decode_audio_with_hint,
+    decode_audio_with_limits, detect_audio_format, is_midi, is_supported_audio,
+    is_supported_audio_extension, normalize_audio_extension_hint, parse_midi_header,
+    parse_opus_head, validate_sample_rate,
 };
 pub use error::MediaError;
 pub use font::{

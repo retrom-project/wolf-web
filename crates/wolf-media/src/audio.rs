@@ -5,11 +5,14 @@
 
 mod decode;
 mod format;
+mod loop_cache;
 mod loop_tags;
 mod midi;
 mod opus;
+mod seek_anchors;
 mod source;
 mod stream;
+mod stream_seek;
 
 use std::sync::Arc;
 
@@ -21,14 +24,16 @@ pub use format::{
     AudioFormat, detect_audio_format, is_midi, is_supported_audio, is_supported_audio_extension,
     normalize_audio_extension_hint,
 };
+pub use loop_cache::LOOP_HOT_CACHE_FRAMES;
 pub(crate) use loop_tags::{resolve_loop_bounds, resolve_loop_bounds_u64};
 pub use midi::{
     MAX_SF2_BYTES, MidiHeader, MidiSynth, NullMidiSynth, RustySynthMidi, SoundFontBank,
     parse_midi_header,
 };
 pub use opus::{OpusHead, parse_opus_head};
+pub use seek_anchors::{DEFAULT_SEEK_ANCHOR_STRIDE_FRAMES, MAX_SEEK_ANCHORS};
 pub use source::AudioByteSource;
-pub use stream::{AudioStream, audio_duration_ms, audio_duration_ms_from_source};
+pub use stream::{AudioStream, AudioStreamStats, audio_duration_ms, audio_duration_ms_from_source};
 
 /// Minimum accepted audio sample rate in Hz.
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
@@ -162,3 +167,6 @@ mod tests;
 
 #[cfg(test)]
 mod source_tests;
+
+#[cfg(test)]
+mod stream_opt_tests;

@@ -13,7 +13,7 @@ pub(super) const SYNTH_TTC_FAMILIES: [&str; 4] =
 /// Extra BMP characters mapped in addition to printable ASCII (`0x20..=0x7E`): covers all
 /// `wolf-cli` Rule 1 font audit probes and all CJK strings used in the synthetic acceptance game.
 const EXTRA_MAPPED_CHARS: &str = "あア漢字開始永遊戲！\
-综合验收测试读取原生存档进入保存到跨重载拒绝加载无地图已安全拦截完整恢复混合编码验证数据系统设置一号标签剥离图片文字触发故障卡死房间锁定";
+综合验收测试读取原生存档进入保存到跨重载拒绝加载无地图已安全拦截完整恢复混合编码验证数据系统设置一号标签剥离图片文字触发故障卡死房间锁定富本反译";
 
 /// Builds a deterministic 4-face OpenType Collection (`ttcf` v1.0).
 pub(super) fn build_synth_multi_face_ttc() -> Vec<u8> {

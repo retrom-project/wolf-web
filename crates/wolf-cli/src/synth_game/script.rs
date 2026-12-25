@@ -50,9 +50,24 @@ fn build_map0_boot_cmds() -> Vec<Vec<u8>> {
         encode_cmd(160, &[-2, 6], 0, &[]),
         encode_cmd(161, &[], 0, &[]),
         encode_cmd(162, &[], 0, &[]),
-        // Virtual mkdir (1000 sub=1) + virtual PNG screenshot (1000 sub=0)
+        // Virtual mkdir (1000 sub=1) + `<<GET_DIRECTORY_EXIST>>` probe + JPEG (sub=0) & PNG (sub=4)
+        // screenshots + gamepad rumble (sub=9)
         encode_cmd(1000, &[1], 0, &[b"Save/shots"]),
-        encode_cmd(1000, &[0], 0, &[b"Save/shots/synth_boot.png"]),
+        encode_cmd(
+            122,
+            &[3_000_002, 0x500],
+            0,
+            &[b"<<GET_DIRECTORY_EXIST>>Save/shots"],
+        ),
+        encode_cmd(
+            122,
+            &[3_000_003, 0x500],
+            0,
+            &[b"<<GET_DIRECTORY_EXIST>>Data/"],
+        ),
+        encode_cmd(1000, &[0], 0, &[b"Save/shots/synth_boot.jpg"]),
+        encode_cmd(1000, &[4], 0, &[b"Save/shots/synth_boot.png"]),
+        encode_cmd(1000, &[9, 500, 120], 0, &[]),
         // op=255 write XY array 1 cells + op=256 CSV export -> import -> op=255 read back into V[25]
         encode_cmd(255, &[1, 0, 0, 0x0000, 11], 0, &[]),
         encode_cmd(255, &[1, 0, 1, 0x0000, 22], 0, &[]),

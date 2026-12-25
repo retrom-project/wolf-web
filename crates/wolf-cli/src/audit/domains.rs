@@ -109,7 +109,9 @@ pub(super) fn audit_command_domains_and_layers(
                 Some(1) => Some("op1000:pro_mkdir"),
                 Some(2) => Some("op1000:pro_file_copy"),
                 Some(3) => Some("op1000:pro_file_delete"),
+                Some(4) => Some("op1000:pro_screenshot_png"),
                 Some(5) => Some("op1000:pro_freeze_ms"),
+                Some(9) => Some("op1000:pro_gamepad_vibration"),
                 _ => None,
             };
             if let Some(sig) = signal {

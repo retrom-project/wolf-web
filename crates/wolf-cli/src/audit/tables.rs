@@ -292,10 +292,10 @@ pub fn is_wolf_core_optional_ext_opcode(opcode: u32) -> bool {
 }
 
 /// Returns `true` when WOLF Pro `op=1000` submode (`args[0]`) is directly executed by `wolf-core`
-/// (`0` = virtual screenshot PNG, `1` = virtual mkdir, `2` = file copy, `3` = file delete,
-/// `5` = millisecond processing-stop wait).
+/// (`0` = virtual JPEG screenshot, `1` = virtual mkdir, `2` = file copy, `3` = file delete,
+/// `4` = virtual PNG screenshot, `5` = millisecond processing-stop wait, `9` = gamepad vibration).
 pub fn is_wolf_core_handled_pro_1000_submode(submode: i32) -> bool {
-    matches!(submode, 0 | 1 | 2 | 3 | 5)
+    matches!(submode, 0 | 1 | 2 | 3 | 4 | 5 | 9)
 }
 
 /// Returns `true` when movement route sub-opcode `rc` is handled in `wolf-core::scene`.

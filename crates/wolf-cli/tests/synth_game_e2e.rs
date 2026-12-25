@@ -114,6 +114,38 @@ fn cli_build_synth_game_produces_deterministic_valid_zip_and_passes_headless_che
         audit.param_domain_audit,
     );
     assert_eq!(audit.font_audit.healthy_faces, 4);
+    assert!(
+        audit
+            .wolf3x_compat_audit
+            .signals
+            .get("op1000:pro_screenshot")
+            .is_some_and(|s| s.hits >= 1),
+        "audit must recognize op=1000 sub=0 JPEG screenshot"
+    );
+    assert!(
+        audit
+            .wolf3x_compat_audit
+            .signals
+            .get("op1000:pro_mkdir")
+            .is_some_and(|s| s.hits >= 1),
+        "audit must recognize op=1000 sub=1 mkdir"
+    );
+    assert!(
+        audit
+            .wolf3x_compat_audit
+            .signals
+            .get("op1000:pro_screenshot_png")
+            .is_some_and(|s| s.hits >= 1),
+        "audit must recognize op=1000 sub=4 PNG screenshot"
+    );
+    assert!(
+        audit
+            .wolf3x_compat_audit
+            .signals
+            .get("op1000:pro_gamepad_vibration")
+            .is_some_and(|s| s.hits >= 1),
+        "audit must recognize op=1000 sub=9 gamepad vibration"
+    );
 
     // 3. Headless passive boot passes cleanly with invariants + non-black rendered frame.
     let frame_png = tmp.path.join("boot_frame.png");
@@ -216,6 +248,16 @@ fn synth_game_exercises_pov_xy256_and_native_sav_restore() {
         6,
         "op=123 0x501 must capture POV D-Pad Right (6)"
     );
+    assert_eq!(
+        engine.world.globals.string(3),
+        "1",
+        "<<GET_DIRECTORY_EXIST>>Data/ must return \"1\""
+    );
+    assert!(
+        matches!(engine.world.globals.string(2), "0" | "1"),
+        "<<GET_DIRECTORY_EXIST>>Save/shots must cleanly return \"0\" or \"1\", got {:?}",
+        engine.world.globals.string(2)
+    );
     assert!(
         saves
             .read_named("Save/xy_grid.csv")
@@ -256,6 +298,11 @@ fn synth_game_exercises_pov_xy256_and_native_sav_restore() {
             .map(|s| [s.player.position[0] / 2, s.player.position[1] / 2]),
         Some([4, 3]),
         "hero position must restore to (4, 3) from PC native SaveData01.sav"
+    );
+    assert_eq!(
+        engine.pictures.picture_filename_for_query(21),
+        Some("\\c[3]\\f[18]\\E\\font[1]原生存档图片文字 (富文本已反编译) OK!"),
+        "PC native SaveData01.sav compiled 0x01 rich-text tags must decompile cleanly"
     );
 }
 

@@ -7,7 +7,7 @@ use super::binary::{
 const SYNTH_SAV_S0_TEXT: &str = "混合编码S0验证";
 const SYNTH_SAV_CDB_TEXT: &str = "原生CDB数据";
 const SYNTH_SAVE01_TITLE: &str = "PC原生存档一号";
-const SYNTH_SAVE01_PIC_TEXT: &str = "原生存档图片文字 (标签已剥离) OK!";
+const SYNTH_SAVE01_PIC_TEXT: &str = "原生存档图片文字 (富文本已反编译) OK!";
 const SYNTH_SYSTEM_SAV_TITLE: &str = "系统设置无地图";
 
 #[cfg(test)]
@@ -250,10 +250,21 @@ pub(super) fn build_native_sav(spec: &NativeSavSpec<'_>) -> Vec<u8> {
     msvc_rng_encrypt_sav(&p, false)
 }
 
-/// Builds the pre-bundled PC native `Save/SaveData01.sav` (Map 1, GBK + `\x01\x03XY` binary tag).
+/// Builds the pre-bundled PC native `Save/SaveData01.sav` (Map 1, GBK + real `GamePro.exe`
+/// compiled `0x01` rich-text packets: `\c[3]`, `\f[18]`, `\E`, `\font[1]`).
 pub(super) fn build_synth_save01() -> Vec<u8> {
     let title = encode_gbk(SYNTH_SAVE01_TITLE);
-    let mut tagged_text = vec![0x01u8, 0x03, b'X', b'Y'];
+    // Genuine `GamePro.exe` (`0x95e050..0x95f480`) compiled binary rich-text packets:
+    // - `01 06 02 0e 0e 11 01` -> `\c[3]`
+    // - `01 05 03 0e 20 01`    -> `\f[18]`
+    // - `01 02 05`             -> `\E`
+    // - `01 04 11 0f 01`       -> `\font[1]`
+    let mut tagged_text = vec![
+        0x01u8, 0x06, 0x02, 0x0E, 0x0E, 0x11, 0x01, // \c[3]
+        0x01, 0x05, 0x03, 0x0E, 0x20, 0x01, // \f[18]
+        0x01, 0x02, 0x05, // \E
+        0x01, 0x04, 0x11, 0x0F, 0x01, // \font[1]
+    ];
     tagged_text.extend_from_slice(&encode_gbk(SYNTH_SAVE01_PIC_TEXT));
     build_native_sav(&NativeSavSpec {
         title_raw: &title,

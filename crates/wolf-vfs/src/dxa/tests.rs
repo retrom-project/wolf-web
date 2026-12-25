@@ -355,3 +355,214 @@ pub(crate) fn build_synthetic_key7_v8(payload: &[u8], key_string: &[u8]) -> Vec<
     full.extend_from_slice(&enc_meta);
     full
 }
+
+fn assert_streaming_matches_read(arch: &DxaArchive, path: &str, expected: &[u8]) {
+    let stream = arch.open_source(path).expect("open_source");
+    assert_eq!(stream.len(), expected.len() as u64);
+
+    // 1. Odd-stride sequential read across entire member.
+    let mut seq = Vec::new();
+    let mut off = 0u64;
+    let strides = [1usize, 7, 13, 64, 513, 1024, 37];
+    let mut step = 0usize;
+    while off < stream.len() {
+        let len = strides[step % strides.len()];
+        step += 1;
+        let mut buf = vec![0u8; len];
+        let n = stream.read_at(off, &mut buf).expect("stream read_at");
+        assert!(n > 0);
+        seq.extend_from_slice(&buf[..n]);
+        off += n as u64;
+    }
+    assert_eq!(seq, expected);
+
+    // 2. Random non-aligned seeks (including boundaries, tail, and past EOF).
+    for &(pos, len) in &[
+        (0usize, 17usize),
+        (expected.len().saturating_sub(17), 32),
+        (expected.len() / 2, 129),
+        (1020.min(expected.len()), 32),
+        (expected.len(), 16),
+    ] {
+        let mut buf = vec![0u8; len];
+        let n = stream.read_at(pos as u64, &mut buf).unwrap();
+        let want_end = pos.saturating_add(len).min(expected.len());
+        let want = &expected[pos.min(expected.len())..want_end];
+        assert_eq!(&buf[..n], want, "mismatch at offset {pos} len {len}");
+    }
+}
+
+#[test]
+fn streaming_member_source_matches_full_read_across_ciphers() {
+    let payload: Vec<u8> = (0..3200usize)
+        .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8)
+        .collect();
+    let p15: [u8; 15] = [
+        6, 113, 233, 133, 19, 244, 159, 232, 159, 114, 5, 86, 180, 87, 39,
+    ];
+
+    // WolfCrypt v3.31 crossing 1024-byte AES boundary
+    let raw_wc =
+        build_synthetic_wolfcrypt_v8(&payload, 0x014B, p15, Some(WOLF_V331_KEY_STRING), None);
+    let arch_wc = DxaArchive::open(
+        Arc::new(MemorySource::new(raw_wc)),
+        &ArchiveOptions::default(),
+    )
+    .unwrap();
+    assert_streaming_matches_read(&arch_wc, "Test.bin", &payload);
+
+    // WolfCrypt Pro v3.50
+    let pro_key = [0x42, 0xA9, 0x17, 0xE3];
+    let key_str = b"PRO-STREAM-KEY";
+    let raw_pro = build_synthetic_wolfcrypt_v8(&payload, 0x03FC, p15, Some(key_str), Some(pro_key));
+    let opts_pro = ArchiveOptions {
+        extra_v8_key_strings: vec![("wolf-pro".into(), key_str.to_vec())],
+        pro_key: Some(pro_key),
+        ..ArchiveOptions::default()
+    };
+    let arch_pro = DxaArchive::open(Arc::new(MemorySource::new(raw_pro)), &opts_pro).unwrap();
+    assert_streaming_matches_read(&arch_pro, "Test.bin", &payload);
+
+    // DXA v8 Key7
+    let raw_k7 = build_synthetic_key7_v8(&payload, crate::crypto::WOLF_V2225_KEY_STRING);
+    let arch_k7 = DxaArchive::open(
+        Arc::new(MemorySource::new(raw_k7)),
+        &ArchiveOptions::default(),
+    )
+    .unwrap();
+    assert_streaming_matches_read(&arch_k7, "Test.bin", &payload);
+}
+
+struct CountingSource {
+    inner: MemorySource,
+    bytes_read: std::sync::atomic::AtomicU64,
+}
+
+impl RandomAccessSource for CountingSource {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let n = self.inner.read_at(offset, buf)?;
+        self.bytes_read
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+#[test]
+fn streaming_edge_huffman_source_reads_only_edges_at_open_and_streams_middle_on_demand() {
+    use std::sync::atomic::Ordering;
+
+    // 1 KiB edge Huffman (`huffman_kb = 1`), 32 KiB uncompressed middle => 34 KiB logical member.
+    let edge = 1024usize;
+    let middle_len = 32 * 1024;
+    let total_len = edge * 2 + middle_len;
+    let plain: Vec<u8> = (0..total_len)
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8)
+        .collect();
+
+    let mut edges_plain = Vec::with_capacity(edge * 2);
+    edges_plain.extend_from_slice(&plain[..edge]);
+    edges_plain.extend_from_slice(&plain[total_len - edge..]);
+    let huff_block = crate::compression::tests::encode_equal_weight_huffman(&edges_plain);
+    let huff_size = huff_block.len();
+
+    let mut stored_body = Vec::with_capacity(huff_size + middle_len);
+    stored_body.extend_from_slice(&huff_block);
+    stored_body.extend_from_slice(&plain[edge..total_len - edge]);
+
+    // Encrypt with DXA v8 Key7 + NO_HEADPRESS (`huffman_kb = 1`).
+    let key_str = crate::crypto::WOLF_V2225_KEY_STRING;
+    let mut names = Vec::new();
+    names.extend_from_slice(&0u32.to_le_bytes());
+    let orig = b"Bgm.ogg";
+    let upper = b"BGM.OGG";
+    let padded = 8usize;
+    names.extend_from_slice(&2u16.to_le_bytes());
+    names.extend_from_slice(&0u16.to_le_bytes());
+    let mut u = vec![0u8; padded];
+    u[..upper.len()].copy_from_slice(upper);
+    let mut o = vec![0u8; padded];
+    o[..orig.len()].copy_from_slice(orig);
+    names.extend_from_slice(&u);
+    names.extend_from_slice(&o);
+    let file_start = names.len();
+
+    let mut files = vec![0u8; 72 * 2];
+    files[72..80].copy_from_slice(&4u64.to_le_bytes());
+    files[72 + 8..72 + 16].copy_from_slice(&0x20u64.to_le_bytes());
+    files[72 + 40..72 + 48].copy_from_slice(&0u64.to_le_bytes());
+    files[72 + 48..72 + 56].copy_from_slice(&(total_len as u64).to_le_bytes());
+    files[72 + 56..72 + 64].copy_from_slice(&u64::MAX.to_le_bytes()); // lz_size = None
+    files[72 + 64..72 + 72].copy_from_slice(&(huff_size as u64).to_le_bytes());
+
+    let dir_start = file_start + files.len();
+    let mut dirs = vec![0u8; 32];
+    dirs[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    dirs[16..24].copy_from_slice(&1u64.to_le_bytes());
+    dirs[24..32].copy_from_slice(&72u64.to_le_bytes());
+
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&names);
+    meta.extend_from_slice(&files);
+    meta.extend_from_slice(&dirs);
+
+    let data_start = 64u64;
+    let name_start = data_start + stored_body.len() as u64;
+    let mut header = [0u8; 64];
+    header[0..4].copy_from_slice(b"DX\x08\x00");
+    header[4..8].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+    header[8..16].copy_from_slice(&data_start.to_le_bytes());
+    header[16..24].copy_from_slice(&name_start.to_le_bytes());
+    header[24..32].copy_from_slice(&(file_start as u64).to_le_bytes());
+    header[32..40].copy_from_slice(&(dir_start as u64).to_le_bytes());
+    header[40..44].copy_from_slice(&932u32.to_le_bytes());
+    header[44..48].copy_from_slice(&0x0002u32.to_le_bytes());
+    header[48] = 1; // huffman_kb = 1
+
+    let mut body_key_buf = Vec::from(key_str);
+    body_key_buf.extend_from_slice(b"BGM.OGG");
+    let body_k7 = derive_dxa8_key7(&body_key_buf);
+    xor_cyclic_7(&mut stored_body, &body_k7, total_len as u64);
+
+    let meta_k7 = derive_dxa8_key7(key_str);
+    xor_cyclic_7(&mut meta, &meta_k7, 0);
+
+    let mut full = Vec::with_capacity(64 + stored_body.len() + meta.len());
+    full.extend_from_slice(&header);
+    full.extend_from_slice(&stored_body);
+    full.extend_from_slice(&meta);
+
+    let spy = Arc::new(CountingSource {
+        inner: MemorySource::new(full),
+        bytes_read: std::sync::atomic::AtomicU64::new(0),
+    });
+    let arch = DxaArchive::open(spy.clone(), &ArchiveOptions::default()).unwrap();
+    spy.bytes_read.store(0, Ordering::Relaxed);
+
+    // Opening the streaming source reads ONLY the ~2 KiB Huffman edge block, NOT the 32 KiB middle!
+    let stream = arch.open_source("Bgm.ogg").unwrap();
+    let bytes_at_open = spy.bytes_read.load(Ordering::Relaxed);
+    assert_eq!(bytes_at_open, huff_size as u64);
+    assert!(bytes_at_open < (middle_len / 4) as u64);
+
+    // Reading head & tail causes ZERO additional backend I/O!
+    let mut head_buf = vec![0u8; edge];
+    assert_eq!(stream.read_at(0, &mut head_buf).unwrap(), edge);
+    assert_eq!(head_buf, plain[..edge]);
+    let mut tail_buf = vec![0u8; edge];
+    assert_eq!(
+        stream
+            .read_at((total_len - edge) as u64, &mut tail_buf)
+            .unwrap(),
+        edge
+    );
+    assert_eq!(tail_buf, plain[total_len - edge..]);
+    assert_eq!(spy.bytes_read.load(Ordering::Relaxed), bytes_at_open);
+
+    // Full cross-boundary parity (head -> middle -> tail) matches `read_bytes` bit-for-bit.
+    assert_streaming_matches_read(&arch, "Bgm.ogg", &plain);
+    assert_eq!(arch.read_bytes("Bgm.ogg").unwrap(), plain);
+}

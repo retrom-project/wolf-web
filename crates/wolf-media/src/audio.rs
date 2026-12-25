@@ -8,6 +8,7 @@ mod format;
 mod loop_tags;
 mod midi;
 mod opus;
+mod source;
 mod stream;
 
 use std::sync::Arc;
@@ -26,7 +27,8 @@ pub use midi::{
     parse_midi_header,
 };
 pub use opus::{OpusHead, parse_opus_head};
-pub use stream::{AudioStream, audio_duration_ms};
+pub use source::AudioByteSource;
+pub use stream::{AudioStream, audio_duration_ms, audio_duration_ms_from_source};
 
 /// Minimum accepted audio sample rate in Hz.
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
@@ -157,3 +159,6 @@ pub fn validate_sample_rate(sample_rate: u32) -> Result<(), MediaError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod source_tests;

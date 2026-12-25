@@ -972,3 +972,88 @@ fn late_fallback_font_registration_relayouts_live_dynamic_text_pictures() {
         "relayout must preserve finished reveal state"
     );
 }
+
+#[test]
+fn streaming_bgm_reads_from_vfs_source_without_full_materialization_or_encoded_cache_bloat() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use wolf_core::host::AssetHost;
+    use wolf_vfs::RandomAccessSource;
+
+    struct CountingVfsSource {
+        data: Vec<u8>,
+        bytes_read: AtomicU64,
+    }
+    impl RandomAccessSource for CountingVfsSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> wolf_vfs::Result<usize> {
+            let Ok(start) = usize::try_from(offset) else {
+                return Ok(0);
+            };
+            if start >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - start).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    // 1.5 MiB WAV BGM (larger than 1 MiB SE cache ceiling).
+    let bgm_wav = make_mono_8bit_wav_bytes(22_050, 1_500_000);
+    let total_len = bgm_wav.len() as u64;
+    let spy = Arc::new(CountingVfsSource {
+        data: bgm_wav,
+        bytes_read: AtomicU64::new(0),
+    });
+
+    let mut bridge = WebHostBridge::new("scope:streaming-bgm-io", 44_100).unwrap();
+    bridge
+        .mount_sources(
+            vec![
+                ("Game.ini".into(), Arc::new(MemorySource::new(b"".to_vec()))),
+                ("BGM/large_theme.wav".into(), spy.clone()),
+            ],
+            &[],
+        )
+        .unwrap();
+
+    // Streaming BGM via StartVoice must NOT materialize the full file or populate encoded_audio_cache.
+    bridge
+        .apply_audio_command(&AudioCommand::StartVoice {
+            voice_id: 42,
+            bus: AudioBus::Bgm,
+            path: "BGM/large_theme.wav".into(),
+            gain: 256,
+            pan: 0,
+            pitch: 100,
+            seek_ms: 0,
+            loop_start_ms: 0,
+            looping: true,
+        })
+        .unwrap();
+    assert_eq!(bridge.encoded_audio_cache_bytes(), 0);
+    assert_eq!(bridge.se_pcm_cache_bytes(), 0);
+    assert_eq!(bridge.mixer().streaming_voice_count(), 1);
+    let bytes_after_start = spy.bytes_read.load(Ordering::Relaxed);
+    assert!(
+        bytes_after_start < total_len / 4,
+        "streaming BGM must not read full 1.5 MiB track at open (read {bytes_after_start}/{total_len})"
+    );
+
+    let mut pcm = vec![0.0f32; 512 * 2];
+    bridge.render_audio_f32(&mut pcm);
+    assert!(pcm.iter().any(|&s| s.abs() > 0.05));
+
+    // audio_duration_ms also streams via open_vfs_source without reading the full WAV payload.
+    spy.bytes_read.store(0, Ordering::Relaxed);
+    let dur = bridge
+        .assets
+        .audio_duration_ms("BGM/large_theme.wav")
+        .unwrap()
+        .expect("wav duration");
+    assert!((dur as i64 - 68_027).abs() <= 50, "dur={dur}");
+    assert!(spy.bytes_read.load(Ordering::Relaxed) < total_len / 4);
+}

@@ -7,13 +7,13 @@
 mod index;
 mod open;
 
-use crate::compression::{decode_dx_lz, decode_segmented_huffman};
+use crate::compression::{decode_dx_huffman, decode_dx_lz, decode_segmented_huffman};
 use crate::crypto::{
     WolfAes, derive_dxa8_key7, wolf_chacha20_xor, wolf_crypt_xor, xor_cyclic_7, xor_cyclic_12,
 };
 use crate::error::{Result, VfsError};
 use crate::path::{lookup_key, normalize_path};
-use crate::source::RandomAccessSource;
+use crate::source::{MemorySource, RandomAccessSource};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -178,13 +178,213 @@ enum DxaCipher {
 pub struct DxaArchive {
     source: Arc<dyn RandomAccessSource>,
     profile: ArchiveProfile,
-    cipher: DxaCipher,
+    cipher: Arc<DxaCipher>,
     huffman_kb: u8,
     data_start: u64,
     data_end: u64,
     limits: ArchiveLimits,
     /// Keyed by `lookup_key(&entry.path)` for case-insensitive NFC lookups.
     entries: BTreeMap<String, DxaEntry>,
+}
+
+/// Member-bound random-access cipher state (supports arbitrary stored-byte offsets for all 6 ciphers).
+struct MemberCipher {
+    cipher: Arc<DxaCipher>,
+    data_offset: u64,
+    member_size: u64,
+    v8_key7: Option<[u8; 7]>,
+}
+
+impl MemberCipher {
+    fn for_entry(cipher: &Arc<DxaCipher>, entry: &DxaEntry) -> Self {
+        let v8_key7 = if let DxaCipher::V8Key7(key_str) = cipher.as_ref() {
+            let total_len = key_str.len()
+                + entry
+                    .upper_key_components
+                    .iter()
+                    .map(Vec::len)
+                    .sum::<usize>();
+            let mut key_buf = Vec::with_capacity(total_len);
+            key_buf.extend_from_slice(key_str);
+            for comp in &entry.upper_key_components {
+                key_buf.extend_from_slice(comp);
+            }
+            Some(derive_dxa8_key7(&key_buf))
+        } else {
+            None
+        };
+        Self {
+            cipher: Arc::clone(cipher),
+            data_offset: entry.data_offset,
+            member_size: entry.size,
+            v8_key7,
+        }
+    }
+
+    fn decrypt_range(&self, stored_offset: u64, data: &mut [u8]) {
+        if data.is_empty() {
+            return;
+        }
+        match self.cipher.as_ref() {
+            DxaCipher::ClassicV5(key12) => {
+                xor_cyclic_12(data, key12, self.data_offset.wrapping_add(stored_offset));
+            }
+            DxaCipher::ClassicV6(key12) => {
+                xor_cyclic_12(data, key12, self.member_size.wrapping_add(stored_offset));
+            }
+            DxaCipher::V8Key7(_) => {
+                if let Some(k7) = &self.v8_key7 {
+                    xor_cyclic_7(data, k7, self.member_size.wrapping_add(stored_offset));
+                }
+            }
+            DxaCipher::V8WolfCrypt {
+                crypt_version,
+                outer_key,
+                inner_key,
+                aes,
+                body_len,
+                archive_len,
+            } => {
+                let start = self.data_offset.wrapping_add(stored_offset);
+                let end = start.saturating_add(data.len() as u64);
+
+                // 1. Outer WolfCrypt XOR applies to archive byte range `[64 .. archive_len - 64)`.
+                let outer_end = archive_len.saturating_sub(64);
+                let ov_start = start.max(64);
+                let ov_end = end.min(outer_end);
+                if ov_start < ov_end {
+                    let rel_s = (ov_start - start) as usize;
+                    let rel_e = (ov_end - start) as usize;
+                    wolf_crypt_xor(&mut data[rel_s..rel_e], outer_key, ov_start, *crypt_version);
+                }
+
+                // 2. AES-CTR body prefix applies to archive byte range `[64 .. 64 + body_len)`.
+                let aes_end = 64u64.saturating_add(*body_len);
+                let aes_s = start.max(64);
+                let aes_e = end.min(aes_end);
+                if aes_s < aes_e {
+                    let rel_s = (aes_s - start) as usize;
+                    let rel_e = (aes_e - start) as usize;
+                    aes.crypt_at_byte_offset(aes_s - 64, &mut data[rel_s..rel_e]);
+                }
+
+                // 3. Inner per-member WolfCrypt XOR starts at `entry.size + stored_offset`.
+                wolf_crypt_xor(
+                    data,
+                    inner_key,
+                    self.member_size.wrapping_add(stored_offset),
+                    *crypt_version,
+                );
+            }
+            DxaCipher::V8ChaCha20 { key, nonce } => {
+                wolf_chacha20_xor(
+                    key,
+                    nonce,
+                    self.data_offset.wrapping_add(stored_offset),
+                    data,
+                );
+            }
+            DxaCipher::V8Plain => {}
+        }
+    }
+}
+
+/// Zero-materialization streaming view over an uncompressed (possibly encrypted) DXA member.
+struct DxaMemberSource {
+    source: Arc<dyn RandomAccessSource>,
+    cipher: MemberCipher,
+    len: u64,
+}
+
+impl RandomAccessSource for DxaMemberSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() || offset >= self.len {
+            return Ok(0);
+        }
+        let max = usize::try_from(self.len - offset).unwrap_or(usize::MAX);
+        let to_read = buf.len().min(max);
+        let abs_offset = self
+            .cipher
+            .data_offset
+            .checked_add(offset)
+            .ok_or_else(|| corrupt("member read offset overflow"))?;
+        let n = self.source.read_at(abs_offset, &mut buf[..to_read])?;
+        self.cipher.decrypt_range(offset, &mut buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Low-memory streaming view over an edge-Huffman-only (`lz_size == None`, segmented Huffman)
+/// DXA v8 member: decodes only the small `2 * edge` Huffman block (e.g. 64 KiB) up front and
+/// streams/decrypts the uncompresed middle bytes directly from the underlying archive source.
+struct DxaEdgeHuffmanSource {
+    source: Arc<dyn RandomAccessSource>,
+    cipher: MemberCipher,
+    edges: Arc<[u8]>,
+    edge_len: u64,
+    total_len: u64,
+    middle_stored_offset: u64,
+}
+
+impl RandomAccessSource for DxaEdgeHuffmanSource {
+    fn len(&self) -> u64 {
+        self.total_len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() || offset >= self.total_len {
+            return Ok(0);
+        }
+        let max = usize::try_from(self.total_len - offset).unwrap_or(usize::MAX);
+        let to_read = buf.len().min(max);
+        let tail_start = self.total_len - self.edge_len;
+
+        let mut written = 0usize;
+        while written < to_read {
+            let pos = offset + written as u64;
+            let rem = to_read - written;
+            if pos < self.edge_len {
+                let avail = (self.edge_len - pos) as usize;
+                let take = rem.min(avail);
+                let src_start = pos as usize;
+                buf[written..written + take]
+                    .copy_from_slice(&self.edges[src_start..src_start + take]);
+                written += take;
+            } else if pos < tail_start {
+                let avail = usize::try_from(tail_start - pos).unwrap_or(usize::MAX);
+                let take = rem.min(avail);
+                let stored_off = self.middle_stored_offset + (pos - self.edge_len);
+                let abs_off = self
+                    .cipher
+                    .data_offset
+                    .checked_add(stored_off)
+                    .ok_or_else(|| corrupt("edge-huffman middle offset overflow"))?;
+                let n = self
+                    .source
+                    .read_at(abs_off, &mut buf[written..written + take])?;
+                if n == 0 {
+                    break;
+                }
+                self.cipher
+                    .decrypt_range(stored_off, &mut buf[written..written + n]);
+                written += n;
+            } else {
+                let tail_off = (pos - tail_start) as usize;
+                let edge_usize = self.edge_len as usize;
+                let avail = edge_usize.saturating_sub(tail_off);
+                let take = rem.min(avail);
+                let src_start = edge_usize + tail_off;
+                buf[written..written + take]
+                    .copy_from_slice(&self.edges[src_start..src_start + take]);
+                written += take;
+            }
+        }
+        Ok(written)
+    }
 }
 
 fn corrupt(detail: impl Into<String>) -> VfsError {
@@ -326,22 +526,44 @@ impl DxaArchive {
             });
         }
 
-        // Streaming read of ONLY this member's stored byte range.
-        let mut data =
-            self.source
-                .read_vec_at(entry.data_offset, stored_len, self.limits.max_member_bytes)?;
+        let inter_len = usize::try_from(entry.lz_size.unwrap_or(entry.size))
+            .map_err(|_| corrupt("intermediate size exceeds usize"))?;
+        if inter_len > self.limits.max_member_bytes {
+            return Err(VfsError::BudgetExceeded {
+                kind: "dxa intermediate member",
+                actual: inter_len as u64,
+                limit: self.limits.max_member_bytes as u64,
+            });
+        }
+        let end = entry
+            .data_offset
+            .checked_add(stored_len_u64)
+            .ok_or_else(|| corrupt("member stored range overflow"))?;
+        if end > self.source.len() {
+            return Err(corrupt(format!(
+                "member '{}' stored range {}..{end} exceeds archive length {}",
+                entry.path,
+                entry.data_offset,
+                self.source.len()
+            )));
+        }
+
+        // Pre-allocate `stored_len.max(inter_len)` so segmented Huffman can shift the middle
+        // payload in place without a 2× peak allocation.
+        let alloc_len = stored_len.max(inter_len);
+        let mut data = Vec::with_capacity(alloc_len);
+        data.resize(stored_len, 0);
+        self.source.read_exact_at(entry.data_offset, &mut data)?;
 
         // Decrypt according to the archive's cipher profile.
-        self.decrypt_member(entry, stored_len_u64, &mut data);
+        self.decrypt_member_range(entry, 0, &mut data);
 
-        // Decompress Huffman (full or segmented) if present.
+        // Decompress Huffman (full or segmented in-place) if present.
         if let Some(huff_size_u64) = entry.huffman_size {
             let huff_size = usize::try_from(huff_size_u64)
                 .map_err(|_| corrupt("huffman_size exceeds usize"))?;
-            let inter_len = usize::try_from(entry.lz_size.unwrap_or(entry.size))
-                .map_err(|_| corrupt("intermediate size exceeds usize"))?;
             data = decode_segmented_huffman(
-                &data,
+                data,
                 huff_size,
                 inter_len,
                 self.huffman_kb,
@@ -365,68 +587,99 @@ impl DxaArchive {
         Ok(data)
     }
 
-    fn decrypt_member(&self, entry: &DxaEntry, stored_len_u64: u64, data: &mut [u8]) {
-        match &self.cipher {
-            DxaCipher::ClassicV5(key12) => {
-                xor_cyclic_12(data, key12, entry.data_offset);
-            }
-            DxaCipher::ClassicV6(key12) => {
-                xor_cyclic_12(data, key12, entry.size);
-            }
-            DxaCipher::V8Key7(key_str) => {
-                let total_len = key_str.len()
-                    + entry
-                        .upper_key_components
-                        .iter()
-                        .map(Vec::len)
-                        .sum::<usize>();
-                let mut key_buf = Vec::with_capacity(total_len);
-                key_buf.extend_from_slice(key_str);
-                for comp in &entry.upper_key_components {
-                    key_buf.extend_from_slice(comp);
-                }
-                let k7 = derive_dxa8_key7(&key_buf);
-                xor_cyclic_7(data, &k7, entry.size);
-            }
-            DxaCipher::V8WolfCrypt {
-                crypt_version,
-                outer_key,
-                inner_key,
-                aes,
-                body_len,
-                archive_len,
-            } => {
-                let start = entry.data_offset;
-                let end = start + stored_len_u64;
-
-                // 1. Outer WolfCrypt XOR applies to archive byte range `[64 .. archive_len - 64)`.
-                let outer_end = archive_len.saturating_sub(64);
-                let ov_start = start.max(64);
-                let ov_end = end.min(outer_end);
-                if ov_start < ov_end {
-                    let rel_s = (ov_start - start) as usize;
-                    let rel_e = (ov_end - start) as usize;
-                    wolf_crypt_xor(&mut data[rel_s..rel_e], outer_key, ov_start, *crypt_version);
-                }
-
-                // 2. AES-CTR body prefix applies to archive byte range `[64 .. 64 + body_len)`.
-                let aes_end = 64u64.saturating_add(*body_len);
-                let aes_s = start.max(64);
-                let aes_e = end.min(aes_end);
-                if aes_s < aes_e {
-                    let rel_s = (aes_s - start) as usize;
-                    let rel_e = (aes_e - start) as usize;
-                    aes.crypt_at_byte_offset(aes_s - 64, &mut data[rel_s..rel_e]);
-                }
-
-                // 3. Inner per-member WolfCrypt XOR starts at `entry.size`.
-                wolf_crypt_xor(data, inner_key, entry.size, *crypt_version);
-            }
-            DxaCipher::V8ChaCha20 { key, nonce } => {
-                wolf_chacha20_xor(key, nonce, entry.data_offset, data);
-            }
-            DxaCipher::V8Plain => {}
+    /// Opens a random-access streaming view over a single archive member.
+    ///
+    /// - Pure uncompressed members stream & decrypt on demand with O(1) RAM.
+    /// - Edge-segmented Huffman-only members (`lz_size == None`, `huffman_kb != 255`,
+    ///   `size > 2 * edge`) decode only the small `2 * edge` block (typically 64 KiB) up front
+    ///   and stream/decrypt the middle payload on demand.
+    /// - LZ-compressed or non-segmented Huffman members fall back to `MemorySource`.
+    pub fn open_entry_source(&self, entry: &DxaEntry) -> Result<Arc<dyn RandomAccessSource>> {
+        let stored_len_u64 = compute_stored_len(
+            entry.size,
+            entry.lz_size,
+            entry.huffman_size,
+            self.huffman_kb,
+        )?;
+        let end = entry
+            .data_offset
+            .checked_add(stored_len_u64)
+            .ok_or_else(|| corrupt("member stored range overflow"))?;
+        if end > self.source.len() {
+            return Err(corrupt(format!(
+                "member '{}' stored range {}..{end} exceeds archive length {}",
+                entry.path,
+                entry.data_offset,
+                self.source.len()
+            )));
         }
+
+        if entry.lz_size.is_none() && entry.huffman_size.is_none() {
+            let cipher = MemberCipher::for_entry(&self.cipher, entry);
+            return Ok(Arc::new(DxaMemberSource {
+                source: Arc::clone(&self.source),
+                cipher,
+                len: entry.size,
+            }));
+        }
+
+        if entry.lz_size.is_none()
+            && let Some(huff_size_u64) = entry.huffman_size
+            && self.huffman_kb != 255
+        {
+            let edge_u64 = u64::from(self.huffman_kb).saturating_mul(1024);
+            if edge_u64 > 0 && entry.size > edge_u64.saturating_mul(2) {
+                let huff_size = usize::try_from(huff_size_u64)
+                    .map_err(|_| corrupt("huffman_size exceeds usize"))?;
+                let expected_edges = usize::try_from(edge_u64.saturating_mul(2))
+                    .map_err(|_| corrupt("huffman edge size exceeds usize"))?;
+                let expected_middle = entry.size - edge_u64 * 2;
+                if stored_len_u64 != huff_size_u64.saturating_add(expected_middle) {
+                    return Err(corrupt(format!(
+                        "member '{}' segmented Huffman stored size mismatch",
+                        entry.path
+                    )));
+                }
+                let cipher = MemberCipher::for_entry(&self.cipher, entry);
+                let mut raw_huff = self.source.read_vec_at(
+                    entry.data_offset,
+                    huff_size,
+                    self.limits.max_member_bytes,
+                )?;
+                cipher.decrypt_range(0, &mut raw_huff);
+                let expanded = decode_dx_huffman(&raw_huff, expected_edges)?;
+                if expanded.len() != expected_edges {
+                    return Err(corrupt(format!(
+                        "member '{}' edge Huffman length {} != {expected_edges}",
+                        entry.path,
+                        expanded.len()
+                    )));
+                }
+                return Ok(Arc::new(DxaEdgeHuffmanSource {
+                    source: Arc::clone(&self.source),
+                    cipher,
+                    edges: Arc::from(expanded),
+                    edge_len: edge_u64,
+                    total_len: entry.size,
+                    middle_stored_offset: huff_size_u64,
+                }));
+            }
+        }
+
+        Ok(Arc::new(MemorySource::new(self.read_entry(entry)?)))
+    }
+
+    fn decrypt_member_range(&self, entry: &DxaEntry, stored_offset: u64, data: &mut [u8]) {
+        let cipher = MemberCipher::for_entry(&self.cipher, entry);
+        cipher.decrypt_range(stored_offset, data);
+    }
+
+    /// Looks up `path` (case-insensitive NFC) and returns a streaming random-access source.
+    pub fn open_source(&self, path: &str) -> Result<Arc<dyn RandomAccessSource>> {
+        let entry = self
+            .get(path)
+            .ok_or_else(|| VfsError::NotFound(path.to_owned()))?;
+        self.open_entry_source(entry)
     }
 
     /// Looks up `path` (case-insensitive NFC) and streams/decrypts/decompresses its bytes.

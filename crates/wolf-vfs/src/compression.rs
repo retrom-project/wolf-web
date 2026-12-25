@@ -328,13 +328,12 @@ pub fn decode_dx_huffman(src: &[u8], cap: usize) -> Result<Vec<u8>> {
 
 /// Decodes either a full or edge-segmented (`huffman_kb`) DXArchive v8 Huffman member.
 ///
-/// When `huffman_kb == 255` or `expected_len <= 2 * huffman_kb * 1024`, the entire
-/// intermediate stream is stored in the Huffman block (`raw[..huffman_size]`).
-/// Otherwise, the first `edge = huffman_kb * 1024` bytes and last `edge` bytes are
-/// concatenated and Huffman-compressed into `raw[..huffman_size]`, while the middle
-/// `expected_len - 2 * edge` bytes are stored raw in `raw[huffman_size..]`.
+/// Takes ownership of `raw` so segmented members (`huffman_kb != 255` and
+/// `expected_len > 2 * huffman_kb * 1024`) shift their raw middle bytes in place via
+/// `copy_within` instead of allocating a second full-member buffer (1× peak memory when
+/// `raw` is pre-reserved to `stored_len.max(expected_len)`).
 pub fn decode_segmented_huffman(
-    raw: &[u8],
+    mut raw: Vec<u8>,
     huffman_size: usize,
     expected_len: usize,
     huffman_kb: u8,
@@ -389,24 +388,24 @@ pub fn decode_segmented_huffman(
         return Ok(expanded);
     }
 
-    let middle = &raw[huffman_size..];
+    let middle_len = raw.len() - huffman_size;
     let expected_middle = expected_len - edge * 2;
-    if middle.len() != expected_middle {
+    if middle_len != expected_middle {
         return Err(decomp_err(
             "dx-huffman",
-            format!(
-                "middle segment length {} != expected {expected_middle}",
-                middle.len()
-            ),
+            format!("middle segment length {middle_len} != expected {expected_middle}"),
         ));
     }
 
-    let mut out = Vec::with_capacity(expected_len);
-    out.extend_from_slice(&expanded[..edge]);
-    out.extend_from_slice(middle);
-    out.extend_from_slice(&expanded[edge..]);
-    Ok(out)
+    if expected_len > raw.len() {
+        raw.resize(expected_len, 0);
+    }
+    raw.copy_within(huffman_size..huffman_size + expected_middle, edge);
+    raw[..edge].copy_from_slice(&expanded[..edge]);
+    raw[edge + expected_middle..expected_len].copy_from_slice(&expanded[edge..]);
+    raw.truncate(expected_len);
+    Ok(raw)
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

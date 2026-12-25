@@ -494,6 +494,52 @@ impl WolfVfs {
         }
     }
 
+    /// Opens a streaming random-access view over a mounted asset without materializing
+    /// uncompressed or edge-Huffman-only archive members (or loose files) in RAM.
+    pub fn open_source(&self, path: &str) -> Result<Arc<dyn RandomAccessSource>> {
+        let entry = self
+            .resolve(path)?
+            .ok_or_else(|| VfsError::NotFound(path.to_owned()))?;
+        match &entry.backing {
+            EntryBacking::Archive {
+                archive_index,
+                inner_key,
+            } => {
+                let mounted = &self.archives[*archive_index];
+                let dxa_entry: &DxaEntry = mounted
+                    .archive
+                    .get(inner_key)
+                    .ok_or_else(|| VfsError::NotFound(entry.path.clone()))?;
+                mounted.archive.open_entry_source(dxa_entry)
+            }
+            EntryBacking::Loose { source, .. } => Ok(Arc::clone(source)),
+        }
+    }
+
+    /// Opens a streaming random-access view over an asset, transparently decrypting it
+    /// into a `MemorySource` only if its leading bytes carry the `WOLFX` container magic.
+    pub fn open_wolfx_source(
+        &self,
+        path: &str,
+        candidate_keys: &[&[u8]],
+    ) -> Result<Arc<dyn RandomAccessSource>> {
+        let src = self.open_source(path)?;
+        let mut magic = [0u8; 8];
+        let n = src.read_at(0, &mut magic)?;
+        if is_wolfx(&magic[..n]) {
+            let len = usize::try_from(src.len()).map_err(|_| VfsError::BudgetExceeded {
+                kind: "wolfx file size",
+                actual: src.len(),
+                limit: self.options.limits.max_member_bytes as u64,
+            })?;
+            let raw = src.read_vec_at(0, len, self.options.limits.max_member_bytes)?;
+            let plain = decrypt_wolfx(&raw, candidate_keys)?;
+            Ok(Arc::new(MemorySource::new(plain)))
+        } else {
+            Ok(src)
+        }
+    }
+
     /// Reads the exact raw bytes of a mounted asset (archive member or loose file) on demand.
     pub fn read_bytes(&self, path: &str) -> Result<Vec<u8>> {
         let entry = self

@@ -135,7 +135,7 @@ impl DxaArchive {
         Ok(Self {
             source,
             profile: ArchiveProfile::DxaV8Plain,
-            cipher: DxaCipher::V8Plain,
+            cipher: Arc::new(DxaCipher::V8Plain),
             huffman_kb: common.huffman_kb,
             data_start: fields.data_start,
             data_end: fields.name_start,
@@ -171,10 +171,10 @@ impl DxaArchive {
             profile: ArchiveProfile::DxaV8ChaCha20 {
                 crypt_version: common.crypt_version,
             },
-            cipher: DxaCipher::V8ChaCha20 {
+            cipher: Arc::new(DxaCipher::V8ChaCha20 {
                 key: cc_key,
                 nonce: cc_nonce,
-            },
+            }),
             huffman_kb: common.huffman_kb,
             data_start: fields.data_start,
             data_end: fields.name_start,
@@ -268,14 +268,14 @@ impl DxaArchive {
                 crypt_version,
                 pro_protected: crypt_version >= 1000 || options.pro_key.is_some(),
             },
-            cipher: DxaCipher::V8WolfCrypt {
+            cipher: Arc::new(DxaCipher::V8WolfCrypt {
                 crypt_version,
                 outer_key,
                 inner_key,
                 aes,
                 body_len,
                 archive_len: file_len,
-            },
+            }),
             huffman_kb: common.huffman_kb,
             data_start: fields.data_start,
             data_end: fields.name_start,
@@ -343,7 +343,7 @@ impl DxaArchive {
                     crypt_version,
                     key_label: label,
                 },
-                cipher: DxaCipher::V8Key7(key_str.to_vec()),
+                cipher: Arc::new(DxaCipher::V8Key7(key_str.to_vec())),
                 huffman_kb: common.huffman_kb,
                 data_start: fields.data_start,
                 data_end: fields.name_start,
@@ -531,7 +531,7 @@ impl DxaArchive {
                 format_version: ver,
                 key_label: label,
             },
-            cipher: DxaCipher::ClassicV5(key12),
+            cipher: Arc::new(DxaCipher::ClassicV5(key12)),
             huffman_kb: 255,
             data_start,
             data_end: name_start,
@@ -596,7 +596,7 @@ impl DxaArchive {
         Ok(Some(Self {
             source: Arc::clone(source),
             profile: ArchiveProfile::DxaV6 { key_label: label },
-            cipher: DxaCipher::ClassicV6(key12),
+            cipher: Arc::new(DxaCipher::ClassicV6(key12)),
             huffman_kb: 255,
             data_start,
             data_end: name_start,

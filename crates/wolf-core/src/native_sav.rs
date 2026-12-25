@@ -22,7 +22,8 @@ mod writer;
 pub use crypto::{decrypt_native_sav, encrypt_native_sav};
 pub use export::{
     DEFAULT_EXPORT_ENCRYPTION_MODE, DEFAULT_EXPORT_SAVE_VERSION, NativeSavExportOptions,
-    encode_native_sav, export_snapshot_to_native_sav, snapshot_to_decoded_native_sav,
+    NativeSavExportResult, encode_native_sav, export_snapshot_to_native_sav,
+    export_snapshot_to_native_sav_with_metadata, snapshot_to_decoded_native_sav,
 };
 pub(crate) use import::{
     NativeSavImportCtx, NativeSavImportOutcome, import_decoded_native_sav_to_snapshot,

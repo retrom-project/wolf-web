@@ -196,7 +196,7 @@ impl WolfEngine {
     }
 }
 
-pub(super) fn resolve_map_path(world: &WorldState, map_id: u32) -> Result<String, EngineError> {
+pub(crate) fn resolve_map_path(world: &WorldState, map_id: u32) -> Result<String, EngineError> {
     let raw = world.databases.read_text(DatabaseAddress {
         kind: DatabaseKind::System,
         type_id: 0,

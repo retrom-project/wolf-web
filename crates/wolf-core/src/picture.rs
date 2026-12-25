@@ -20,13 +20,15 @@ pub use entry::{CaptureRequest, PictureSource, ShapeKind};
 pub use tweens::{ScreenToneFlash, SwingState};
 
 use crate::host::VideoCommand;
-use crate::render_scene::{DynamicRgbaImage, SceneZoom, ScreenMaskOp};
+use crate::render_scene::{BlendMode, DynamicRgbaImage, PictureFilter, SceneZoom, ScreenMaskOp};
 use crate::rich_text::TextReveal;
 use entry::{PictureEntry, QueuedCommand, TransitionSlot};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
-use tweens::{BlurTween, HsbTween, ZoomTween};
+use tweens::{
+    AxisTween, BlurTween, ColorTransition, FrameAnimation, Geometry, HsbTween, ZoomTween,
+};
 
 const MAX_DURATION: i32 = 1_000_000;
 /// Active picture slot cap (`65_536` accommodates large map-linked picture layers such as
@@ -420,6 +422,199 @@ impl PictureManager {
             self.next_dynamic_image_id = next_dyn;
         }
     }
+
+    /// Restores a static image picture imported from a PC native WOLF `.sav` Section 6 entry.
+    pub(crate) fn restore_native_image_picture(&mut self, spec: NativeImagePicRestore) {
+        if self.pictures.len() >= MAX_PICTURES {
+            return;
+        }
+        let cols = spec.div[0].clamp(1, 4096);
+        let rows = spec.div[1].clamp(1, 4096);
+        let frames = if cols > 1 || rows > 1 {
+            let total = cols.saturating_mul(rows).max(1);
+            let base = spec.pattern.clamp(1, total);
+            Some(FrameAnimation {
+                columns: cols,
+                rows,
+                base,
+                first: base,
+                last: base,
+                current: base,
+                remaining: 0,
+                duration: 0,
+                mode: 0,
+            })
+        } else {
+            None
+        };
+        let geom = Geometry {
+            x: spec.pos[0],
+            y: spec.pos[1],
+            scale: spec.scale[0].clamp(0, 10_000),
+            scale_y: spec.scale[1].clamp(0, 10_000),
+            rotation: spec.rotation,
+            opacity: spec.opacity.clamp(0, 255),
+            color: spec.color.map(|c| c.clamp(0, 200)),
+        };
+        let entry = PictureEntry {
+            source: PictureSource::Image {
+                path: spec.path.clone(),
+                sheet_size: [spec.sheet_size[0].max(1), spec.sheet_size[1].max(1)],
+                crop: None,
+            },
+            frames,
+            text_reveal: None,
+            path: spec.path,
+            anchor: if spec.anchor <= 8 { spec.anchor } else { 0 },
+            blend: spec.blend,
+            from: geom,
+            to: geom,
+            duration: 0,
+            remaining: 0,
+            deleting: false,
+            swing: None,
+            scale_effect: AxisTween::zero(),
+            zoom: ZoomTween::default(),
+            scale_pulse: None,
+            offset_effect: AxisTween::zero(),
+            opacity_effect: AxisTween::zero(),
+            color_effect: None,
+            color_flash: None,
+            color_overlay: None,
+            color_transition: ColorTransition::default(),
+            pending: false,
+            masked: spec.masked,
+            map_relative: spec.map_relative,
+            from_corners: None,
+            to_corners: None,
+            rot_scale_offset: AxisTween::zero(),
+            rotation_effect: AxisTween::zero(),
+            conversion_filters: PictureFilter::default(),
+            draw_priority: 0,
+            sharp: false,
+            attached_actor: None,
+            ignore_map_zoom: false,
+            attached_offset: [0, 0],
+            attached_actor_present: true,
+            attached_actor_orphaned: false,
+            elapsed_frames: 0,
+        };
+        self.pictures.insert(spec.id, entry);
+    }
+
+    /// Restores a dynamic text picture imported from a PC native WOLF `.sav` Section 6 entry.
+    pub(crate) fn restore_native_text_picture(&mut self, spec: NativeTextPicRestore) {
+        if self.pictures.len() >= MAX_PICTURES {
+            return;
+        }
+        let revision = self.next_text_revision;
+        self.next_text_revision = self.next_text_revision.saturating_add(1);
+        let size = [
+            spec.reveal.canvas_size[0].max(1),
+            spec.reveal.canvas_size[1].max(1),
+        ];
+        let geom = Geometry {
+            x: spec.pos[0],
+            y: spec.pos[1],
+            scale: spec.scale[0].clamp(0, 10_000),
+            scale_y: spec.scale[1].clamp(0, 10_000),
+            rotation: spec.rotation,
+            opacity: spec.opacity.clamp(0, 255),
+            color: spec.color.map(|c| c.clamp(0, 200)),
+        };
+        let entry = PictureEntry {
+            source: PictureSource::DynamicText {
+                picture_id: spec.id,
+                source_text: spec.source_text.clone(),
+                revision,
+                size,
+            },
+            frames: None,
+            text_reveal: Some(spec.reveal),
+            path: spec.source_text,
+            anchor: if spec.anchor <= 8 { spec.anchor } else { 0 },
+            blend: spec.blend,
+            from: geom,
+            to: geom,
+            duration: 0,
+            remaining: 0,
+            deleting: false,
+            swing: None,
+            scale_effect: AxisTween::zero(),
+            zoom: ZoomTween::default(),
+            scale_pulse: None,
+            offset_effect: AxisTween::zero(),
+            opacity_effect: AxisTween::zero(),
+            color_effect: None,
+            color_flash: None,
+            color_overlay: None,
+            color_transition: ColorTransition::default(),
+            pending: false,
+            masked: spec.masked,
+            map_relative: spec.map_relative,
+            from_corners: None,
+            to_corners: None,
+            rot_scale_offset: AxisTween::zero(),
+            rotation_effect: AxisTween::zero(),
+            conversion_filters: PictureFilter::default(),
+            draw_priority: 0,
+            sharp: false,
+            attached_actor: None,
+            ignore_map_zoom: false,
+            attached_offset: [0, 0],
+            attached_actor_present: true,
+            attached_actor_orphaned: false,
+            elapsed_frames: 0,
+        };
+        self.pictures.insert(spec.id, entry);
+    }
+
+    /// Restores active map/scene zoom from a PC native WOLF `.sav` Section 2 entry.
+    pub(crate) fn set_native_scene_zoom(&mut self, center: [i32; 2], percent: i32) {
+        if percent > 0 && percent != 100 {
+            let clamped = [center[0], center[1], percent.clamp(1, 10_000)];
+            self.scene_zoom = ZoomTween {
+                from: clamped,
+                to: clamped,
+                duration: 0,
+                remaining: 0,
+            };
+        }
+    }
+}
+
+/// Parameters for restoring a static image picture from a PC native `.sav` file.
+pub(crate) struct NativeImagePicRestore {
+    pub id: i32,
+    pub path: String,
+    pub sheet_size: [u32; 2],
+    pub anchor: u32,
+    pub blend: BlendMode,
+    pub pos: [i32; 2],
+    pub div: [i32; 2],
+    pub pattern: i32,
+    pub opacity: i32,
+    pub scale: [i32; 2],
+    pub rotation: i32,
+    pub color: [i32; 3],
+    pub map_relative: bool,
+    pub masked: bool,
+}
+
+/// Parameters for restoring a dynamic text picture from a PC native `.sav` file.
+pub(crate) struct NativeTextPicRestore {
+    pub id: i32,
+    pub source_text: String,
+    pub reveal: TextReveal,
+    pub anchor: u32,
+    pub blend: BlendMode,
+    pub pos: [i32; 2],
+    pub opacity: i32,
+    pub scale: [i32; 2],
+    pub rotation: i32,
+    pub color: [i32; 3],
+    pub map_relative: bool,
+    pub masked: bool,
 }
 
 pub(super) fn validate_duration(duration: i32) -> Result<(), PictureError> {

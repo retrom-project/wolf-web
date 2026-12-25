@@ -11,6 +11,8 @@ mod overlay;
 mod save_state;
 mod tick;
 
+pub(crate) use map::resolve_map_path;
+
 use crate::audio::{AudioController, AudioError};
 use crate::host::{AudioCommand, Diagnostic, ExecutionMode, HostError, VideoCommand};
 use crate::picture::{PictureError, PictureManager};

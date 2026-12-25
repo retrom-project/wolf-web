@@ -28,6 +28,8 @@ fn make_snapshot(identity: &str, v5: i32, s2: &str) -> EngineSnapshot {
         header: SaveHeader {
             format_version: SAVE_FORMAT_VERSION,
             game_identity: identity.to_owned(),
+            origin: SaveOrigin::WolfWeb,
+            sav_title: None,
             map_id: 3,
             tick_count: 1200,
             player_tile: [4, 5],
@@ -246,6 +248,8 @@ fn make_large_realistic_snapshot(identity: &str) -> EngineSnapshot {
         header: SaveHeader {
             format_version: SAVE_FORMAT_VERSION,
             game_identity: identity.to_owned(),
+            origin: SaveOrigin::WolfWeb,
+            sav_title: None,
             map_id: 4,
             tick_count: 9876,
             player_tile: [12, 34],

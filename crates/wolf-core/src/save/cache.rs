@@ -3,6 +3,7 @@
 use super::{SaveError, SaveSlotRef, decode_world_view, read_slot_bytes_with_assets};
 use crate::host::{AssetHost, SaveStore};
 use crate::world::{DatabaseBank, WorldState};
+use wolf_data::TextEncoding;
 
 /// Maximum number of decoded world views retained by [`SaveReadCache`].
 pub const MAX_SAVE_READ_CACHE_ENTRIES: usize = 32;
@@ -20,6 +21,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 struct SaveReadCacheEntry {
     slot_key: String,
     expected_identity: String,
+    text_encoding: TextEncoding,
     has_vfs_assets: bool,
     store_revision: Option<u64>,
     verified_epoch: u64,
@@ -105,6 +107,7 @@ impl SaveReadCache {
         target: &SaveSlotRef,
         expected_identity: &str,
         live_databases: &DatabaseBank,
+        text_encoding: TextEncoding,
         assets: Option<&mut (dyn AssetHost + '_)>,
     ) -> Result<Option<&WorldState>, SaveError> {
         let slot_key = target.canonical_path();
@@ -115,6 +118,7 @@ impl SaveReadCache {
         if let Some(idx) = self.entries.iter().position(|e| {
             e.slot_key == slot_key
                 && e.expected_identity == expected_identity
+                && e.text_encoding == text_encoding
                 && e.has_vfs_assets == has_vfs_assets
         }) {
             // Fast path 1: already verified during this exclusive tick borrow.
@@ -154,7 +158,8 @@ impl SaveReadCache {
                         self.touch_mru(idx);
                         return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
                     }
-                    let mut world = decode_world_view(&bytes, expected_identity, live_databases);
+                    let mut world =
+                        decode_world_view(&bytes, expected_identity, live_databases, text_encoding);
                     if let Some(ref mut w) = world {
                         w.databases.attach_boot_static_from(live_databases);
                     }
@@ -177,7 +182,8 @@ impl SaveReadCache {
                 Some(bytes) => {
                     let len = bytes.len();
                     let hash = fnv1a_64(&bytes);
-                    let decoded = decode_world_view(&bytes, expected_identity, live_databases);
+                    let decoded =
+                        decode_world_view(&bytes, expected_identity, live_databases, text_encoding);
                     self.decode_count = self.decode_count.saturating_add(1);
                     (len, hash, decoded)
                 }
@@ -191,6 +197,7 @@ impl SaveReadCache {
         self.entries.push(SaveReadCacheEntry {
             slot_key,
             expected_identity: expected_identity.to_owned(),
+            text_encoding,
             has_vfs_assets,
             store_revision: store_rev,
             verified_epoch: tick_epoch,

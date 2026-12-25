@@ -280,6 +280,7 @@ fn init_boot_world_state(
     world.systems.set_string(71, String::new())?;
 
     apply_game_config_world_flags(&mut world, game_config);
+    world.text_encoding = resolve_effective_text_encoding(game_config, parse_opts);
     world.ascii_ui_labels = world.game_language_id != 1
         || parse_opts.cjk_hint.is_some()
         || matches!(parse_opts.encoding, TextEncoding::Gbk | TextEncoding::Big5);
@@ -303,6 +304,22 @@ fn init_boot_world_state(
 pub(super) enum BootSysInitMode {
     ColdBoot,
     RestoreBackfill,
+}
+
+/// Resolves the project-wide effective text encoding from `Game.dat` + `ParseOptions`.
+pub(super) const fn resolve_effective_text_encoding(
+    game_config: &GameConfig,
+    parse_opts: &ParseOptions,
+) -> TextEncoding {
+    if game_config.is_utf8 {
+        TextEncoding::Utf8
+    } else if !matches!(parse_opts.encoding, TextEncoding::Auto) {
+        parse_opts.encoding
+    } else if let Some(hint) = parse_opts.cjk_hint {
+        hint
+    } else {
+        TextEncoding::Auto
+    }
 }
 
 /// Applies static `Game.dat` configuration flags onto `world` (used both on cold boot and after

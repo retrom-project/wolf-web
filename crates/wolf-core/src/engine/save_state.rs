@@ -2,14 +2,18 @@
 
 use super::boot::{
     BootSysInitMode, apply_boot_system_defaults, apply_game_config_world_flags,
-    resolve_base_screen_scale, sync_readonly_config_sys_vars,
+    resolve_base_screen_scale, resolve_effective_text_encoding, sync_readonly_config_sys_vars,
 };
 use super::map::resolve_map_path;
 use super::{EngineError, WolfEngine};
 use crate::host::{AssetHost, SaveStore};
+use crate::native_sav::{
+    NativeSavImportCtx, NativeSavImportOutcome, import_native_sav_to_snapshot,
+};
 use crate::rich_text::resolve_rich_text_cursor_scale;
 use crate::save::{
-    EngineSnapshot, SAVE_FORMAT_VERSION, SaveError, SaveHeader, SaveSlotRef, load_snapshot,
+    EngineSnapshot, SAVE_FORMAT_VERSION, SAVE_MAGIC, SaveError, SaveHeader, SaveOrigin,
+    SaveSlotRef, load_snapshot, read_slot_bytes_with_assets,
 };
 use crate::vm::ProgramId;
 use wolf_data::{ParseOptions, parse_map};
@@ -47,6 +51,8 @@ impl WolfEngine {
             header: SaveHeader {
                 format_version: SAVE_FORMAT_VERSION,
                 game_identity: self.game_identity.clone(),
+                origin: SaveOrigin::WolfWeb,
+                sav_title: None,
                 map_id,
                 tick_count: self.tick_count,
                 player_tile,
@@ -75,6 +81,13 @@ impl WolfEngine {
         mut snapshot: EngineSnapshot,
         assets: Option<&mut dyn AssetHost>,
     ) -> Result<(), EngineError> {
+        if snapshot.header.variable_patch_only
+            || (snapshot.header.tick_count == 0 && snapshot.scene.is_none() && self.scene.is_some())
+        {
+            return Err(EngineError::Save(SaveError::CorruptSnapshot(
+                "cannot load variable-patch-only save shell as live gameplay state".into(),
+            )));
+        }
         if !self.game_identity.is_empty()
             && !snapshot.header.game_identity.is_empty()
             && snapshot.header.game_identity != self.game_identity
@@ -159,6 +172,8 @@ impl WolfEngine {
         let native_draw_scale =
             resolve_rich_text_cursor_scale(self.viewport, base_screen_scale).max(1);
         apply_game_config_world_flags(&mut self.world, &self.game_config);
+        self.world.text_encoding =
+            resolve_effective_text_encoding(&self.game_config, &self.parse_opts);
         self.world.systems.set_number(119, native_draw_scale);
         apply_boot_system_defaults(
             &mut self.world,
@@ -232,16 +247,58 @@ impl WolfEngine {
         self.restore_snapshot(snapshot)
     }
 
+    /// Attempts one-way import of raw bytes from a PC native WOLF `.sav` file into a full
+    /// [`EngineSnapshot`] hydrated against this engine's `Game.dat`, `TileSetData`, and `assets`.
+    pub(super) fn import_native_sav_snapshot(
+        &self,
+        raw: &[u8],
+        assets: &mut dyn AssetHost,
+    ) -> Result<NativeSavImportOutcome, EngineError> {
+        if raw.starts_with(SAVE_MAGIC) {
+            return Ok(NativeSavImportOutcome::NotNativeOrInvalid);
+        }
+        let ctx = NativeSavImportCtx {
+            game_identity: &self.game_identity,
+            parse_opts: &self.parse_opts,
+            game_config: &self.game_config,
+            tilesets: &self.tilesets,
+            viewport: self.viewport,
+            base_screen_scale: resolve_base_screen_scale(&self.game_config),
+            boot_static_databases: &self.boot_static_databases,
+            vm_config: &self.vm.config,
+            text_encoding: resolve_effective_text_encoding(&self.game_config, &self.parse_opts),
+        };
+        import_native_sav_to_snapshot(raw, &ctx, assets)
+    }
+
     /// Restores engine state directly from a [`SaveSlotRef`] inside `saves`, eagerly loading
-    /// any cross-map caller event programs referenced by restored VM fibers from `assets`.
+    /// any cross-map caller event programs referenced by restored VM fibers from `assets`,
+    /// and supporting one-way full import of PC native WOLF `.sav` files (from `saves` or VFS).
     pub fn load_from_save_slot_with_assets(
         &mut self,
         saves: &dyn SaveStore,
         target: &SaveSlotRef,
         assets: &mut dyn AssetHost,
     ) -> Result<(), EngineError> {
-        let snapshot = load_snapshot(saves, target, &self.game_identity)?
-            .ok_or_else(|| SaveError::MissingOrForeignSlot(target.canonical_path()))?;
-        self.restore_snapshot_with_assets(snapshot, Some(assets))
+        if let Some(snapshot) = load_snapshot(saves, target, &self.game_identity)? {
+            return self.restore_snapshot_with_assets(snapshot, Some(assets));
+        }
+        if let Some(raw) = read_slot_bytes_with_assets(Some(saves), target, Some(assets))? {
+            match self.import_native_sav_snapshot(&raw, assets)? {
+                NativeSavImportOutcome::Imported(snapshot) => {
+                    return self.restore_snapshot_with_assets(*snapshot, Some(assets));
+                }
+                NativeSavImportOutcome::VariableOnly(title) => {
+                    return Err(EngineError::Save(SaveError::CorruptSnapshot(format!(
+                        "native save slot {} ({title:?}) has no active map (variable/system-only save)",
+                        target.canonical_path()
+                    ))));
+                }
+                NativeSavImportOutcome::NotNativeOrInvalid => {}
+            }
+        }
+        Err(EngineError::Save(SaveError::MissingOrForeignSlot(
+            target.canonical_path(),
+        )))
     }
 }

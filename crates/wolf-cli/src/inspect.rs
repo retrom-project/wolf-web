@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use wolf_data::{
@@ -11,7 +10,14 @@ use wolf_data::{
 };
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
-use crate::mount::mount_game_with_dxa_keys;
+use crate::mount::{discover_corpus_targets, mount_game_with_dxa_keys};
+
+mod fingerprint;
+
+pub use fingerprint::{
+    GameFingerprint, GenerationBucket, HEAVY_OGV_THRESHOLD_BYTES, MediaSummary,
+    classify_generation_bucket, compute_game_fingerprint,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaInventory {
@@ -149,6 +155,8 @@ pub struct GameReport {
     pub map_versions: BTreeMap<u32, usize>,
     pub stats: CorpusStats,
     pub media: MediaInventory,
+    #[serde(default)]
+    pub fingerprint: GameFingerprint,
     pub failures: Vec<ParseFailure>,
 }
 
@@ -553,6 +561,7 @@ pub fn inspect_game_with_dxa_keys(
     let mounted = mount_game_with_dxa_keys(path, dxa_keys)?;
     let vfs = &mounted.vfs;
     let vfs_version = vfs.detect_wolf_version();
+    let vfs_entries = vfs.entries();
     let media = MediaInventory::from_vfs(vfs);
 
     let mut stats = CorpusStats::new();
@@ -588,6 +597,14 @@ pub fn inspect_game_with_dxa_keys(
             "unsupported legacy format: WOLF RPG Editor alpha/pre-2.0 layout detected (unparseable root Game.dat / BasicData/SysDataBaseBasic.dat without BasicData/Game.dat)",
             &head,
         ));
+        let fingerprint = compute_game_fingerprint(
+            &vfs_version,
+            &vfs_entries,
+            false,
+            false,
+            None,
+            options.encoding,
+        );
         return Ok(GameReport {
             label: mounted.label,
             vfs_version,
@@ -616,6 +633,7 @@ pub fn inspect_game_with_dxa_keys(
             map_versions: BTreeMap::new(),
             stats,
             media,
+            fingerprint,
             failures,
         });
     }
@@ -647,6 +665,14 @@ pub fn inspect_game_with_dxa_keys(
     );
     let (maps_total, maps_parsed) = inspect_maps(vfs, &parse_opts, &mut stats, &mut failures);
     let map_versions = stats.map_versions.clone();
+    let fingerprint = compute_game_fingerprint(
+        &vfs_version,
+        &vfs_entries,
+        game_dat.game_string_count.is_some(),
+        game_dat.game_is_utf8,
+        game_dat.native_version_word,
+        game_dat.effective_encoding,
+    );
 
     Ok(GameReport {
         label: mounted.label,
@@ -676,36 +702,35 @@ pub fn inspect_game_with_dxa_keys(
         map_versions,
         stats,
         media,
+        fingerprint,
         failures,
     })
 }
 
-/// Inspect every `.zip` game package (or game subdirectory) inside `dir`.
+/// Inspect every `.zip` game package or unpacked game directory discovered under `dir`.
 pub fn inspect_corpus(dir: &Path, options: &ParseOptions) -> Result<CorpusReport, String> {
-    inspect_corpus_with_dxa_keys(dir, options, &[])
+    inspect_corpus_with_options(dir, options, &[], false)
 }
 
-/// Inspect every `.zip` game package (or game subdirectory) inside `dir` with optional custom DXA v8 keys.
+/// Inspect every `.zip` game package or unpacked game directory discovered under `dir` with
+/// optional custom DXA v8 keys.
 pub fn inspect_corpus_with_dxa_keys(
     dir: &Path,
     options: &ParseOptions,
     dxa_keys: &[String],
 ) -> Result<CorpusReport, String> {
-    if !dir.is_dir() {
-        return Err(format!("corpus path is not a directory: {}", dir.display()));
-    }
+    inspect_corpus_with_options(dir, options, dxa_keys, false)
+}
 
-    let mut targets: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| {
-            p.is_dir()
-                || p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
-        })
-        .collect();
-    targets.sort();
+/// Inspect every `.zip` game package or unpacked game directory discovered under `dir` with
+/// optional custom DXA v8 keys and recursive directory discovery.
+pub fn inspect_corpus_with_options(
+    dir: &Path,
+    options: &ParseOptions,
+    dxa_keys: &[String],
+    recursive: bool,
+) -> Result<CorpusReport, String> {
+    let targets = discover_corpus_targets(dir, recursive)?;
 
     let mut games = Vec::with_capacity(targets.len());
     let mut stats = CorpusStats::new();
@@ -757,6 +782,7 @@ pub fn inspect_corpus_with_dxa_keys(
                     map_versions: BTreeMap::new(),
                     stats: CorpusStats::new(),
                     media: MediaInventory::default(),
+                    fingerprint: GameFingerprint::default(),
                     failures: vec![ParseFailure {
                         path: "<mount>".into(),
                         error: err,
@@ -846,6 +872,17 @@ pub fn format_game_report_human(r: &GameReport) -> String {
         r.stats.map_command_count,
     );
     let _ = writeln!(out, "  Media: {}", r.media.compact_summary());
+    let _ = writeln!(
+        out,
+        "  Fingerprint: {} heavy_media={} (ogv={} max={}B midi={} wolfx_fonts={} sav={})",
+        r.fingerprint.generation_bucket,
+        r.fingerprint.has_heavy_media,
+        r.fingerprint.media_summary.ogv_count,
+        r.fingerprint.media_summary.max_ogv_bytes,
+        r.fingerprint.media_summary.has_midi,
+        r.fingerprint.media_summary.wolfx_font_count,
+        r.fingerprint.media_summary.prebundled_native_sav_count,
+    );
     if !r.failures.is_empty() {
         let _ = writeln!(out, "  Failures ({}):", r.failures.len());
         for f in r.failures.iter().take(20) {

@@ -1,6 +1,6 @@
 use super::*;
 
-fn encrypt_synthetic_wolfx(
+pub(crate) fn encrypt_synthetic_wolfx(
     payload: &[u8],
     key: &[u8],
     salt: [u8; 5],

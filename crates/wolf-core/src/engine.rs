@@ -92,6 +92,10 @@ pub struct EngineConfig {
     /// Whether WOLF Editor TestPlay/debug mode is active (`false` by default, matching shipped `Game.exe`).
     #[serde(default)]
     pub test_play: bool,
+    /// Optional explicit text encoding override for parsing `Game.dat`, databases, common events,
+    /// tilesets, and maps (`TextEncoding::Auto` by default).
+    #[serde(default)]
+    pub text_encoding: wolf_data::TextEncoding,
 }
 
 const fn default_stuck_detect_ticks() -> u64 {
@@ -109,6 +113,7 @@ impl Default for EngineConfig {
             render_scale: None,
             stuck_detect_ticks: DEFAULT_STUCK_DETECT_TICKS,
             test_play: false,
+            text_encoding: wolf_data::TextEncoding::Auto,
         }
     }
 }

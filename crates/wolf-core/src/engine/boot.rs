@@ -32,7 +32,7 @@ impl WolfEngine {
         _saves: &mut dyn SaveStore,
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
-        let mut parse_opts = ParseOptions::default();
+        let mut parse_opts = ParseOptions::with_encoding(config.text_encoding);
 
         // 1. Parse BasicData/Game.dat (or pre-2.0 root `Game.dat` fallback, #26).
         let mut game_config = load_game_config(assets, &parse_opts)?;

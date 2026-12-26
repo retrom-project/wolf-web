@@ -391,3 +391,179 @@ fn synth_game_exercises_slot2_save_mapless_refusal_and_logic_hazard_stuck_room()
         "compat_logic_hazard detail must name MISSING_COMMON_EVENT: {hazard:?}"
     );
 }
+
+fn write_unpacked_synth_game(dir: &std::path::Path, bgm_seconds: u32) -> Result<(), String> {
+    let entries = wolf_cli::build_synth_game_entries(&SynthGameOptions { bgm_seconds })?;
+    for (rel, bytes) in entries {
+        let dest = dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create parent {}: {e}", parent.display()))?;
+        }
+        fs::write(&dest, &bytes).map_err(|e| format!("write {}: {e}", dest.display()))?;
+    }
+    Ok(())
+}
+
+fn run_cli_json<T: serde::de::DeserializeOwned>(args: &[&str]) -> Result<T, String> {
+    let cli_bin = env!("CARGO_BIN_EXE_wolf-cli");
+    let out = Command::new(cli_bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("spawn wolf-cli {args:?}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "wolf-cli {args:?} failed ({}): stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("parse JSON from wolf-cli {args:?}: {e}"))
+}
+
+fn assert_perf_metrics_valid(metrics: &wolf_cli::PerfMetrics, expected_ticks: u64) {
+    assert!(metrics.vfs_mount_ms >= 0.0);
+    assert!(metrics.font_load_ms >= 0.0);
+    assert!(metrics.db_parse_ms >= 0.0);
+    let ticks = &metrics.vm_tick_us;
+    assert_eq!(ticks.count, expected_ticks);
+    assert!(
+        ticks.p50_us <= ticks.p95_us
+            && ticks.p95_us <= ticks.p99_us
+            && ticks.p99_us <= ticks.max_us,
+        "non-monotonic percentiles: {ticks:?}"
+    );
+    let peaks = &metrics.resource_peaks;
+    assert!(
+        peaks.vfs_decoded_bytes > 0,
+        "expected positive vfs_decoded_bytes"
+    );
+    assert!(peaks.max_active_fibers >= 1, "expected >= 1 active fiber");
+    assert!(
+        peaks.max_picture_entries >= 1,
+        "expected >= 1 picture entry"
+    );
+    assert!(peaks.max_quad_count >= 1, "expected >= 1 quad");
+    #[cfg(target_os = "linux")]
+    assert!(
+        peaks.peak_rss_bytes.is_some_and(|bytes| bytes > 0),
+        "Linux must report positive peak_rss_bytes"
+    );
+}
+
+#[test]
+fn cli_corpus_discovery_fingerprint_and_perf_metrics_e2e() {
+    let tmp = TempDir::new("corpus-perf-e2e");
+    let corpus_root = tmp.path.join("corpus");
+    fs::create_dir_all(&corpus_root).unwrap();
+
+    // 1. Build a synthetic game ZIP and two unpacked loose copies (direct + nested) plus a non-game dir.
+    let synth_zip = corpus_root.join("synth_a.zip");
+    build_synth_game_zip(&synth_zip, &SynthGameOptions { bgm_seconds: 1 })
+        .expect("build synth ZIP");
+    let unpacked_direct = corpus_root.join("synth_unpacked_direct");
+    write_unpacked_synth_game(&unpacked_direct, 1).expect("write direct unpacked synth game");
+    let unpacked_nested = corpus_root.join("category/synth_unpacked_nested");
+    write_unpacked_synth_game(&unpacked_nested, 1).expect("write nested unpacked synth game");
+    fs::create_dir_all(corpus_root.join("notes_only")).unwrap();
+    fs::write(corpus_root.join("notes_only/README.txt"), b"ignore me").unwrap();
+
+    let corpus_str = corpus_root.to_str().unwrap();
+    let zip_str = synth_zip.to_str().unwrap();
+    let dir_str = unpacked_direct.to_str().unwrap();
+
+    // 2. `inspect-corpus` (flat vs `--recursive`) discovers ZIP + unpacked dirs and computes fingerprints.
+    let flat_report: wolf_cli::CorpusReport =
+        run_cli_json(&["inspect-corpus", corpus_str, "--json"]).expect("inspect-corpus flat");
+    assert!(flat_report.is_ok());
+    assert_eq!(flat_report.games.len(), 2);
+
+    let rec_report: wolf_cli::CorpusReport =
+        run_cli_json(&["inspect-corpus", corpus_str, "--recursive", "--json"])
+            .expect("inspect-corpus recursive");
+    assert!(rec_report.is_ok());
+    assert_eq!(rec_report.games.len(), 3);
+    for game in &rec_report.games {
+        assert_eq!(
+            game.fingerprint.generation_bucket,
+            wolf_cli::GenerationBucket::G2MultiCjk2x
+        );
+        assert!(!game.fingerprint.has_heavy_media);
+        assert_eq!(game.fingerprint.media_summary.ogv_count, 1);
+        assert!(game.fingerprint.media_summary.max_ogv_bytes > 0);
+        assert!(game.fingerprint.media_summary.prebundled_native_sav_count >= 1);
+    }
+
+    // 3. `audit-corpus --recursive` audits both the ZIP and unpacked loose directories cleanly.
+    let audit_report: wolf_cli::AuditReport =
+        run_cli_json(&["audit-corpus", corpus_str, "--recursive", "--json"])
+            .expect("audit-corpus recursive");
+    assert_eq!(audit_report.games_scanned.len(), 3);
+    assert!(audit_report.failures.is_empty());
+
+    // 4. `boot-game --json` without vs with `--dump-frame`: verify perf_metrics & isolation.
+    let boot_plain: wolf_cli::BootReport = run_cli_json(&[
+        "boot-game",
+        zip_str,
+        "--ticks",
+        "40",
+        "--encoding",
+        "auto",
+        "--json",
+    ])
+    .expect("boot-game plain");
+    assert!(boot_plain.completed_cleanly());
+    assert_perf_metrics_valid(&boot_plain.perf_metrics, 40);
+    assert_eq!(boot_plain.perf_metrics.frame_dump_render_ms, 0.0);
+
+    let dump_png = tmp.path.join("isolated_frame.png");
+    let boot_dump: wolf_cli::BootReport = run_cli_json(&[
+        "boot-game",
+        zip_str,
+        "--ticks",
+        "40",
+        "--dump-frame",
+        dump_png.to_str().unwrap(),
+        "--json",
+    ])
+    .expect("boot-game --dump-frame");
+    assert!(boot_dump.completed_cleanly());
+    assert_perf_metrics_valid(&boot_dump.perf_metrics, 40);
+    assert!(dump_png.is_file());
+    assert!(
+        boot_dump.perf_metrics.frame_dump_render_ms > 0.0,
+        "expected positive frame_dump_render_ms when --dump-frame is passed"
+    );
+    assert_eq!(
+        boot_dump.perf_metrics.resource_peaks.vfs_decoded_bytes,
+        boot_plain.perf_metrics.resource_peaks.vfs_decoded_bytes,
+        "--dump-frame must not perturb vfs_decoded_bytes"
+    );
+
+    // 5. `boot-game` & `stress-game` on both unpacked loose dir and `.zip`.
+    let boot_dir: wolf_cli::BootReport =
+        run_cli_json(&["boot-game", dir_str, "--ticks", "40", "--json"])
+            .expect("boot-game unpacked dir");
+    assert!(boot_dir.completed_cleanly());
+    assert_perf_metrics_valid(&boot_dir.perf_metrics, 40);
+    assert_eq!(
+        boot_dir.perf_metrics.resource_peaks.vfs_decoded_bytes,
+        boot_plain.perf_metrics.resource_peaks.vfs_decoded_bytes
+    );
+
+    for target in [zip_str, dir_str] {
+        let stress_report: wolf_cli::StressGameReport = run_cli_json(&[
+            "stress-game",
+            target,
+            "--ticks",
+            "40",
+            "--encoding",
+            "auto",
+            "--json",
+        ])
+        .expect("stress-game");
+        assert!(stress_report.passed());
+        assert_perf_metrics_valid(&stress_report.perf_metrics, 40);
+    }
+}

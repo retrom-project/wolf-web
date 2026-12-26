@@ -7,6 +7,7 @@ pub mod boot;
 pub mod input_script;
 pub mod inspect;
 pub mod mount;
+pub mod perf;
 pub mod stress;
 pub mod synth_game;
 
@@ -14,9 +15,10 @@ pub use audit::{
     AssetReachabilityAudit, AssetReachabilityIssue, AuditReport, FontAuditSummary,
     FontMetricsAuditEntry, GameConfigAndLayerAudit, GameConfigSlotAudit, ParamDomainAudit,
     ParamDomainStat, ParamDomainViolation, PictureLayerBucketStat, SystemVarAudit,
-    SystemVarSlotAudit, UsageEntry, audit_corpus, audit_corpus_with_dxa_keys, audit_font_bytes,
-    audit_game, audit_game_with_dxa_keys, audit_vfs_fonts, classify_wolf_core_sys_str,
-    classify_wolf_core_sys_var, format_audit_report_human, is_wolf_core_consumed_game_dat_config,
+    SystemVarSlotAudit, UsageEntry, audit_corpus, audit_corpus_with_dxa_keys,
+    audit_corpus_with_options, audit_font_bytes, audit_game, audit_game_with_dxa_keys,
+    audit_vfs_fonts, classify_wolf_core_sys_str, classify_wolf_core_sys_var,
+    format_audit_report_human, is_wolf_core_consumed_game_dat_config,
 };
 pub use boot::{
     BlockerSummary, BootCorpusOptions, BootCorpusReport, BootOptions, BootReport,
@@ -31,11 +33,20 @@ pub use input_script::{
     parse_input_script,
 };
 pub use inspect::{
-    CorpusReport, DatabaseSummary, GameReport, MediaInventory, ParseFailure,
-    format_corpus_report_human, format_game_report_human, inspect_corpus,
-    inspect_corpus_with_dxa_keys, inspect_game, inspect_game_with_dxa_keys,
+    CorpusReport, DatabaseSummary, GameFingerprint, GameReport, GenerationBucket,
+    HEAVY_OGV_THRESHOLD_BYTES, MediaInventory, MediaSummary, ParseFailure,
+    classify_generation_bucket, compute_game_fingerprint, format_corpus_report_human,
+    format_game_report_human, inspect_corpus, inspect_corpus_with_dxa_keys,
+    inspect_corpus_with_options, inspect_game, inspect_game_with_dxa_keys,
 };
-pub use mount::{IoStats, MountedGame, mount_game, mount_game_with_dxa_keys};
+pub use mount::{
+    IoStats, MountedGame, discover_corpus_targets, is_game_directory, mount_game,
+    mount_game_with_dxa_keys,
+};
+pub use perf::{
+    PerfMetrics, ResourcePeaks, TickLatencyStats, parse_proc_status_vm_hwm_bytes,
+    read_peak_rss_bytes,
+};
 pub use stress::{
     StressCorpusReport, StressGameReport, StressInvariantReport, StressOptions,
     format_stress_corpus_report_human, format_stress_game_report_human, stress_corpus, stress_game,

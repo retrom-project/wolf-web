@@ -11,12 +11,13 @@ use crate::dxa::{
 };
 use crate::error::{Result, VfsError};
 use crate::path::{lookup_key, normalize_path, strip_data_prefix};
-use crate::source::{MemorySource, RandomAccessSource};
+use crate::source::{CountingReadSource, MemorySource, RandomAccessSource};
 use crate::wolfx::{decrypt_wolfx, is_wolfx};
 use encoding_rs::{BIG5, GBK, SHIFT_JIS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Layer precedence for mounted VFS sources (higher wins on path collision).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -101,6 +102,8 @@ pub struct WolfVfs {
     archives: Vec<MountedArchive>,
     /// Keyed by `lookup_key(&entry.path)` -> highest-priority winner for that exact normalized path.
     index: BTreeMap<String, IndexedEntry>,
+    /// Cumulative decoded/returned asset bytes read through `read_*` and `open_*source`.
+    decoded_bytes: Arc<AtomicU64>,
 }
 
 impl Default for WolfVfs {
@@ -120,7 +123,13 @@ impl WolfVfs {
             next_mount_id: 0,
             archives: Vec::new(),
             index: BTreeMap::new(),
+            decoded_bytes: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Cumulative decoded/returned asset bytes read via `read_*` or `open_*source`.
+    pub fn decoded_bytes(&self) -> u64 {
+        self.decoded_bytes.load(Ordering::Relaxed)
     }
 
     pub fn options(&self) -> &ArchiveOptions {
@@ -471,7 +480,7 @@ impl WolfVfs {
     }
 
     fn read_indexed(&self, entry: &IndexedEntry) -> Result<Vec<u8>> {
-        match &entry.backing {
+        let bytes = match &entry.backing {
             EntryBacking::Archive {
                 archive_index,
                 inner_key,
@@ -481,7 +490,7 @@ impl WolfVfs {
                     .archive
                     .get(inner_key)
                     .ok_or_else(|| VfsError::NotFound(entry.path.clone()))?;
-                mounted.archive.read_entry(dxa_entry)
+                mounted.archive.read_entry(dxa_entry)?
             }
             EntryBacking::Loose { source, max_bytes } => {
                 let len = usize::try_from(source.len()).map_err(|_| VfsError::BudgetExceeded {
@@ -489,14 +498,15 @@ impl WolfVfs {
                     actual: source.len(),
                     limit: *max_bytes as u64,
                 })?;
-                source.read_vec_at(0, len, *max_bytes)
+                source.read_vec_at(0, len, *max_bytes)?
             }
-        }
+        };
+        self.decoded_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(bytes)
     }
 
-    /// Opens a streaming random-access view over a mounted asset without materializing
-    /// uncompressed or edge-Huffman-only archive members (or loose files) in RAM.
-    pub fn open_source(&self, path: &str) -> Result<Arc<dyn RandomAccessSource>> {
+    fn open_source_raw(&self, path: &str) -> Result<Arc<dyn RandomAccessSource>> {
         let entry = self
             .resolve(path)?
             .ok_or_else(|| VfsError::NotFound(path.to_owned()))?;
@@ -516,6 +526,16 @@ impl WolfVfs {
         }
     }
 
+    /// Opens a streaming random-access view over a mounted asset without materializing
+    /// uncompressed or edge-Huffman-only archive members (or loose files) in RAM.
+    pub fn open_source(&self, path: &str) -> Result<Arc<dyn RandomAccessSource>> {
+        let raw = self.open_source_raw(path)?;
+        Ok(Arc::new(CountingReadSource::new(
+            raw,
+            Arc::clone(&self.decoded_bytes),
+        )))
+    }
+
     /// Opens a streaming random-access view over an asset, transparently decrypting it
     /// into a `MemorySource` only if its leading bytes carry the `WOLFX` container magic.
     pub fn open_wolfx_source(
@@ -523,10 +543,10 @@ impl WolfVfs {
         path: &str,
         candidate_keys: &[&[u8]],
     ) -> Result<Arc<dyn RandomAccessSource>> {
-        let src = self.open_source(path)?;
+        let src = self.open_source_raw(path)?;
         let mut magic = [0u8; 8];
         let n = src.read_at(0, &mut magic)?;
-        if is_wolfx(&magic[..n]) {
+        let inner: Arc<dyn RandomAccessSource> = if is_wolfx(&magic[..n]) {
             let len = usize::try_from(src.len()).map_err(|_| VfsError::BudgetExceeded {
                 kind: "wolfx file size",
                 actual: src.len(),
@@ -534,10 +554,14 @@ impl WolfVfs {
             })?;
             let raw = src.read_vec_at(0, len, self.options.limits.max_member_bytes)?;
             let plain = decrypt_wolfx(&raw, candidate_keys)?;
-            Ok(Arc::new(MemorySource::new(plain)))
+            Arc::new(MemorySource::new(plain))
         } else {
-            Ok(src)
-        }
+            src
+        };
+        Ok(Arc::new(CountingReadSource::new(
+            inner,
+            Arc::clone(&self.decoded_bytes),
+        )))
     }
 
     /// Reads the exact raw bytes of a mounted asset (archive member or loose file) on demand.

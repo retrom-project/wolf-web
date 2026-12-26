@@ -282,4 +282,4 @@ pub fn decrypt_wolfx(data: &[u8], candidate_keys: &[&[u8]]) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

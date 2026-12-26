@@ -272,3 +272,70 @@ fn resolve_falls_back_across_legacy_cjk_codepages_and_slash_normalized_trail_byt
     // Truly missing non-ASCII paths still fail cleanly.
     assert!(!vfs.exists("MapChip/missing_戀.png"));
 }
+
+#[test]
+fn decoded_bytes_counts_read_bytes_and_streaming_sources_without_double_counting() {
+    let mut vfs = WolfVfs::new();
+    let plain_payload = b"hello-streaming-asset-0123456789";
+    let wolfx_plain = b"\x89PNG\r\n\x1a\ndecrypted-wolfx-streaming-payload";
+    let wolfx_cipher = crate::wolfx::tests::encrypt_synthetic_wolfx(
+        wolfx_plain,
+        b"",
+        [0x11, 0x22, 0x33, 0x44, 0x55],
+        [0x03, 0x17, 0x29],
+        [0x41, 0x67],
+        crate::wolfx::DEFAULT_WOLFX_DATA_OFFSET,
+    );
+
+    vfs.mount_loose_bytes(
+        "BasicData/Plain.bin",
+        plain_payload.as_slice(),
+        "loose",
+        MountPriority::Loose,
+    )
+    .unwrap();
+    vfs.mount_loose_bytes(
+        "Picture/Enc.png.wolfx",
+        wolfx_cipher,
+        "loose",
+        MountPriority::Loose,
+    )
+    .unwrap();
+
+    assert_eq!(vfs.decoded_bytes(), 0);
+
+    // 1. `read_bytes` increments by exact returned payload length.
+    let read1 = vfs.read_bytes("BasicData/Plain.bin").unwrap();
+    assert_eq!(read1, plain_payload);
+    assert_eq!(vfs.decoded_bytes(), plain_payload.len() as u64);
+
+    // 2. `open_source` increments only when caller reads through the returned source.
+    let src = vfs.open_source("BasicData/Plain.bin").unwrap();
+    assert_eq!(vfs.decoded_bytes(), plain_payload.len() as u64);
+    let mut chunk = [0u8; 10];
+    src.read_exact_at(4, &mut chunk).unwrap();
+    assert_eq!(&chunk, &plain_payload[4..14]);
+    let after_open_source = plain_payload.len() as u64 + 10;
+    assert_eq!(vfs.decoded_bytes(), after_open_source);
+
+    // 3. `open_wolfx_source` on a non-WOLFX asset must NOT count its internal 8-byte magic sniff.
+    let plain_via_wolfx = vfs.open_wolfx_source("BasicData/Plain.bin", &[]).unwrap();
+    assert_eq!(vfs.decoded_bytes(), after_open_source);
+    let mut small = [0u8; 5];
+    plain_via_wolfx.read_exact_at(0, &mut small).unwrap();
+    assert_eq!(&small, &plain_payload[..5]);
+    let after_plain_wolfx = after_open_source + 5;
+    assert_eq!(vfs.decoded_bytes(), after_plain_wolfx);
+
+    // 4. `open_wolfx_source` on a real WOLFX container must NOT count ciphertext pre-read,
+    //    and must count only bytes read from the returned decrypted MemorySource.
+    let dec_src = vfs.open_wolfx_source("Picture/Enc.png.wolfx", &[]).unwrap();
+    assert_eq!(vfs.decoded_bytes(), after_plain_wolfx);
+    let mut dec_buf = vec![0u8; wolfx_plain.len()];
+    dec_src.read_exact_at(0, &mut dec_buf).unwrap();
+    assert_eq!(dec_buf, wolfx_plain);
+    assert_eq!(
+        vfs.decoded_bytes(),
+        after_plain_wolfx + wolfx_plain.len() as u64
+    );
+}

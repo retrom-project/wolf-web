@@ -1,5 +1,6 @@
 use crate::error::{Result, VfsError};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bounded, random-access read-only byte source.
 ///
@@ -135,6 +136,31 @@ impl RandomAccessSource for SliceSource {
         let max = usize::try_from(self.len - offset).unwrap_or(usize::MAX);
         let n = buf.len().min(max);
         self.inner.read_at(self.offset + offset, &mut buf[..n])
+    }
+}
+
+/// Wrapper over a [`RandomAccessSource`] that adds each completed `read_at` byte count into
+/// a shared atomic counter (`Ordering::Relaxed`).
+pub struct CountingReadSource {
+    inner: Arc<dyn RandomAccessSource>,
+    counter: Arc<AtomicU64>,
+}
+
+impl CountingReadSource {
+    pub fn new(inner: Arc<dyn RandomAccessSource>, counter: Arc<AtomicU64>) -> Self {
+        Self { inner, counter }
+    }
+}
+
+impl RandomAccessSource for CountingReadSource {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let n = self.inner.read_at(offset, buf)?;
+        self.counter.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
     }
 }
 

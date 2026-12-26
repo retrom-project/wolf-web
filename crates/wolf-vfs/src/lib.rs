@@ -29,6 +29,6 @@ pub use error::{Result, VfsError};
 pub use path::{lookup_key, normalize_path, strip_data_prefix};
 #[cfg(not(target_arch = "wasm32"))]
 pub use source::FileSource;
-pub use source::{MemorySource, RandomAccessSource, SliceSource};
+pub use source::{CountingReadSource, MemorySource, RandomAccessSource, SliceSource};
 pub use vfs::{MountPriority, MountedArchiveInfo, VfsEntry, WolfVersionInfo, WolfVfs};
 pub use wolfx::{WOLFX_MAGIC, decrypt_wolfx, decrypt_wolfx_with_key, is_valid_sfnt, is_wolfx};

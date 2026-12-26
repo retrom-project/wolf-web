@@ -137,23 +137,26 @@ function wrapResponseForStreamingProgress(
   let loadedBytes = 0;
   const stream = new ReadableStream({
     async pull(controller) {
-      const {done, value} = await reader.read();
-      if (done) {
-        if (loadedBytes === 0) {
-          safeReportProgress(onLoadProgress, {
-            phase,
-            asset,
-            loadedBytes: 0,
-            totalBytes: totalBytes ?? 0,
-          });
+      for (;;) {
+        const {done, value} = await reader.read();
+        if (done) {
+          if (loadedBytes === 0) {
+            safeReportProgress(onLoadProgress, {
+              phase,
+              asset,
+              loadedBytes: 0,
+              totalBytes: totalBytes ?? 0,
+            });
+          }
+          controller.close();
+          return;
         }
-        controller.close();
-        return;
-      }
-      if (value && value.byteLength > 0) {
-        loadedBytes += value.byteLength;
-        safeReportProgress(onLoadProgress, {phase, asset, loadedBytes, totalBytes});
-        controller.enqueue(value);
+        if (value && value.byteLength > 0) {
+          loadedBytes += value.byteLength;
+          safeReportProgress(onLoadProgress, {phase, asset, loadedBytes, totalBytes});
+          controller.enqueue(value);
+          return;
+        }
       }
     },
     cancel(reason) {

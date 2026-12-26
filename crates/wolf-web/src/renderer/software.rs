@@ -201,6 +201,21 @@ impl SoftwareTarget {
         self.textures.remove_video(picture_id);
     }
 
+    /// Synchronize the bound `OffscreenCanvas` dimensions on `wasm32`.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn resize(&mut self, viewport: [u32; 2]) {
+        if let Some((canvas, _)) = &self.canvas_2d {
+            let w = viewport[0].max(1);
+            let h = viewport[1].max(1);
+            if canvas.width() != w {
+                canvas.set_width(w);
+            }
+            if canvas.height() != h {
+                canvas.set_height(h);
+            }
+        }
+    }
+
     /// Render `scene` and (when bound on `wasm32`) blit the resulting RGBA frame to `OffscreenCanvas` 2D.
     ///
     /// Reuses the previous [`SoftwareSurface`] RGBA allocation in place whenever no external

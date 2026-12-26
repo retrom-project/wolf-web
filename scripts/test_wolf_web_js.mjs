@@ -5203,3 +5203,106 @@ test("wolf.mjs stops frame capture and cancels frame loop after HTML5 video deco
     },
   );
 });
+
+test("v0.8 Batch A.4: viewport-manager restores initial aspectRatio on dispose and asset-loader skips 0-byte streaming chunks", async () => {
+  // 1. viewport-manager.mjs saves and symmetrically restores canvas.style.aspectRatio on dispose().
+  const initialStyle = {
+    aspectRatio: "16 / 9",
+    objectFit: "cover",
+    objectPosition: "50% 50%",
+    imageRendering: "auto",
+    width: "640px",
+    height: "360px",
+  };
+  const canvas = {
+    width: 320,
+    height: 240,
+    parentElement: {
+      style: {},
+      getBoundingClientRect: () => ({width: 800, height: 600}),
+    },
+    ownerDocument: {
+      defaultView: {
+        devicePixelRatio: 1,
+        innerWidth: 800,
+        innerHeight: 600,
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    style: {...initialStyle},
+    getBoundingClientRect: () => ({width: 640, height: 360}),
+  };
+  const vm = createViewportManager(canvas, {scalingMode: "fit"});
+  vm.applyLayout({width: 320, height: 240});
+  assert.equal(canvas.style.aspectRatio, "320 / 240");
+  vm.dispose();
+  assert.equal(canvas.style.aspectRatio, "16 / 9");
+  assert.equal(canvas.style.objectFit, "cover");
+  assert.equal(canvas.style.width, "640px");
+  assert.equal(canvas.style.height, "360px");
+
+  // Also verify empty initial aspectRatio restores to "".
+  const emptyCanvas = {...canvas, style: {...initialStyle, aspectRatio: ""}};
+  const vmEmpty = createViewportManager(emptyCanvas, {scalingMode: "integer"});
+  vmEmpty.applyLayout({width: 640, height: 480});
+  assert.equal(emptyCanvas.style.aspectRatio, "640 / 480");
+  vmEmpty.dispose();
+  assert.equal(emptyCanvas.style.aspectRatio, "");
+
+  // 2. asset-loader.mjs wrapResponseForStreamingProgress loops past 0-byte chunks without stalling.
+  const minimalWasm = Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00);
+  const chunkA = minimalWasm.subarray(0, 4);
+  const chunkB = minimalWasm.subarray(4, 8);
+  const rawChunks = [
+    new Uint8Array(0),
+    new Uint8Array(0),
+    chunkA,
+    new Uint8Array(0),
+    chunkB,
+    new Uint8Array(0),
+  ];
+  let idx = 0;
+  const zeroChunkStream = new ReadableStream({
+    pull(controller) {
+      if (idx < rawChunks.length) {
+        controller.enqueue(rawChunks[idx++]);
+      } else {
+        controller.close();
+      }
+    },
+  });
+  const progressEvents = [];
+  let compiledBytes = null;
+  const loader = createAssetLoader({
+    assetCache: "off",
+    onLoadProgress: ev => progressEvents.push(ev),
+    fetchImpl: async () =>
+      new Response(zeroChunkStream, {
+        status: 200,
+        headers: {"content-type": "application/wasm", "content-length": String(minimalWasm.byteLength)},
+      }),
+    wasmImpl: {
+      async compileStreaming(respPromise) {
+        const resp = await respPromise;
+        compiledBytes = new Uint8Array(await resp.arrayBuffer());
+        return {streaming: true};
+      },
+      async compile(buf) {
+        compiledBytes = new Uint8Array(buf);
+        return {streaming: false};
+      },
+    },
+  });
+  const result = await loader.compileWasm("https://example.test/wolf_bg.wasm", {asset: "wolf_bg.wasm"});
+  assert.equal(result.streamed, true);
+  assert.equal(result.module.streaming, true);
+  assert.deepEqual(Array.from(compiledBytes), Array.from(minimalWasm));
+  assert.deepEqual(
+    progressEvents.map(ev => ev.loadedBytes),
+    [4, 8],
+    "0-byte chunks must be skipped without stalling or emitting duplicate progress events",
+  );
+});

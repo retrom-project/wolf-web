@@ -2,7 +2,7 @@
 
 This document is a **code-verified** compatibility matrix and `wolf-host-v1` host reference for `wolf-web` (targeting **WOLF RPG Editor 2.x & 3.x** across `wolf-vfs`, `wolf-data`, `wolf-core`, `wolf-media`, `wolf-ogv`, `wolf-render`, `wolf-web`, and `platform/web/`).
 
-> **v0.7 Integration Note**: Entries marked *(v0.7)* reflect the active v0.7 feature set (Batch A, Batch C host loader/viewport/mobile UX, and Batch D.1/D.2 Diagnostics HUD & sanitized report are landed and field-verified; Batch B streaming OGV is completing final branch integration).
+> **v0.7 Baseline Note**: Entries marked *(v0.7)* reflect the released v0.7 feature set (Batch A compat/save hardening, Batch B streaming OGV demux, Batch C host loader/viewport/mobile UX, and Batch D.1/D.2 Diagnostics HUD & sanitized report).
 
 ---
 
@@ -107,7 +107,7 @@ All archive profiles stream on demand through `RandomAccessSource` (`read_at(off
 In `ExecutionMode::Compat`, recoverable faults are graded into three `CompatDegradeRisk` tiers (`Strict` mode faults immediately on any error):
 
 - **`Cosmetic`**: `OPTIONAL_EXTERNAL_OPCODE`, `UNSUPPORTED_290_SUBMODE`, `UNSUPPORTED_MAP_EFFECT_MODE`, `UNSUPPORTED_TRANSITION_KIND`, picture/audio/rich-text argument/limit degradation.
-- **`AssetMissing`**: Pure visual/audio/font/mask missing-asset codes (`MISSING_PICTURE_ASSET`, `MISSING_AUDIO_ASSET`, `MISSING_SCENE_IMAGE`, `MISSING_TRANSITION_MASK`, `MISSING_FONT`, `MISSING_INLINE_ICON`, `MISSING_INLINE_IMAGE`, `NATIVE_SAV_MISSING_PICTURE_ASSET`) and `WorldError::Host(HostError::NotFound)` on pure media opcodes (`101`, `102`, `140`, `150`, `151`, `160..=162`, `280`, `290`) *(v0.7 A.2)*.
+- **`AssetMissing`**: Pure visual/audio/font/mask missing-asset codes (`MISSING_PICTURE_ASSET`, `MISSING_AUDIO_ASSET`, `MISSING_SCENE_IMAGE`, `MISSING_TRANSITION_MASK`, `MISSING_FONT`, `MISSING_INLINE_ICON`, `MISSING_INLINE_IMAGE`, `NATIVE_SAV_MISSING_PICTURE_ASSET`, `WORLD_MISSING_MEDIA_ASSET`, `WOLF_VIDEO_NOT_FOUND`), emitted for direct asset lookups and `WorldError::Host(HostError::NotFound)` on pure media opcodes (`101`, `102`, `140`, `150`, `151`, `160..=162`, `280`, `290`).
 - **`LogicHazard`** *(fed into `StuckDetector` recent-events ring buffer)*: Missing script/data/persistence targets (`MISSING_PROGRAM`, `MISSING_COMMON_EVENT`, `MISSING_MAP_EVENT_PAGE`, `IMPORT_DATABASE_MISSING_CSV`, `XY_256_MISSING_CSV`, `PRO_1000_COPY_MISSING_SOURCE`, `SAVE_SLOT_MISSING`, `MISSING_SAVE_STORE`, `MISSING_TILE_BUFFER`), `WorldError::Host(HostError::NotFound)` on data/CSV/file/script/map/save opcodes (`122`, `130`, `210`, `220..=222`, `241`, `250..=252`, `255..=257`, `300`, `1000`, etc.) *(v0.7 A.2)*, and all unenumerated structural/arithmetic/route/party faults.
 
 ---
@@ -158,7 +158,7 @@ PC WOLF `Game.exe` `.sav` binaries have **no section for active VM call stacks o
 
 ## 4. `wolf-host-v1` Configuration & Diagnostics Reference
 
-`platform/web/wolf.mjs` exports `{ abi: "wolf-host-v1", create, mapStandardGamepad }` and registers `globalThis.retromWolf = Object.freeze({ abi, create })`.
+`platform/web/wolf.mjs` registers `globalThis.retromWolf = Object.freeze({ abi, create })` and exposes the named exports `abi` (`"wolf-host-v1"`), `create`, `isOggTheoraBuffer`, `DIAGNOSTIC_REPORT_SCHEMA_VERSION`, `applyGamepadHaptics`, `createAudioUnlocker`, `createCanvasCursorController`, `createDiagnosticsHud`, `createPointerMoveCoalescer`, `createVirtualKeyOverlay`, `mapClientPointToLogical`, `mapStandardGamepad`, `mapStandardGamepadSources`, `matchesHudShortcut`, `mergeConnectedGamepads`, `mergeConnectedGamepadsSources`, `parseHudShortcut`, `probeBrowserCapabilities`, and `sanitizeDiagnosticReport`.
 
 ### 4.1 `create(config)` Options
 

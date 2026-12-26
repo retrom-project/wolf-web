@@ -237,14 +237,18 @@ impl WebRenderer {
         false
     }
 
-    /// Records updated logical/backing viewport dimensions, synchronizing the active GPU surface
-    /// immediately or preserving the latest viewport while async device-lost recovery is in flight.
+    /// Records updated logical/backing viewport dimensions, synchronizing the active GPU or
+    /// `OffscreenCanvas` 2D surface immediately (or preserving the latest viewport while async
+    /// device-lost recovery is in flight).
     pub fn resize(&mut self, viewport: [u32; 2]) {
         match self {
             #[cfg(target_arch = "wasm32")]
             Self::Gpu(gpu) => gpu.resize(viewport),
             #[cfg(test)]
             Self::SimulatedGpu(sim) => sim.resize(viewport),
+            #[cfg(target_arch = "wasm32")]
+            Self::Software(sw) => sw.resize(viewport),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Software(_) => {
                 let _ = viewport;
             }

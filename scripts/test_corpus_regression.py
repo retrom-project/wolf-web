@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import corpus_regression as cr
 
 
@@ -483,6 +484,38 @@ class CorpusRegressionTests(unittest.TestCase):
                 self.assertIn(expected_code, md)
             self.assertIn("## Ranked Missing-Asset Signals", md)
             self.assertIn("## Ranked Other Runtime Diagnostics", md)
+
+    def test_diagnostic_risk_tables_match_rust_compat_degrade(self) -> None:
+        # Pure media/asset missing codes belong strictly in ASSET_MISSING_CODES.
+        for code in (
+            "WORLD_MISSING_MEDIA_ASSET",
+            "NATIVE_SAV_MISSING_PICTURE_ASSET",
+            "WOLF_VIDEO_NOT_FOUND",
+            "MISSING_PICTURE_ASSET",
+            "MISSING_AUDIO_ASSET",
+            "MISSING_SCENE_IMAGE",
+            "MISSING_TRANSITION_MASK",
+            "MISSING_FONT",
+            "MISSING_INLINE_ICON",
+            "MISSING_INLINE_IMAGE",
+        ):
+            self.assertIn(code, cr.ASSET_MISSING_CODES)
+            self.assertNotIn(code, cr.LOGIC_HAZARD_CODES)
+
+        # Data/CSV/Pro-copy missing targets belong strictly in LOGIC_HAZARD_CODES.
+        for code in (
+            "PRO_1000_COPY_MISSING_SOURCE",
+            "IMPORT_DATABASE_MISSING_CSV",
+            "XY_256_MISSING_CSV",
+            "WORLD_COMPAT_DEGRADED",
+        ):
+            self.assertIn(code, cr.LOGIC_HAZARD_CODES)
+            self.assertNotIn(code, cr.ASSET_MISSING_CODES)
+
+        # UNSUPPORTED_TRANSITION_KIND is Cosmetic in Rust compat_degrade.rs (neither set).
+        self.assertNotIn("UNSUPPORTED_TRANSITION_KIND", cr.LOGIC_HAZARD_CODES)
+        self.assertNotIn("UNSUPPORTED_TRANSITION_KIND", cr.ASSET_MISSING_CODES)
+        self.assertTrue(cr.ASSET_MISSING_CODES.isdisjoint(cr.LOGIC_HAZARD_CODES))
 
 
 if __name__ == "__main__":

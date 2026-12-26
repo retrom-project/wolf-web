@@ -63,10 +63,12 @@ LOGIC_HAZARD_CODES = frozenset(
         "UNSUPPORTED_125_DEVICE",
         "UNSUPPORTED_SAVE_MODE",
         "UNSUPPORTED_DB_COMMAND",
-        "UNSUPPORTED_TRANSITION_KIND",
         "UNSUPPORTED_ROUTE_OPCODE",
         "UNSUPPORTED_PARTY_MODE",
         "MISSING_MAP_EVENT_PAGE",
+        "IMPORT_DATABASE_MISSING_CSV",
+        "XY_256_MISSING_CSV",
+        "PRO_1000_COPY_MISSING_SOURCE",
         "ILLEGAL_122_PATH",
         "ILLEGAL_FILE_PATH",
         "INVALID_111",
@@ -95,17 +97,21 @@ LOGIC_HAZARD_CODES = frozenset(
     }
 )
 
-# Diagnostic codes indicating missing runtime assets (`AssetMissing` & missing file/image/audio
-# lookups), surfaced explicitly in JSON/Markdown and enforceable via `--max-missing-assets`.
+# Diagnostic codes indicating missing runtime assets (`AssetMissing` in
+# `crates/wolf-core/src/vm/compat_degrade.rs`), surfaced explicitly in JSON/Markdown
+# and enforceable via `--max-missing-assets`.
 ASSET_MISSING_CODES = frozenset(
     {
         "MISSING_SCENE_IMAGE",
         "MISSING_PICTURE_ASSET",
         "MISSING_AUDIO_ASSET",
         "MISSING_TRANSITION_MASK",
-        "PRO_1000_COPY_MISSING_SOURCE",
-        "IMPORT_DATABASE_MISSING_CSV",
-        "XY_256_MISSING_CSV",
+        "MISSING_FONT",
+        "MISSING_INLINE_ICON",
+        "MISSING_INLINE_IMAGE",
+        "NATIVE_SAV_MISSING_PICTURE_ASSET",
+        "WORLD_MISSING_MEDIA_ASSET",
+        "WOLF_VIDEO_NOT_FOUND",
     }
 )
 

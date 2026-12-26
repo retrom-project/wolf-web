@@ -619,10 +619,11 @@ impl WgpuCanvasTarget {
                     return WgpuPollOutcome::Rebuilt;
                 }
                 Some(RecoveryOutcome::FallbackSoftware {
-                    target,
+                    mut target,
                     from,
                     reason,
                 }) => {
+                    target.resize(self.latest_viewport.get());
                     self.recovering = false;
                     self.pending_diagnostics.push(diag_backend_fallback(
                         from,

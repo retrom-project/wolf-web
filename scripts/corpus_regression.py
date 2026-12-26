@@ -1710,7 +1710,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--perf-regression-pct",
         type=float,
         default=DEFAULT_PERF_REGRESSION_PCT,
-        help=f"Relative % increase threshold for vm_tick_us.p95_us alerts (default: {DEFAULT_PERF_REGRESSION_PCT}).",
+        help=f"Relative %% increase threshold for vm_tick_us.p95_us alerts (default: {DEFAULT_PERF_REGRESSION_PCT}).",
     )
     parser.add_argument(
         "--perf-min-delta-us",
@@ -1722,7 +1722,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--mem-regression-pct",
         type=float,
         default=DEFAULT_MEM_REGRESSION_PCT,
-        help=f"Relative % increase threshold for memory/VFS/video peak alerts (default: {DEFAULT_MEM_REGRESSION_PCT}).",
+        help=f"Relative %% increase threshold for memory/VFS/video peak alerts (default: {DEFAULT_MEM_REGRESSION_PCT}).",
     )
     parser.add_argument(
         "--mem-min-delta-bytes",

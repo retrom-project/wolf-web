@@ -1350,6 +1350,11 @@ class CorpusRegressionTests(unittest.TestCase):
             self.assertEqual(cr.main(common_args), 0)
             self.assertEqual(cr.main([*common_args, "--fail-on-perf-regression"]), 1)
 
+    def test_parser_format_help_succeeds(self) -> None:
+        help_text = cr.build_arg_parser().format_help()
+        self.assertIn("--perf-regression-pct", help_text)
+        self.assertIn("--mem-regression-pct", help_text)
+
 
 if __name__ == "__main__":
     unittest.main()

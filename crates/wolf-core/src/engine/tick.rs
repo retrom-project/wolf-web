@@ -772,6 +772,7 @@ impl WolfEngine {
         };
 
         let mut render_scene = self.pictures.emit_render_scene(map_quads)?;
+        render_scene.capture_requests = self.pictures.take_pending_captures();
         render_scene.render_scale = self.render_scale;
         render_scene.cursor_visible = self.world.systems.number(74) != 0;
         render_scene.font_weight = self.world.systems.number(125).clamp(1, 10) as u8;

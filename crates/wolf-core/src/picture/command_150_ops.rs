@@ -23,7 +23,11 @@ impl PictureManager {
         match spec.kind {
             SourceBuildKind::Screenshot => {
                 let map_only = spec.text == "<MAP_SCREENSHOT>";
-                let capture_id = self.allocate_capture();
+                let capture_id = if map_only {
+                    self.allocate_map_capture()
+                } else {
+                    self.allocate_capture()
+                };
                 let scale = self.base_screen_scale.clamp(1, 3);
                 let size = [
                     self.width.saturating_mul(scale),

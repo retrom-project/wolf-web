@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use wolf_core::engine::{EngineConfig, TickOutput, WolfEngine};
@@ -12,7 +13,10 @@ use crate::boot::{
     VfsAssetHost, evaluate_gameplay_render_samples,
 };
 use crate::input_script::{InputScript, InputScriptSampler};
-use crate::mount::{discover_corpus_targets, mount_game_with_dxa_keys};
+use crate::mount::{MountedGame, discover_corpus_targets, mount_game_with_dxa_keys};
+use crate::perf::{
+    PerfMetrics, ResourcePeaks, TickLatencyStats, duration_ms, duration_us_u64, read_peak_rss_bytes,
+};
 
 mod tracker;
 
@@ -122,6 +126,8 @@ pub struct StressGameReport {
     pub exit_requested: bool,
     pub error: Option<String>,
     pub stress: StressInvariantReport,
+    #[serde(default)]
+    pub perf_metrics: PerfMetrics,
 }
 
 impl StressGameReport {
@@ -452,21 +458,158 @@ fn boot_stress_engine(
     }
 }
 
+struct StressLoopState {
+    tracker: StressTracker,
+    gameplay_samples: Vec<(u64, Option<u32>, RenderScene)>,
+    captures: CliCaptureHistory,
+    final_scene: Option<RenderScene>,
+    completed: u64,
+    exit_requested: bool,
+    error: Option<String>,
+    tick_samples_us: Vec<u64>,
+    max_active_fibers: usize,
+    max_picture_entries: usize,
+    max_quad_count: usize,
+}
+
+fn run_stress_tick_loop(
+    engine: &mut WolfEngine,
+    mounted: &MountedGame,
+    options: &StressOptions,
+    host: &mut VfsAssetHost<'_>,
+    dir_saves: &mut Option<DirSaveStore>,
+    mem_saves: &mut InMemorySaveStore,
+) -> StressLoopState {
+    let initial_map_id = engine.scene.as_ref().map(|s| s.map_id);
+    let mut gameplay_driver = options
+        .enter_gameplay
+        .then(|| EnterGameplayDriver::new(initial_map_id));
+    let mut sampler = InputScriptSampler::new(&options.input_script);
+    let mut ticks_since_map_change = 0u64;
+    let mut state = StressLoopState {
+        tracker: StressTracker::default(),
+        gameplay_samples: Vec::new(),
+        captures: CliCaptureHistory::default(),
+        final_scene: None,
+        completed: 0,
+        exit_requested: false,
+        error: None,
+        tick_samples_us: Vec::with_capacity(usize::try_from(options.ticks).unwrap_or(0).min(8192)),
+        max_active_fibers: engine.vm.fibers().len(),
+        max_picture_entries: engine.pictures.picture_count(),
+        max_quad_count: 0,
+    };
+
+    for tick in 0..options.ticks {
+        let prev_snap = capture_player_snap(engine);
+        let (input, lock_ctx) = prepare_stress_tick_input(
+            tick,
+            options,
+            engine,
+            initial_map_id,
+            &mut sampler,
+            &mut gameplay_driver,
+            &mut state.tracker,
+        );
+        let tick_start = Instant::now();
+        let step_res = step_or_reset_engine(engine, &input, host, dir_saves, mem_saves);
+        let tick_us = duration_us_u64(tick_start.elapsed());
+        let out = match step_res {
+            Ok(out) => {
+                state.tick_samples_us.push(tick_us);
+                out
+            }
+            Err(err) => {
+                state.error = Some(err.to_string());
+                break;
+            }
+        };
+        state.completed += 1;
+        state.max_active_fibers = state.max_active_fibers.max(engine.vm.fibers().len());
+        state.max_picture_entries = state
+            .max_picture_entries
+            .max(engine.pictures.picture_count());
+        state.max_quad_count = state.max_quad_count.max(out.render_scene.quads.len());
+
+        if (lock_ctx.main_active || lock_ctx.trans_locked)
+            && options.fuzz_cutscene_inputs
+            && lock_ctx.injected_dir != 0
+        {
+            check_cutscene_input_leak(&mut state.tracker, engine, prev_snap.as_ref(), &lock_ctx);
+        }
+        if options.check_depth_and_collision
+            && let Some(scene) = engine.scene.as_ref()
+        {
+            state.tracker.check_depth_and_collision(
+                tick,
+                &out.render_scene,
+                scene,
+                prev_snap.as_ref(),
+            );
+        }
+        if options.check_picture_flicker {
+            state.tracker.check_pictures_and_assets(
+                tick,
+                &out.render_scene,
+                out.active_map_id,
+                engine.pictures.transition_blocks_player_control(),
+                &mounted.vfs,
+            );
+        }
+        record_missing_inline_diags(&mut state.tracker, tick, &out);
+        if options.enter_gameplay {
+            maybe_record_gameplay_sample(
+                &mut state.gameplay_samples,
+                &mut ticks_since_map_change,
+                initial_map_id,
+                state.completed,
+                options.ticks,
+                &out,
+            );
+        }
+        state
+            .captures
+            .record_tick(state.final_scene.as_ref(), &out.render_scene);
+        state.final_scene = Some(out.render_scene);
+
+        if out.exit_requested {
+            state.exit_requested = true;
+            break;
+        }
+        if out.return_to_title_requested {
+            state.captures.clear();
+            state.final_scene = None;
+            if let Err(err) = reset_stress_engine(engine, host, dir_saves, mem_saves) {
+                state.error = Some(err.to_string());
+                break;
+            }
+        }
+    }
+
+    state
+}
+
 /// Runs headless adversarial stress probing against a single game directory or `.zip`.
 pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameReport, String> {
+    let mount_start = Instant::now();
     let mounted = mount_game_with_dxa_keys(path, &options.dxa_keys)?;
+    let vfs_mount_ms = duration_ms(mount_start.elapsed());
+
     let label = mounted.label.clone();
     let mut host = VfsAssetHost::new(&mounted.vfs);
+    let font_start = Instant::now();
     host.load_vfs_fonts();
     if let Some(ref font_path) = options.fallback_font {
         let _ = host.load_fallback_font(font_path);
     }
+    let font_load_ms = duration_ms(font_start.elapsed());
 
     let mut dir_saves = match &options.save_dir {
         Some(dir) => Some(DirSaveStore::load_from_dir(dir)?),
         None => None,
     };
     let mut mem_saves = InMemorySaveStore::new();
+    let db_start = Instant::now();
     let mut engine = match boot_stress_engine(
         &mut host,
         &mut dir_saves,
@@ -476,6 +619,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
     ) {
         Ok(e) => e,
         Err(err) => {
+            let db_parse_ms = duration_ms(db_start.elapsed());
             return Ok(StressGameReport {
                 label,
                 boot_ok: false,
@@ -486,110 +630,49 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                 exit_requested: false,
                 error: Some(err.to_string()),
                 stress: StressInvariantReport::default(),
+                perf_metrics: PerfMetrics {
+                    vfs_mount_ms,
+                    font_load_ms,
+                    db_parse_ms,
+                    vm_tick_us: TickLatencyStats::default(),
+                    frame_dump_render_ms: 0.0,
+                    resource_peaks: ResourcePeaks {
+                        vfs_decoded_bytes: mounted.vfs.decoded_bytes(),
+                        max_active_fibers: 0,
+                        max_picture_entries: 0,
+                        max_quad_count: 0,
+                        peak_rss_bytes: read_peak_rss_bytes(),
+                    },
+                },
             });
         }
     };
+    let db_parse_ms = duration_ms(db_start.elapsed());
 
     host.bind_game_font_slots(&engine.game_config);
-    let initial_map_id = engine.scene.as_ref().map(|s| s.map_id);
-    let mut gameplay_driver = options
-        .enter_gameplay
-        .then(|| EnterGameplayDriver::new(initial_map_id));
-    let mut sampler = InputScriptSampler::new(&options.input_script);
-    let mut tracker = StressTracker::default();
-    let mut gameplay_samples: Vec<(u64, Option<u32>, RenderScene)> = Vec::new();
-    let mut captures = CliCaptureHistory::default();
-    let mut ticks_since_map_change = 0u64;
-    let mut final_scene: Option<RenderScene> = None;
-    let mut completed = 0u64;
-    let mut exit_requested = false;
-    let mut error = None;
+    let mut state = run_stress_tick_loop(
+        &mut engine,
+        &mounted,
+        options,
+        &mut host,
+        &mut dir_saves,
+        &mut mem_saves,
+    );
+    let vfs_decoded_bytes = mounted.vfs.decoded_bytes();
 
-    for tick in 0..options.ticks {
-        let prev_snap = capture_player_snap(&engine);
-        let (input, lock_ctx) = prepare_stress_tick_input(
-            tick,
-            options,
-            &engine,
-            initial_map_id,
-            &mut sampler,
-            &mut gameplay_driver,
-            &mut tracker,
-        );
-        let out = match step_or_reset_engine(
-            &mut engine,
-            &input,
-            &mut host,
-            &mut dir_saves,
-            &mut mem_saves,
-        ) {
-            Ok(out) => out,
-            Err(err) => {
-                error = Some(err.to_string());
-                break;
-            }
-        };
-        completed += 1;
-        if (lock_ctx.main_active || lock_ctx.trans_locked)
-            && options.fuzz_cutscene_inputs
-            && lock_ctx.injected_dir != 0
-        {
-            check_cutscene_input_leak(&mut tracker, &engine, prev_snap.as_ref(), &lock_ctx);
-        }
-        if options.check_depth_and_collision
-            && let Some(scene) = engine.scene.as_ref()
-        {
-            tracker.check_depth_and_collision(tick, &out.render_scene, scene, prev_snap.as_ref());
-        }
-        if options.check_picture_flicker {
-            tracker.check_pictures_and_assets(
-                tick,
-                &out.render_scene,
-                out.active_map_id,
-                engine.pictures.transition_blocks_player_control(),
-                &mounted.vfs,
-            );
-        }
-        record_missing_inline_diags(&mut tracker, tick, &out);
-        if options.enter_gameplay {
-            maybe_record_gameplay_sample(
-                &mut gameplay_samples,
-                &mut ticks_since_map_change,
-                initial_map_id,
-                completed,
-                options.ticks,
-                &out,
-            );
-        }
-        captures.record_tick(final_scene.as_ref(), &out.render_scene);
-        final_scene = Some(out.render_scene);
-
-        if out.exit_requested {
-            exit_requested = true;
-            break;
-        }
-        if out.return_to_title_requested {
-            captures.clear();
-            final_scene = None;
-            if let Err(err) =
-                reset_stress_engine(&mut engine, &mut host, &mut dir_saves, &mut mem_saves)
-            {
-                error = Some(err.to_string());
-                break;
-            }
-        }
-    }
-
-    if options.enter_gameplay && error.is_none() {
+    let mut frame_dump_render_ms = 0.0;
+    if options.enter_gameplay && state.error.is_none() {
+        let render_start = Instant::now();
         finalize_stress_gameplay_samples(
             &engine,
             &mut host,
-            &captures,
-            &mut tracker,
-            &mut gameplay_samples,
-            final_scene.as_ref(),
-            completed,
+            &state.captures,
+            &mut state.tracker,
+            &mut state.gameplay_samples,
+            state.final_scene.as_ref(),
+            state.completed,
         );
+        frame_dump_render_ms += duration_ms(render_start.elapsed());
     }
 
     let final_map_id = engine.scene.as_ref().map(|s| s.map_id);
@@ -598,16 +681,32 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
         .as_ref()
         .map(|s| [s.player.position[0] / 2, s.player.position[1] / 2]);
 
+    let perf_metrics = PerfMetrics {
+        vfs_mount_ms,
+        font_load_ms,
+        db_parse_ms,
+        vm_tick_us: TickLatencyStats::from_samples_us(&state.tick_samples_us),
+        frame_dump_render_ms,
+        resource_peaks: ResourcePeaks {
+            vfs_decoded_bytes,
+            max_active_fibers: state.max_active_fibers,
+            max_picture_entries: state.max_picture_entries,
+            max_quad_count: state.max_quad_count,
+            peak_rss_bytes: read_peak_rss_bytes(),
+        },
+    };
+
     Ok(StressGameReport {
         label,
         boot_ok: true,
         ticks_requested: options.ticks,
-        ticks_completed: completed,
+        ticks_completed: state.completed,
         final_map_id,
         final_player_tile,
-        exit_requested,
-        error,
-        stress: tracker.report,
+        exit_requested: state.exit_requested,
+        error: state.error,
+        stress: state.tracker.report,
+        perf_metrics,
     })
 }
 

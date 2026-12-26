@@ -7,6 +7,7 @@ pub mod boot;
 pub mod input_script;
 pub mod inspect;
 pub mod mount;
+pub mod perf;
 pub mod stress;
 pub mod synth_game;
 
@@ -41,6 +42,10 @@ pub use inspect::{
 pub use mount::{
     IoStats, MountedGame, discover_corpus_targets, is_game_directory, mount_game,
     mount_game_with_dxa_keys,
+};
+pub use perf::{
+    PerfMetrics, ResourcePeaks, TickLatencyStats, parse_proc_status_vm_hwm_bytes,
+    read_peak_rss_bytes,
 };
 pub use stress::{
     StressCorpusReport, StressGameReport, StressInvariantReport, StressOptions,

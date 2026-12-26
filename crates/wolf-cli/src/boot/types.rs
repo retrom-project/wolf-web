@@ -7,6 +7,7 @@ use wolf_core::stuck::{DEFAULT_STUCK_DETECT_TICKS, StuckReport};
 use wolf_data::TextEncoding;
 
 use crate::input_script::InputScript;
+use crate::perf::PerfMetrics;
 
 use super::tracker::InvariantReport;
 
@@ -176,6 +177,8 @@ pub struct BootReport {
     pub invariants: InvariantReport,
     pub streamed_bytes: u64,
     pub total_wolf_bytes: u64,
+    #[serde(default)]
+    pub perf_metrics: PerfMetrics,
 }
 
 impl BootReport {

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use wolf_core::engine::{EngineConfig, TickOutput, WolfEngine};
 use wolf_core::host::ExecutionMode;
@@ -10,6 +11,9 @@ use wolf_vfs::WolfVfs;
 
 use crate::input_script::InputScriptSampler;
 use crate::mount::{MountedGame, discover_corpus_targets, mount_game_with_dxa_keys};
+use crate::perf::{
+    PerfMetrics, ResourcePeaks, TickLatencyStats, duration_ms, duration_us_u64, read_peak_rss_bytes,
+};
 
 mod captures;
 mod format;
@@ -70,16 +74,20 @@ struct BootRunState {
     gameplay_samples: Vec<(u64, Option<u32>, RenderScene)>,
     ticks_since_map_change: u64,
     max_quad_count: usize,
+    max_active_fibers: usize,
+    max_picture_entries: usize,
     max_text_overlay_count: usize,
     total_audio_commands: usize,
     total_diagnostics: usize,
     diagnostic_counts: BTreeMap<String, usize>,
     stuck_reports: Vec<StuckReport>,
     tick_frames: Vec<TickFrameReport>,
+    tick_samples_us: Vec<u64>,
+    frame_dump_render_ms: f64,
 }
 
 impl BootRunState {
-    fn new(engine: &WolfEngine) -> Self {
+    fn new(engine: &WolfEngine, ticks_requested: u64) -> Self {
         let initial_map_id = engine.scene.as_ref().map(|s| s.map_id);
         let player_tile = current_player_tile(engine);
         Self {
@@ -96,12 +104,18 @@ impl BootRunState {
             gameplay_samples: Vec::new(),
             ticks_since_map_change: 0,
             max_quad_count: 0,
+            max_active_fibers: engine.vm.fibers().len(),
+            max_picture_entries: engine.pictures.picture_count(),
             max_text_overlay_count: 0,
             total_audio_commands: 0,
             total_diagnostics: 0,
             diagnostic_counts: BTreeMap::new(),
             stuck_reports: Vec::new(),
             tick_frames: Vec::new(),
+            tick_samples_us: Vec::with_capacity(
+                usize::try_from(ticks_requested).unwrap_or(0).min(8192),
+            ),
+            frame_dump_render_ms: 0.0,
         }
     }
 
@@ -163,6 +177,10 @@ impl BootRunState {
             vfs,
         );
         self.max_quad_count = self.max_quad_count.max(out.render_scene.quads.len());
+        self.max_active_fibers = self.max_active_fibers.max(engine.vm.fibers().len());
+        self.max_picture_entries = self
+            .max_picture_entries
+            .max(engine.pictures.picture_count());
         self.max_text_overlay_count = self
             .max_text_overlay_count
             .max(out.render_scene.text_overlays.len());
@@ -187,8 +205,10 @@ impl BootRunState {
         if options.dump_ticks.contains(&self.ticks_completed)
             && let Some(tick_path) = resolve_tick_dump_path(label, self.ticks_completed, options)
         {
+            let render_start = Instant::now();
             let (dumped, non_black, warnings) =
                 dump_scene_png(&tick_path, &out.render_scene, host, &self.captures);
+            self.frame_dump_render_ms += duration_ms(render_start.elapsed());
             self.tick_frames.push(TickFrameReport {
                 tick: self.ticks_completed,
                 active_map_id: out.active_map_id,
@@ -263,6 +283,7 @@ fn boot_failure_report(
     saves: &DirSaveStore,
     invariants: InvariantTracker,
     boot_error: String,
+    perf_metrics: PerfMetrics,
 ) -> BootReport {
     BootReport {
         label: mounted.label,
@@ -297,6 +318,7 @@ fn boot_failure_report(
         invariants: invariants.finish(),
         streamed_bytes: mounted.io_stats.bytes(),
         total_wolf_bytes: mounted.total_wolf_bytes,
+        perf_metrics,
     }
 }
 
@@ -360,8 +382,12 @@ fn run_boot_tick_loop(
             &mut gameplay_driver,
         );
         host.sync_runtime_font_slots(engine.font_slot_overrides_all());
-        match engine.step_tick(&input, host, saves) {
+        let tick_start = Instant::now();
+        let step_res = engine.step_tick(&input, host, saves);
+        let tick_us = duration_us_u64(tick_start.elapsed());
+        match step_res {
             Ok(out) => {
+                state.tick_samples_us.push(tick_us);
                 host.sync_runtime_font_slots(engine.font_slot_overrides_all());
                 let exit_requested = out.exit_requested;
                 let return_to_title_requested = out.return_to_title_requested;
@@ -412,15 +438,62 @@ fn run_boot_tick_loop(
     }
 }
 
+fn finalize_boot_renders(
+    options: &BootOptions,
+    state: &mut BootRunState,
+    host: &mut VfsAssetHost<'_>,
+    invariants: &mut InvariantTracker,
+) -> (Option<String>, Option<usize>, Vec<String>) {
+    let (dumped_frame, mut frame_non_black_pixels, frame_render_warnings) =
+        if let (Some(dump_path), Some(scene)) = (&options.dump_frame, &state.final_scene) {
+            let render_start = Instant::now();
+            let res = dump_scene_png(dump_path, scene, host, &state.captures);
+            state.frame_dump_render_ms += duration_ms(render_start.elapsed());
+            res
+        } else {
+            (None, None, Vec::new())
+        };
+
+    // Rule 3(a): Verify non-black Map 1 / gameplay render during `--enter-gameplay`.
+    if options.enter_gameplay && state.step_error.is_none() {
+        if state.gameplay_samples.is_empty()
+            && let Some(ref scene) = state.final_scene
+        {
+            state.gameplay_samples.push((
+                state.ticks_completed,
+                state.active_map_id,
+                scene.clone(),
+            ));
+        }
+        let render_start = Instant::now();
+        evaluate_gameplay_render_samples(
+            &state.gameplay_samples,
+            host,
+            &state.captures,
+            &mut invariants.report,
+            &mut frame_non_black_pixels,
+        );
+        state.frame_dump_render_ms += duration_ms(render_start.elapsed());
+    }
+
+    (dumped_frame, frame_non_black_pixels, frame_render_warnings)
+}
+
 /// Boot and step a single game directory or `.zip` package headlessly.
 pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, String> {
+    let mount_start = Instant::now();
     let mounted = mount_game_with_dxa_keys(path, &options.dxa_keys)?;
+    let vfs_mount_ms = duration_ms(mount_start.elapsed());
+
     let vfs_hint = format!("{:?}", mounted.vfs.detect_wolf_version().primary_hint);
     let mut host = VfsAssetHost::new(&mounted.vfs);
+    let font_start = Instant::now();
     let mut fonts_loaded = host.load_vfs_fonts();
     if let Some(ref fb_path) = options.fallback_font {
         fonts_loaded += host.load_fallback_font(fb_path);
     }
+    let font_load_ms = duration_ms(font_start.elapsed());
+
     let mut saves = match options.save_dir {
         Some(ref dir) => DirSaveStore::load_from_dir(dir)?,
         None => DirSaveStore::new(),
@@ -436,13 +509,29 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         ..EngineConfig::default()
     };
 
+    let db_start = Instant::now();
     let mut engine = match WolfEngine::boot(&mut host, &mut saves, engine_cfg) {
         Ok(engine) => engine,
         Err(err) => {
+            let db_parse_ms = duration_ms(db_start.elapsed());
             let err_str = err.to_string();
             invariants.record_fatal_abort(0, "boot", &err_str);
             invariants.check_passive_saves(&saves.written_files());
             drop(host);
+            let perf_metrics = PerfMetrics {
+                vfs_mount_ms,
+                font_load_ms,
+                db_parse_ms,
+                vm_tick_us: TickLatencyStats::default(),
+                frame_dump_render_ms: 0.0,
+                resource_peaks: ResourcePeaks {
+                    vfs_decoded_bytes: mounted.vfs.decoded_bytes(),
+                    max_active_fibers: 0,
+                    max_picture_entries: 0,
+                    max_quad_count: 0,
+                    peak_rss_bytes: read_peak_rss_bytes(),
+                },
+            };
             return Ok(boot_failure_report(
                 mounted,
                 options,
@@ -451,14 +540,16 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
                 &saves,
                 invariants,
                 err_str,
+                perf_metrics,
             ));
         }
     };
+    let db_parse_ms = duration_ms(db_start.elapsed());
 
     host.bind_game_font_slots(&engine.game_config);
     host.sync_runtime_font_slots(engine.font_slot_overrides_all());
     let viewport = engine.viewport;
-    let mut state = BootRunState::new(&engine);
+    let mut state = BootRunState::new(&engine, options.ticks);
     run_boot_tick_loop(
         &mut engine,
         &mut state,
@@ -468,6 +559,10 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         &mut saves,
         &mut invariants,
     );
+    // Sample decoded VFS bytes right after the tick loop BEFORE final `--dump-frame` /
+    // `--enter-gameplay` software rendering so frame dumps never perturb `vfs_decoded_bytes`.
+    let vfs_decoded_bytes = mounted.vfs.decoded_bytes();
+
     if let Some(ref save_dir) = options.save_dir {
         saves.persist_to_dir(save_dir)?;
     }
@@ -487,37 +582,28 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         state.total_diagnostics += 1;
     }
 
-    let (dumped_frame, mut frame_non_black_pixels, frame_render_warnings) =
-        if let (Some(dump_path), Some(scene)) = (&options.dump_frame, &state.final_scene) {
-            dump_scene_png(dump_path, scene, &mut host, &state.captures)
-        } else {
-            (None, None, Vec::new())
-        };
-
-    // Rule 3(a): Verify non-black Map 1 / gameplay render during `--enter-gameplay`.
-    if options.enter_gameplay && state.step_error.is_none() {
-        if state.gameplay_samples.is_empty()
-            && let Some(ref scene) = state.final_scene
-        {
-            state.gameplay_samples.push((
-                state.ticks_completed,
-                state.active_map_id,
-                scene.clone(),
-            ));
-        }
-        evaluate_gameplay_render_samples(
-            &state.gameplay_samples,
-            &mut host,
-            &state.captures,
-            &mut invariants.report,
-            &mut frame_non_black_pixels,
-        );
-    }
+    let (dumped_frame, frame_non_black_pixels, frame_render_warnings) =
+        finalize_boot_renders(options, &mut state, &mut host, &mut invariants);
 
     let wait_summary = finalize_wait_summary(state.wait_trace_map);
     if let Some(ref dump_path) = options.stuck_dump {
         write_stuck_dump(dump_path, &state.stuck_reports)?;
     }
+
+    let perf_metrics = PerfMetrics {
+        vfs_mount_ms,
+        font_load_ms,
+        db_parse_ms,
+        vm_tick_us: TickLatencyStats::from_samples_us(&state.tick_samples_us),
+        frame_dump_render_ms: state.frame_dump_render_ms,
+        resource_peaks: ResourcePeaks {
+            vfs_decoded_bytes,
+            max_active_fibers: state.max_active_fibers,
+            max_picture_entries: state.max_picture_entries,
+            max_quad_count: state.max_quad_count,
+            peak_rss_bytes: read_peak_rss_bytes(),
+        },
+    };
 
     Ok(BootReport {
         label: mounted.label,
@@ -552,6 +638,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         invariants: invariants.finish(),
         streamed_bytes: mounted.io_stats.bytes(),
         total_wolf_bytes: mounted.total_wolf_bytes,
+        perf_metrics,
     })
 }
 
@@ -690,6 +777,7 @@ pub fn boot_corpus_with_options(
                     invariants: invariants.finish(),
                     streamed_bytes: 0,
                     total_wolf_bytes: 0,
+                    perf_metrics: PerfMetrics::default(),
                 }
             }
         };

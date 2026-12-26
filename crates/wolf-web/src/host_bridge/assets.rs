@@ -135,6 +135,24 @@ impl AssetHost for VfsAssetStore {
         if let Some(&dims) = self.image_dim_cache.get(&key) {
             return Ok(Some(dims));
         }
+        if super::video::is_ogv_path(path) {
+            let source = self.open_vfs_source(path).map_err(|err| match err {
+                WebHostError::Host(h) => h,
+                WebHostError::Vfs(wolf_vfs::VfsError::NotFound(p)) => HostError::NotFound(p),
+                other => HostError::Io(other.to_string()),
+            })?;
+            let head = super::video::read_source_range(
+                source.as_ref(),
+                0,
+                super::video::OGV_HEADER_PROBE_BYTES,
+            )
+            .map_err(|err| HostError::Io(err.to_string()))?;
+            if let Some(dims) = wolf_core::video_probe::probe_video_dimensions(&head) {
+                self.image_dim_cache.insert(key, dims);
+                return Ok(Some(dims));
+            }
+            return Ok(None);
+        }
         let raw = AssetHost::read_bytes(self, path)?;
         if let Some(dims) = wolf_core::video_probe::probe_video_dimensions(&raw) {
             self.image_dim_cache.insert(key, dims);

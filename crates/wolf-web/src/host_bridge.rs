@@ -8,6 +8,9 @@ mod input;
 mod lifecycle;
 mod scene_render;
 mod text_raster;
+mod video;
+#[cfg(test)]
+mod video_tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -27,6 +30,7 @@ use wolf_render::software::SoftwareTexture;
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
 pub use assets::VfsAssetStore;
+pub use video::{MAX_VIDEO_CHUNK_BYTES, OGV_STREAMING_THRESHOLD_BYTES};
 
 use crate::error::WebHostError;
 use crate::renderer::{RenderBackendKind, WebRenderer};
@@ -174,6 +178,8 @@ pub struct WebHostBridge {
     /// Latest uploaded RGBA video frame per `picture_id` retained for GPU software-replay paths
     /// (`screenshot_png`, `screenshot_jpeg`, `<SCREENSHOT>` / `op=241` pixel readback).
     gpu_video_textures: BTreeMap<i32, SoftwareTexture>,
+    /// Active lazy random-access VFS streams backing chunked `> 2 MiB` `.ogv` playback.
+    video_streams: video::VideoStreamStore,
     /// Last rasterized `<ANIME/...>` inline-image frame steps per `(picture_id, revision)` so
     /// animated rich-text overlays re-rasterize only when an animation frame advances.
     animated_text_steps: BTreeMap<(i32, u64), Vec<u64>>,
@@ -273,6 +279,7 @@ impl WebHostBridge {
             captured_map_scenes: BTreeMap::new(),
             gpu_text_textures: BTreeMap::new(),
             gpu_video_textures: BTreeMap::new(),
+            video_streams: video::VideoStreamStore::default(),
             animated_text_steps: BTreeMap::new(),
             last_logic_us: 0,
             last_draw_us: 0,
@@ -329,7 +336,13 @@ impl WebHostBridge {
 
     /// Drain pending host video playback commands emitted by [`WolfEngine`].
     pub fn drain_video_commands(&mut self) -> Vec<VideoCommand> {
-        self.pending_video_commands.drain(..).collect()
+        let cmds: Vec<VideoCommand> = self.pending_video_commands.drain(..).collect();
+        for cmd in &cmds {
+            if let VideoCommand::Close { picture_id } = cmd {
+                self.video_streams.close(*picture_id);
+            }
+        }
+        cmds
     }
 
     /// Drain pending gamepad haptic vibration commands (`op=1000 sub=9`) emitted by [`WolfEngine`].

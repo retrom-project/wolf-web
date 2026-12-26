@@ -1503,6 +1503,15 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
       if ((msg.generation | 0) !== entry.audioGeneration) return;
       entry.audioInFlight = 0;
       entry.audioEnded = true;
+    } else if (msg.type === "need-chunk") {
+      const entry = entries.get(msg.pictureId | 0);
+      if (!entry || entry.closed || entry.kind !== "ogv") return;
+      ogvOptions.onVideoChunkRequest?.(
+        entry.pictureId,
+        Math.max(0, Math.floor(Number(msg.offset) || 0)),
+        Math.max(1024, Math.floor(Number(msg.length) || 131072)),
+        msg.generation | 0,
+      );
     } else if (msg.type === "error") {
       const entry = entries.get(msg.pictureId | 0);
       if (!entry || entry.closed || entry.kind !== "ogv") return;
@@ -1700,6 +1709,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
     if (entry.kind === "ogv") {
       activeOgvCount = Math.max(0, activeOgvCount - 1);
       entry.pendingBuffer = null;
+      entry.pendingInitialChunk = null;
       try {
         entry.pcmStream?.dispose?.();
       } catch {}
@@ -1898,6 +1908,108 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
       entries.set(pictureId, entry);
       scheduleNextFrame(entry);
       tryPlay(entry);
+    },
+    openStream(
+      pictureId,
+      path,
+      looping,
+      totalBytes,
+      initialChunk,
+      initialEof = false,
+      vmTimeMs = undefined,
+    ) {
+      if (closed) return;
+      closeOne(pictureId);
+      const transferable = initialChunk ? toTransferableBuffer(initialChunk) : null;
+      const openVmTimeMs = Number.isFinite(vmTimeMs) ? vmTimeMs : undefined;
+      const entry = {
+        kind: "ogv",
+        streaming: true,
+        pictureId,
+        path,
+        looping: Boolean(looping),
+        totalBytes: Math.max(0, Math.floor(Number(totalBytes) || 0)),
+        playbackRate: 1,
+        volume: 1,
+        pendingSeekMs: null,
+        pendingBuffer: null,
+        pendingInitialChunk: transferable,
+        initialEof: Boolean(initialEof),
+        openVmTimeMs,
+        paused: false,
+        openedOnWorker: false,
+        hasAudio: false,
+        audioSampleRate: 0,
+        audioGeneration: 0,
+        audioInFlight: 0,
+        audioEnded: false,
+        audioNeedsSync: false,
+        pcmStream: null,
+        closed: false,
+      };
+      entries.set(pictureId, entry);
+      activeOgvCount += 1;
+      lastSyncedVmTimeMs = -1;
+      void ensureOgvWorker().then(
+        workerInstance => {
+          if (entry.closed || closed) return;
+          const initBuf = entry.pendingInitialChunk;
+          entry.pendingInitialChunk = null;
+          entry.openedOnWorker = true;
+          const pendingSeekMs = entry.pendingSeekMs;
+          entry.pendingSeekMs = null;
+          const msg = {
+            type: "open-stream",
+            pictureId,
+            path,
+            totalBytes: entry.totalBytes,
+            looping: entry.looping,
+            paused: entry.paused,
+            playbackRate: entry.playbackRate,
+            pendingSeekMs,
+            initialChunk: initBuf,
+            initialEof: entry.initialEof,
+          };
+          if (Number.isFinite(entry.openVmTimeMs)) {
+            msg.vmTimeMs = entry.openVmTimeMs;
+          }
+          if (initBuf && initBuf.byteLength > 0) {
+            workerInstance.postMessage(msg, [initBuf]);
+          } else {
+            workerInstance.postMessage(msg);
+          }
+        },
+        error => {
+          if (entry.closed || closed) return;
+          entry.pendingInitialChunk = null;
+          onError(
+            pictureId,
+            "OGV_DECODER_LOAD_FAILED",
+            `failed to load OGV decoder for ${path}: ${error?.message || error}`,
+          );
+        },
+      );
+    },
+    deliverChunk(pictureId, generation, offset, buffer, eof, error = null) {
+      const entry = entries.get(pictureId | 0);
+      if (!entry || entry.closed || entry.kind !== "ogv" || !entry.openedOnWorker || !ogvWorker) {
+        return;
+      }
+      const transferable = buffer ? toTransferableBuffer(buffer) : null;
+      const msg = {
+        type: "stream-chunk",
+        pictureId: entry.pictureId,
+        generation: generation | 0,
+        offset: Math.max(0, Math.floor(Number(offset) || 0)),
+        buffer: transferable,
+        eof: Boolean(eof),
+        error: error ? String(error) : null,
+      };
+      if (transferable && transferable.byteLength > 0) {
+        ogvWorker.postMessage(msg, [transferable]);
+      } else {
+        ogvWorker.postMessage(msg);
+      }
     },
     closeOne,
     setPausedOne(pictureId, paused) {
@@ -2421,12 +2533,33 @@ export async function create(config) {
             config.onDiagnostic,
           );
         } else if (message.type === "video-open") {
-          videoController?.open(
+          if (message.streamMode) {
+            videoController?.openStream(
+              message.pictureId | 0,
+              message.path,
+              Boolean(message.looping),
+              Number(message.totalBytes) || 0,
+              message.initialChunk,
+              Boolean(message.initialEof),
+              Number.isFinite(message.vmTimeMs) ? message.vmTimeMs : undefined,
+            );
+          } else {
+            videoController?.open(
+              message.pictureId | 0,
+              message.path,
+              Boolean(message.looping),
+              message.buffer,
+              Number.isFinite(message.vmTimeMs) ? message.vmTimeMs : undefined,
+            );
+          }
+        } else if (message.type === "video-chunk-res") {
+          videoController?.deliverChunk(
             message.pictureId | 0,
-            message.path,
-            Boolean(message.looping),
+            message.generation | 0,
+            Number(message.offset) || 0,
             message.buffer,
-            Number.isFinite(message.vmTimeMs) ? message.vmTimeMs : undefined,
+            Boolean(message.eof),
+            message.error,
           );
         } else if (message.type === "video-close") {
           videoController?.closeOne(message.pictureId | 0);
@@ -2563,6 +2696,9 @@ export async function create(config) {
         ogvWorkerURL: config.ogvWorkerURL,
         onOgvLoaded: () => {
           ogvDecoderLoaded = true;
+        },
+        onVideoChunkRequest: (pictureId, offset, length, generation) => {
+          notify("video-chunk-req", {pictureId, offset, length, generation});
         },
       },
     );

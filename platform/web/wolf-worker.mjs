@@ -366,6 +366,7 @@ globalThis.onmessage = async event => {
       case "video-error":
         hostDispatch.handleVideoError(session, message, stopped);
         break;
+      case "video-chunk-req": hostDispatch.handleVideoChunkRequest(session, message, stopped); break;
       case "close":
         closeSession();
         break;

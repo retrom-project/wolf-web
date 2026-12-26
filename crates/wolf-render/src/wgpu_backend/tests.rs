@@ -340,7 +340,7 @@ fn assert_mirrored_tiled_batch_planning() {
         map_clip_rect: None,
     };
     let (insts, batches) = plan_draw_batches_full(&[mirrored_quad], &opts, |_| {
-        Some(([5760, 3840], cg_tiles.as_slice(), 1))
+        Some(([5760, 3840], cg_tiles.as_slice(), 1, None))
     });
     assert_eq!(insts.len(), 2);
     assert_eq!(batches.len(), 2);

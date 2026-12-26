@@ -9,6 +9,7 @@
 //!   scene zoom + screen shake, fade transitions, and IDA-verified `tr_ink` mask transitions
 //!   (`saturate((mask + offset) * 4)`).
 
+mod atlas;
 mod batch;
 mod device_health;
 mod encode;
@@ -21,6 +22,10 @@ mod textures;
 mod tiling;
 mod uniforms;
 
+pub use atlas::{
+    ATLAS_GUTTER_PX, ATLAS_MAX_TEXTURE_DIM, AtlasPlacement, DEFAULT_ATLAS_PAGE_SIZE,
+    DEFAULT_MAX_ATLAS_PAGES, TextureAtlasStats, texture_is_atlas_eligible, uv_within_unit_bounds,
+};
 pub use batch::{
     PlannedBatch, QuadPipelineKind, plan_draw_batches, plan_draw_batches_for_scene,
     plan_draw_batches_with_filters, plan_draw_batches_with_filters_and_locks,
@@ -37,6 +42,7 @@ pub use texture_cache::{
 pub use tiling::{TextureTileRect, compute_texture_tiles, split_quad_across_tiles};
 pub use uniforms::{PostUniforms, QuadInstance, SceneUniforms};
 
+use atlas::ShelfTextureAtlas;
 use pipelines::{
     CompositorLayouts, GpuTextureEntry, PostPassParams, PostPipelines, QuadPipelines, RenderTarget,
     create_layouts_and_samplers, create_mask_texture, create_post_pipelines,
@@ -92,8 +98,9 @@ pub struct WgpuCompositor {
     /// after direct-to-surface fast-path frames until materialized via [`Self::encode_scene_offscreen_only`].
     offscreen_holds_last_scene: bool,
 
-    // Texture cache, baked conversion filter cache & screen mask tracking
+    // Texture cache, dynamic small-texture shelf atlas, baked filter cache & screen mask tracking
     textures: GpuTextureCache<GpuTextureEntry>,
+    atlas: ShelfTextureAtlas,
     next_texture_revision: u64,
     frame_generation: u64,
     baked_filters: BakedFilterCache<GpuTextureEntry>,
@@ -191,6 +198,7 @@ impl WgpuCompositor {
             last_active_is_a: true,
             offscreen_holds_last_scene: false,
             textures: GpuTextureCache::default(),
+            atlas: ShelfTextureAtlas::default(),
             next_texture_revision: 1,
             frame_generation: 0,
             baked_filters: BakedFilterCache::default(),
@@ -231,6 +239,34 @@ impl WgpuCompositor {
         self.last_mask_ops.clear();
     }
 
+    /// Configures whether eligible small textures (`<= 128×128`) pack into the dynamic shelf atlas.
+    ///
+    /// Enabled by default; disabling before uploading textures provides a clean A/B differential
+    /// baseline against standalone per-texture draw calls.
+    pub fn set_atlas_enabled(&mut self, enabled: bool) {
+        self.atlas.set_enabled(enabled);
+    }
+
+    /// Returns `true` when dynamic small-texture shelf atlas admission is enabled.
+    #[inline]
+    pub const fn atlas_enabled(&self) -> bool {
+        self.atlas.is_enabled()
+    }
+
+    /// Configures the maximum number of concurrently allocated `2048×2048` atlas pages
+    /// (default `4` pages = `64 MiB`).
+    pub fn set_atlas_max_pages(&mut self, max_pages: usize) {
+        self.atlas.set_max_pages(max_pages);
+        self.reclaim_cold_atlas_pages_without_encoder(self.frame_generation);
+    }
+
+    /// Returns allocation, packing, page-reset, and last-frame batching telemetry for the dynamic
+    /// small-texture shelf atlas.
+    #[inline]
+    pub fn atlas_stats(&self) -> TextureAtlasStats {
+        self.atlas.stats()
+    }
+
     /// Configures the VRAM byte budget for the ordinary GPU texture LRU cache and immediately
     /// evicts eligible cold textures from prior frames if currently over budget.
     pub fn set_max_texture_cache_bytes(&mut self, bytes: usize) {
@@ -244,8 +280,8 @@ impl WgpuCompositor {
         self.textures.max_bytes()
     }
 
-    /// Returns resident entries, resident bytes, budget, hits, and eviction telemetry for the
-    /// ordinary GPU texture cache.
+    /// Returns resident entries, resident bytes (including allocated atlas pages), budget, hits,
+    /// and eviction telemetry for the ordinary GPU texture cache.
     #[inline]
     pub fn texture_cache_stats(&self) -> TextureCacheStats {
         self.textures.stats()
@@ -254,6 +290,7 @@ impl WgpuCompositor {
     /// Evicts cold evictable textures (`last_used_frame < frame_generation`) until within budget,
     /// invalidating any derived baked conversion filter textures. Returns the count evicted.
     pub fn evict_cold_textures(&mut self) -> usize {
+        self.reclaim_cold_atlas_pages_without_encoder(self.frame_generation);
         self.evict_cold_textures_below(self.frame_generation)
     }
 

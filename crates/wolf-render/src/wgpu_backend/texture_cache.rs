@@ -64,6 +64,7 @@ pub struct GpuTextureCache<V> {
     entries: BTreeMap<TextureRef, CachedTexture<V>>,
     max_bytes: usize,
     resident_bytes: usize,
+    external_bytes: usize,
     access_seq: u64,
     hits: u64,
     evictions: u64,
@@ -82,10 +83,24 @@ impl<V> GpuTextureCache<V> {
             entries: BTreeMap::new(),
             max_bytes: max_bytes.max(1),
             resident_bytes: 0,
+            external_bytes: 0,
             access_seq: 0,
             hits: 0,
             evictions: 0,
         }
+    }
+
+    /// Updates externally accounted VRAM bytes (e.g., allocated dynamic texture atlas pages)
+    /// that count toward `max_bytes` and [`TextureCacheStats::resident_bytes`].
+    #[inline]
+    pub fn set_external_bytes(&mut self, bytes: usize) {
+        self.external_bytes = bytes;
+    }
+
+    /// Returns total resident bytes including externally accounted atlas page VRAM.
+    #[inline]
+    pub const fn total_resident_bytes(&self) -> usize {
+        self.resident_bytes.saturating_add(self.external_bytes)
     }
 
     /// Updates the maximum VRAM byte budget (clamped `>= 1`).
@@ -105,7 +120,7 @@ impl<V> GpuTextureCache<V> {
     pub fn stats(&self) -> TextureCacheStats {
         TextureCacheStats {
             resident_entries: self.entries.len(),
-            resident_bytes: self.resident_bytes,
+            resident_bytes: self.total_resident_bytes(),
             max_bytes: self.max_bytes,
             hits: self.hits,
             evictions: self.evictions,
@@ -136,9 +151,36 @@ impl<V> GpuTextureCache<V> {
         self.entries.get(key).map(|entry| &entry.value)
     }
 
+    /// Mutably borrows a resident entry without mutating LRU metadata or tracked byte size.
+    #[inline]
+    pub fn get_mut(&mut self, key: &TextureRef) -> Option<&mut V> {
+        self.entries.get_mut(key).map(|entry| &mut entry.value)
+    }
+
     /// Iterates over all `(key, value)` pairs currently resident.
     pub fn iter(&self) -> impl Iterator<Item = (&TextureRef, &V)> {
         self.entries.iter().map(|(k, e)| (k, &e.value))
+    }
+
+    /// Iterates over all `(key, value, last_used_frame)` entries currently resident.
+    pub fn iter_with_frame(&self) -> impl Iterator<Item = (&TextureRef, &V, u64)> {
+        self.entries
+            .iter()
+            .map(|(k, e)| (k, &e.value, e.last_used_frame))
+    }
+
+    /// Evicts an explicit list of cold keys (e.g., during atlas page reset/compaction),
+    /// deducting any tracked bytes and recording eviction counts.
+    pub fn evict_keys(&mut self, keys: &[TextureRef]) -> usize {
+        let mut count = 0usize;
+        for key in keys {
+            if let Some(removed) = self.entries.remove(key) {
+                self.resident_bytes = self.resident_bytes.saturating_sub(removed.byte_size);
+                self.evictions = self.evictions.saturating_add(1);
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Collects all resident keys matching `pred`.
@@ -229,12 +271,14 @@ impl<V> GpuTextureCache<V> {
     /// Returns the evicted keys so dependent caches (e.g. `BakedFilterCache`) can invalidate them.
     pub fn evict_cold_below(&mut self, min_pinned_frame: u64) -> Vec<TextureRef> {
         let mut evicted = Vec::new();
-        while self.resident_bytes > self.max_bytes {
+        while self.total_resident_bytes() > self.max_bytes {
             let victim = self
                 .entries
                 .iter()
                 .filter(|(_, entry)| {
-                    entry.unpin_evictable && entry.last_used_frame < min_pinned_frame
+                    entry.unpin_evictable
+                        && entry.byte_size > 0
+                        && entry.last_used_frame < min_pinned_frame
                 })
                 .min_by_key(|(_, entry)| (entry.last_used_frame, entry.last_used_seq))
                 .map(|(k, _)| k.clone());

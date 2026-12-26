@@ -1,6 +1,7 @@
 //! GPU texture upload/tiling, dynamic/video/gradient management, offscreen capture, and screen mask composition.
 
 use super::WgpuCompositor;
+use super::atlas::texture_is_atlas_eligible;
 use super::pipelines::{
     GpuTextureEntry, GpuTextureTile, create_texture_bind_groups, fnv1a_hash_bytes,
 };
@@ -57,6 +58,46 @@ impl WgpuCompositor {
                 rgba,
             )
         {
+            return;
+        }
+
+        // Pack eligible small textures (`<= 128×128`) into the dynamic shelf atlas with a `1px`
+        // clamped gutter so consecutive small primitives merge into a single instanced draw call.
+        if tile_rects.len() == 1
+            && texture_is_atlas_eligible(&key, w, h)
+            && let Some(placement) = self.atlas.try_pack_and_upload(
+                device,
+                queue,
+                &self.layouts,
+                self.textures.max_bytes(),
+                w,
+                h,
+                rgba,
+            )
+        {
+            self.textures
+                .set_external_bytes(self.atlas.resident_bytes());
+            let revision = self.allocate_texture_revision();
+            let pin_frame = self.frame_generation;
+            self.baked_filters.invalidate_texture(&key);
+            if let Some(prev) = self.textures.insert(
+                key,
+                GpuTextureEntry {
+                    width,
+                    height,
+                    byte_size: 0,
+                    revision,
+                    tile_rects,
+                    tiles: Vec::new(),
+                    atlas: Some(placement),
+                },
+                0,
+                pin_frame,
+            ) && let Some(old_placement) = prev.atlas
+            {
+                self.atlas.mark_slot_freed(old_placement.page_index);
+            }
+            self.evict_cold_textures_below(self.frame_generation);
             return;
         }
 
@@ -122,7 +163,7 @@ impl WgpuCompositor {
         let revision = self.allocate_texture_revision();
         let pin_frame = self.frame_generation;
         self.baked_filters.invalidate_texture(&key);
-        self.textures.insert(
+        if let Some(prev) = self.textures.insert(
             key,
             GpuTextureEntry {
                 width,
@@ -131,10 +172,14 @@ impl WgpuCompositor {
                 revision,
                 tile_rects,
                 tiles,
+                atlas: None,
             },
             byte_size,
             pin_frame,
-        );
+        ) && let Some(old_placement) = prev.atlas
+        {
+            self.atlas.mark_slot_freed(old_placement.page_index);
+        }
         // Reclaim strictly older cold textures during multi-texture upload bursts without ever
         // evicting textures from the immediately preceding frame or the active upload burst.
         self.evict_cold_textures_below(self.frame_generation);
@@ -464,7 +509,7 @@ impl WgpuCompositor {
         let revision = self.allocate_texture_revision();
         let pin_frame = self.frame_generation.max(1);
         self.baked_filters.invalidate_texture(&key);
-        self.textures.insert(
+        if let Some(prev) = self.textures.insert(
             key,
             GpuTextureEntry {
                 width: w,
@@ -479,10 +524,14 @@ impl WgpuCompositor {
                     bind_group,
                     linear_bind_group,
                 }],
+                atlas: None,
             },
             byte_size,
             pin_frame,
-        );
+        ) && let Some(old_placement) = prev.atlas
+        {
+            self.atlas.mark_slot_freed(old_placement.page_index);
+        }
     }
 
     /// Resolves `key` from `textures`, falling back to the active uploaded frame for
@@ -646,6 +695,58 @@ impl WgpuCompositor {
         } else {
             &self.quad_pipelines.mask_or
         };
+        if let Some(placement) = tex.atlas {
+            let Some(page) = self.atlas.page(placement.page_index) else {
+                return;
+            };
+            let corners = QuadGeometry::Rect {
+                x: ox as f32,
+                y: oy as f32,
+                width: tex.width as f32,
+                height: tex.height as f32,
+            }
+            .to_corners(0.0);
+            let inst = QuadInstance {
+                c0: corners[0],
+                c1: corners[1],
+                c2: corners[2],
+                c3: corners[3],
+                uv_rect: placement.map_uv(UvRect::FULL),
+                neg_tint_opacity: [1.0, 1.0, 1.0, 1.0],
+                pos_tint_mask: [0.0, 0.0, 0.0, 0.0],
+            };
+            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("wolf mask quad instance"),
+                contents: bytemuck::bytes_of(&inst),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let load = match initial_clear.take() {
+                Some(c) => wgpu::LoadOp::Clear(c),
+                None => wgpu::LoadOp::Load,
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wolf screen mask pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.mask_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.mask_pass_scene_bind_group, &[]);
+            pass.set_bind_group(1, &page.bind_group, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..6, 0..1);
+            return;
+        }
         for tile in &tex.tiles {
             let corners = QuadGeometry::Rect {
                 x: (ox + f64::from(tile.rect.x)) as f32,

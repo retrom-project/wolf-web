@@ -404,6 +404,7 @@ impl WgpuCompositor {
             let captured = self
                 .textures
                 .get(&tr.captured)
+                .and_then(|e| e.tiles.first())
                 .ok_or_else(|| RenderError::MissingTexture(format!("{:?}", tr.captured)))?;
             let (pipeline, mask_view) = match &tr.kind {
                 TransitionKind::Fade => (&self.post_pipelines.transition_fade, &self.mask_view),
@@ -411,8 +412,9 @@ impl WgpuCompositor {
                     let mask = self
                         .textures
                         .get(texture)
+                        .and_then(|e| e.tiles.first())
                         .ok_or_else(|| RenderError::MissingTexture(format!("{texture:?}")))?;
-                    (&self.post_pipelines.transition_mask, &mask.tiles[0].view)
+                    (&self.post_pipelines.transition_mask, &mask.view)
                 }
             };
             self.record_post_pass(
@@ -422,7 +424,7 @@ impl WgpuCompositor {
                     pipeline,
                     uniform_buf: &self.post_uniform_buffers[post_slot],
                     primary_view: final_src,
-                    secondary_view: &captured.tiles[0].view,
+                    secondary_view: &captured.view,
                     mask_view,
                     sampler: &self.layouts.nearest_sampler,
                     output_view: out_view,

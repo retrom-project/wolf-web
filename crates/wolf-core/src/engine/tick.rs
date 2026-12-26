@@ -605,6 +605,23 @@ impl WolfEngine {
                                     ),
                                 );
                             }
+                            NativeSavImportOutcome::CorruptCdb(cdb_diags) => {
+                                for diag in cdb_diags {
+                                    push_diagnostic_dedup(diagnostics, diag);
+                                }
+                                push_diagnostic_dedup(
+                                    diagnostics,
+                                    Diagnostic::new(
+                                        DiagnosticSeverity::Warning,
+                                        "SAVE_SLOT_MISSING",
+                                        format!(
+                                            "220 load rejected native save {} with corrupt Sec 7 CDB",
+                                            target.canonical_path()
+                                        ),
+                                        None,
+                                    ),
+                                );
+                            }
                             NativeSavImportOutcome::NotNativeOrInvalid => {
                                 push_diagnostic_dedup(
                                     diagnostics,

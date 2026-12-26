@@ -812,23 +812,48 @@ pub(super) fn read_sec5_hero(r: &mut SavReader<'_>, sver: u16) -> Option<NativeH
     })
 }
 
-pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>) -> Option<Database> {
-    if r.u8()? != CDB_MARKER {
-        return None;
+pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>) -> Result<Database, String> {
+    let Some(marker) = r.u8() else {
+        return Err("truncated before Sec 7 CDB marker".to_owned());
+    };
+    if marker != CDB_MARKER {
+        return Err(format!(
+            "invalid Sec 7 CDB marker 0x{marker:02X} (expected 0x{CDB_MARKER:02X})"
+        ));
     }
-    let n_types = r.count_i32()?;
+    let Some(n_types) = r.count_i32() else {
+        return Err("invalid or truncated Sec 7 CDB type count".to_owned());
+    };
     let mut types = Vec::with_capacity(n_types.min(1024));
-    for _ in 0..n_types {
+    for type_idx in 0..n_types {
         let start = r.pos;
-        if r.take(4)? != CDB_TYPE_SEPARATOR {
-            return None;
+        let Some(sep) = r.take(4) else {
+            return Err(format!(
+                "truncated Sec 7 CDB type separator at type {type_idx}"
+            ));
+        };
+        if sep != CDB_TYPE_SEPARATOR {
+            return Err(format!(
+                "invalid Sec 7 CDB type separator {sep:02X?} at type {type_idx}"
+            ));
         }
-        let tag = r.u32()?;
-        let fc = r.count_u32()?;
+        let Some(tag) = r.u32() else {
+            return Err(format!("truncated Sec 7 CDB tag at type {type_idx}"));
+        };
+        let Some(fc) = r.count_u32() else {
+            return Err(format!(
+                "invalid or truncated Sec 7 CDB field count at type {type_idx}"
+            ));
+        };
         // In `.sav` Sec 7 CDB, native `byte_EFD68C == 1`, so `extra` string is NEVER present.
         let mut fields = Vec::with_capacity(fc.min(1024));
-        for _ in 0..fc {
-            fields.push(r.u32()?);
+        for field_idx in 0..fc {
+            let Some(field) = r.u32() else {
+                return Err(format!(
+                    "truncated Sec 7 CDB field {field_idx} at type {type_idx}"
+                ));
+            };
+            fields.push(field);
         }
         let n_int = fields
             .iter()
@@ -838,17 +863,31 @@ pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>) -> Option<Database> {
             .iter()
             .filter(|&&f| (2000..3000).contains(&f))
             .count();
-        let n_rows = r.count_u32()?;
+        let Some(n_rows) = r.count_u32() else {
+            return Err(format!(
+                "invalid or truncated Sec 7 CDB row count at type {type_idx}"
+            ));
+        };
         let mut rows = Vec::with_capacity(n_rows.min(1024));
-        for _ in 0..n_rows {
+        for row_idx in 0..n_rows {
             let row_start = r.pos;
             let mut integers = Vec::with_capacity(n_int.min(256));
             for _ in 0..n_int {
-                integers.push(r.i32()?);
+                let Some(val) = r.i32() else {
+                    return Err(format!(
+                        "truncated Sec 7 CDB integer cell at type {type_idx} row {row_idx}"
+                    ));
+                };
+                integers.push(val);
             }
             let mut strings = Vec::with_capacity(n_str.min(256));
             for _ in 0..n_str {
-                strings.push(r.wolf_str_u32()?);
+                let Some(val) = r.wolf_str_u32() else {
+                    return Err(format!(
+                        "truncated Sec 7 CDB string cell at type {type_idx} row {row_idx}"
+                    ));
+                };
+                strings.push(val);
             }
             rows.push(DatabaseRow {
                 span: Span::new(row_start, r.pos),
@@ -864,7 +903,7 @@ pub(super) fn read_sec7_cdb(r: &mut SavReader<'_>) -> Option<Database> {
             rows,
         });
     }
-    Some(Database {
+    Ok(Database {
         version: 0xC4,
         is_utf8: r.is_utf8(),
         compressed: false,

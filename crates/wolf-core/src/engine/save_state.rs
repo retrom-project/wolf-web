@@ -299,6 +299,18 @@ impl WolfEngine {
                         target.canonical_path()
                     ))));
                 }
+                NativeSavImportOutcome::CorruptCdb(cdb_diags) => {
+                    let detail = cdb_diags
+                        .iter()
+                        .find(|d| d.code == "NATIVE_SAV_CDB_LOAD_FAILED")
+                        .map_or("corrupt Sec 7 CDB payload", |d| d.message.as_str())
+                        .to_owned();
+                    self.world.pending_compat_diagnostics.extend(cdb_diags);
+                    return Err(EngineError::Save(SaveError::CorruptSnapshot(format!(
+                        "native save slot {} failed CDB load (NATIVE_SAV_CDB_LOAD_FAILED): {detail}",
+                        target.canonical_path()
+                    ))));
+                }
                 NativeSavImportOutcome::NotNativeOrInvalid => {}
             }
         }

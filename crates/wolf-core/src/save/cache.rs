@@ -1,9 +1,32 @@
 //! Bounded LRU read-only cache of decoded [`WorldState`] views for `op=221` save-read bursts.
 
-use super::{SaveError, SaveSlotRef, decode_world_view, read_slot_bytes_with_assets};
-use crate::host::{AssetHost, SaveStore};
+use super::{SAVE_MAGIC, SaveError, SaveSlotRef, decode_world_view, read_slot_bytes_with_assets};
+use crate::host::{AssetHost, Diagnostic, SaveStore, push_diagnostic_dedup};
+use crate::native_sav;
 use crate::world::{DatabaseBank, WorldState};
 use wolf_data::TextEncoding;
+
+/// Decodes a saved slot's world view, routing PC native `.sav` binaries through the
+/// diagnostic-preserving decoder so `NATIVE_SAV_CDB_LOAD_FAILED` / fallback diagnostics are
+/// captured instead of discarded.
+pub(super) fn decode_world_view_with_diagnostics(
+    bytes: &[u8],
+    expected_identity: &str,
+    live_databases: &DatabaseBank,
+    text_encoding: TextEncoding,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<WorldState> {
+    if bytes.starts_with(SAVE_MAGIC) {
+        return decode_world_view(bytes, expected_identity, live_databases, text_encoding);
+    }
+    native_sav::decode_native_sav_world_with_diagnostics(
+        bytes,
+        live_databases,
+        text_encoding,
+        diagnostics,
+    )
+    .ok()
+}
 
 /// Maximum number of decoded world views retained by [`SaveReadCache`].
 pub const MAX_SAVE_READ_CACHE_ENTRIES: usize = 32;
@@ -28,6 +51,7 @@ struct SaveReadCacheEntry {
     byte_len: usize,
     content_hash: u64,
     world: Option<WorldState>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 /// Bounded LRU read-only cache of decoded [`WorldState`] views for `op=221` save-read bursts.
@@ -101,6 +125,45 @@ impl SaveReadCache {
         }
     }
 
+    fn return_mru_world(
+        &mut self,
+        idx: usize,
+        out_diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<&WorldState> {
+        self.touch_mru(idx);
+        let entry = self.entries.last()?;
+        for diag in &entry.diagnostics {
+            push_diagnostic_dedup(out_diagnostics, diag.clone());
+        }
+        entry.world.as_ref()
+    }
+
+    fn decode_and_record(
+        &mut self,
+        bytes: &[u8],
+        expected_identity: &str,
+        live_databases: &DatabaseBank,
+        text_encoding: TextEncoding,
+        out_diagnostics: &mut Vec<Diagnostic>,
+    ) -> (Option<WorldState>, Vec<Diagnostic>) {
+        let mut diags = Vec::new();
+        let mut world = decode_world_view_with_diagnostics(
+            bytes,
+            expected_identity,
+            live_databases,
+            text_encoding,
+            &mut diags,
+        );
+        if let Some(ref mut w) = world {
+            w.databases.attach_boot_static_from(live_databases);
+        }
+        for diag in &diags {
+            push_diagnostic_dedup(out_diagnostics, diag.clone());
+        }
+        self.decode_count = self.decode_count.saturating_add(1);
+        (world, diags)
+    }
+
     pub(super) fn get_or_load_world(
         &mut self,
         store: Option<&dyn SaveStore>,
@@ -109,6 +172,7 @@ impl SaveReadCache {
         live_databases: &DatabaseBank,
         text_encoding: TextEncoding,
         assets: Option<&mut (dyn AssetHost + '_)>,
+        out_diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<Option<&WorldState>, SaveError> {
         let slot_key = target.canonical_path();
         let store_rev = store.and_then(SaveStore::revision);
@@ -123,8 +187,7 @@ impl SaveReadCache {
         }) {
             // Fast path 1: already verified during this exclusive tick borrow.
             if self.in_tick && self.entries[idx].verified_epoch == tick_epoch {
-                self.touch_mru(idx);
-                return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
+                return Ok(self.return_mru_world(idx, out_diagnostics));
             }
             // Fast path 2: SaveStore reports an unchanged monotonic revision (or no SaveStore).
             if (store.is_none()
@@ -132,8 +195,7 @@ impl SaveReadCache {
                 && (store.is_some() || has_vfs_assets)
             {
                 self.entries[idx].verified_epoch = tick_epoch;
-                self.touch_mru(idx);
-                return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
+                return Ok(self.return_mru_world(idx, out_diagnostics));
             }
 
             // Cross-tick verification for revisionless stores or after an external mutation.
@@ -145,6 +207,7 @@ impl SaveReadCache {
                     entry.byte_len = 0;
                     entry.content_hash = 0;
                     entry.world = None;
+                    entry.diagnostics.clear();
                     self.touch_mru(idx);
                     return Ok(None);
                 }
@@ -155,42 +218,44 @@ impl SaveReadCache {
                         let entry = &mut self.entries[idx];
                         entry.store_revision = store_rev;
                         entry.verified_epoch = tick_epoch;
-                        self.touch_mru(idx);
-                        return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
+                        return Ok(self.return_mru_world(idx, out_diagnostics));
                     }
-                    let mut world =
-                        decode_world_view(&bytes, expected_identity, live_databases, text_encoding);
-                    if let Some(ref mut w) = world {
-                        w.databases.attach_boot_static_from(live_databases);
-                    }
-                    self.decode_count = self.decode_count.saturating_add(1);
+                    let (world, diags) = self.decode_and_record(
+                        &bytes,
+                        expected_identity,
+                        live_databases,
+                        text_encoding,
+                        out_diagnostics,
+                    );
                     let entry = &mut self.entries[idx];
                     entry.store_revision = store_rev;
                     entry.verified_epoch = tick_epoch;
                     entry.byte_len = len;
                     entry.content_hash = hash;
                     entry.world = world;
+                    entry.diagnostics = diags;
                     self.touch_mru(idx);
                     return Ok(self.entries.last().and_then(|e| e.world.as_ref()));
                 }
             }
         }
 
-        let (byte_len, content_hash, mut world) =
+        let (byte_len, content_hash, world, diagnostics) =
             match read_slot_bytes_with_assets(store, target, assets)? {
-                None => (0, 0, None),
+                None => (0, 0, None, Vec::new()),
                 Some(bytes) => {
                     let len = bytes.len();
                     let hash = fnv1a_64(&bytes);
-                    let decoded =
-                        decode_world_view(&bytes, expected_identity, live_databases, text_encoding);
-                    self.decode_count = self.decode_count.saturating_add(1);
-                    (len, hash, decoded)
+                    let (world, diags) = self.decode_and_record(
+                        &bytes,
+                        expected_identity,
+                        live_databases,
+                        text_encoding,
+                        out_diagnostics,
+                    );
+                    (len, hash, world, diags)
                 }
             };
-        if let Some(ref mut w) = world {
-            w.databases.attach_boot_static_from(live_databases);
-        }
         if self.entries.len() >= MAX_SAVE_READ_CACHE_ENTRIES {
             self.entries.remove(0);
         }
@@ -204,6 +269,7 @@ impl SaveReadCache {
             byte_len,
             content_hash,
             world,
+            diagnostics,
         });
         Ok(self.entries.last().and_then(|e| e.world.as_ref()))
     }

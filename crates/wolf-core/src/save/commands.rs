@@ -1,17 +1,17 @@
 //! WOLF save/load (`220`) command parsing and cross-slot variable read/write (`221` / `222`).
 
+use super::cache::decode_world_view_with_diagnostics;
 use super::{
     EngineSnapshot, SAVE_FORMAT_VERSION, SAVE_MAGIC, SaveError, SaveHeader, SaveOrigin,
-    SaveReadCache, SaveRequest, SaveSlotRef, decode_world_view, load_snapshot, normalize_save_key,
-    read_slot_bytes, read_slot_bytes_with_assets, read_vfs_save_bytes, resolve_save_target,
-    save_snapshot,
+    SaveReadCache, SaveRequest, SaveSlotRef, load_snapshot, normalize_save_key, read_slot_bytes,
+    read_slot_bytes_with_assets, read_vfs_save_bytes, resolve_save_target, save_snapshot,
 };
 use crate::arithmetic::{
     ArithmeticError, DatabaseAddress, decode_address, decode_numeric_address, decode_string_address,
 };
 use crate::audio::AudioController;
-use crate::host::{AssetHost, ExecutionMode, SaveStore};
-use crate::native_sav::{self, NativeSavImportCtx};
+use crate::host::{AssetHost, ExecutionMode, SaveStore, push_diagnostic_dedup};
+use crate::native_sav::{self, NativeSavDecodeError, NativeSavImportCtx};
 use crate::picture::PictureManager;
 use crate::vm::Vm;
 use crate::world::{DatabaseValue, VarContext, WorldError, WorldState};
@@ -173,6 +173,7 @@ pub fn execute_read_save_var_221_with_assets(
     };
 
     let text_encoding = world.effective_text_encoding();
+    let mut decode_diags = Vec::new();
     let owned_world: Option<WorldState>;
     let saved_world: Option<&WorldState> = match target.as_ref() {
         Some(t) if store.is_some() || assets.is_some() => {
@@ -184,15 +185,17 @@ pub fn execute_read_save_var_221_with_assets(
                     &world.databases,
                     text_encoding,
                     assets,
+                    &mut decode_diags,
                 )?
             } else {
                 owned_world = match read_slot_bytes_with_assets(store, t, assets)? {
                     Some(bytes) => {
-                        let mut w = decode_world_view(
+                        let mut w = decode_world_view_with_diagnostics(
                             &bytes,
                             game_identity,
                             &world.databases,
                             text_encoding,
+                            &mut decode_diags,
                         );
                         if let Some(ref mut decoded) = w {
                             decoded.databases.attach_boot_static_from(&world.databases);
@@ -206,6 +209,9 @@ pub fn execute_read_save_var_221_with_assets(
         }
         _ => None,
     };
+    for diag in decode_diags {
+        push_diagnostic_dedup(&mut world.pending_compat_diagnostics, diag);
+    }
 
     if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
         let is_text = matches!(
@@ -345,14 +351,32 @@ fn build_fresh_222_snapshot(
     // Official SilverSecond WOLF spec: `222` targeting an absent save slot/path either copies
     // on write from a pre-bundled native `.sav` in VFS (preserving existing variables — and full
     // playable state for map-bearing saves) or creates a fresh default save file before patching.
-    if let Some(native_bytes) = read_vfs_save_bytes(target, assets.as_deref_mut())
-        && let Some(decoded) = native_sav::decode_native_sav_with_encoding(
+    if let Some(native_bytes) = read_vfs_save_bytes(target, assets.as_deref_mut()) {
+        let mut cdb_diags = Vec::new();
+        match native_sav::decode_native_sav_with_diagnostics(
             &native_bytes,
             &world.databases,
             world.effective_text_encoding(),
-        )
-    {
-        return build_222_snapshot_from_native(world, decoded, assets, import_ctx, game_identity);
+            &mut cdb_diags,
+        ) {
+            Ok(mut decoded) => {
+                decoded.world.pending_compat_diagnostics.extend(cdb_diags);
+                return build_222_snapshot_from_native(
+                    world,
+                    decoded,
+                    assets,
+                    import_ctx,
+                    game_identity,
+                );
+            }
+            Err(NativeSavDecodeError::CorruptCdb(detail)) => {
+                return Err(SaveError::CorruptSnapshot(format!(
+                    "NATIVE_SAV_CDB_LOAD_FAILED while copy-on-write importing {} via op=222: {detail}",
+                    target.canonical_path()
+                )));
+            }
+            Err(NativeSavDecodeError::NotNativeOrInvalid) => {}
+        }
     }
     let vw = u32::try_from(world.systems.number(116))
         .ok()
@@ -480,14 +504,35 @@ pub(crate) fn execute_write_save_var_222_with_ctx(
         // If `SaveStore` already holds an imported PC native `.sav` (not a foreign `WLFWEB01`
         // snapshot or corrupt blob), upgrade it via COW preserving all existing variables (and
         // full playable map/hero/picture/audio state when `import_ctx` is available).
-        if !existing_raw.starts_with(SAVE_MAGIC)
-            && let Some(decoded) = native_sav::decode_native_sav_with_encoding(
+        if !existing_raw.starts_with(SAVE_MAGIC) {
+            let mut cdb_diags = Vec::new();
+            match native_sav::decode_native_sav_with_diagnostics(
                 &existing_raw,
                 &world.databases,
                 world.effective_text_encoding(),
-            )
-        {
-            build_222_snapshot_from_native(world, decoded, assets, import_ctx, game_identity)?
+                &mut cdb_diags,
+            ) {
+                Ok(mut decoded) => {
+                    decoded.world.pending_compat_diagnostics.extend(cdb_diags);
+                    build_222_snapshot_from_native(
+                        world,
+                        decoded,
+                        assets,
+                        import_ctx,
+                        game_identity,
+                    )?
+                }
+                Err(NativeSavDecodeError::CorruptCdb(detail)) => {
+                    return Err(SaveError::CorruptSnapshot(format!(
+                        "NATIVE_SAV_CDB_LOAD_FAILED while upgrading {} via op=222: {detail}",
+                        target.canonical_path()
+                    )));
+                }
+                Err(NativeSavDecodeError::NotNativeOrInvalid) => {
+                    // Non-destructive guard: never overwrite an existing foreign-game or corrupt file.
+                    return Err(SaveError::MissingOrForeignSlot(target.canonical_path()));
+                }
+            }
         } else {
             // Non-destructive guard: never overwrite an existing foreign-game or corrupt file.
             return Err(SaveError::MissingOrForeignSlot(target.canonical_path()));

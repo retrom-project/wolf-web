@@ -286,95 +286,345 @@ def resolve_wasm_bindgen() -> str:
     return "wasm-bindgen"
 
 
-def bundle_wolf_mjs(out_path: Path) -> None:
-    """Bundle platform/web/dialogs.mjs and platform/web/ogv-worker.mjs directly into platform/web/wolf.mjs (zero relative imports)."""
-    wolf_src = (ROOT / "platform/web/wolf.mjs").read_text(encoding="utf-8")
-    dialogs_src = (ROOT / "platform/web/dialogs.mjs").read_text(encoding="utf-8")
-    ogv_worker_path = ROOT / "platform/web/ogv-worker.mjs"
-    run("node", "--check", str(ogv_worker_path))
-    ogv_worker_src = JS_BANNER + ogv_worker_path.read_text(encoding="utf-8")
+ESM_NAMED_IMPORT_RE = re.compile(
+    r"""^[ \t]*import\s*\{([^}]*)\}\s*from\s*(["'])(\./(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.mjs)\2\s*;?[ \t]*$""",
+    re.MULTILINE,
+)
+ESM_EXPORT_DECL_RE = re.compile(
+    r"^[ \t]*export[ \t]+((?:async[ \t]+)?function\*?[ \t]+|const[ \t]+|let[ \t]+|var[ \t]+|class[ \t]+)([A-Za-z_$][A-Za-z0-9_$]*)\b",
+    re.MULTILINE,
+)
+ESM_SPECIFIER_RE = re.compile(
+    r"^(?P<orig>[A-Za-z_$][A-Za-z0-9_$]*)(?:\s+as\s+(?P<alias>[A-Za-z_$][A-Za-z0-9_$]*))?$"
+)
+STATIC_IMPORT_RE = re.compile(
+    r"""(?:^[ \t]*|[;{}][ \t]*)import(?:\s*(?:\{|\*|["'])|\s+[A-Za-z_$])""",
+    re.MULTILINE,
+)
+STATIC_EXPORT_RE = re.compile(r"(?:^[ \t]*|[;{}][ \t]*)export(?:\s|\{|\*)", re.MULTILINE)
+DYNAMIC_IMPORT_RE = re.compile(r"(?<![.\w$])\bimport\s*\(([^)]*)\)")
+ANNOTATED_RUNTIME_IMPORT_ARG_RE = re.compile(
+    r"^\s*/\*\s*@vite-ignore\s*\*/\s*[A-Za-z_$][A-Za-z0-9_$.]*\s*$"
+)
+_REGEX_PREV_KEYWORDS = frozenset(
+    {"return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await", "else", "do"}
+)
 
-    import_line = 'import {createDialogController} from "./dialogs.mjs";'
-    if import_line not in wolf_src:
+
+def _mask_js_for_syntax_scan(src: str) -> str:
+    """Replace comments (except `@vite-ignore`), strings, template text, and regexes for safe ESM scanning."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    last_sig = ""
+    last_word = ""
+    template_braces: list[int] = []
+
+    def can_start_regex() -> bool:
+        if not last_sig:
+            return True
+        if last_sig in "([{,;:=!?&|^~+-*%<>":
+            return True
+        return last_word in _REGEX_PREV_KEYWORDS
+
+    def scan_template_body(pos: int) -> int:
+        while pos < n:
+            c = src[pos]
+            if c == "\\":
+                pos += 2
+                continue
+            if c == "$" and pos + 1 < n and src[pos + 1] == "{":
+                out.append("${")
+                template_braces.append(1)
+                return pos + 2
+            if c == "\n":
+                out.append("\n")
+            if c == "`":
+                out.append("`")
+                return pos + 1
+            pos += 1
+        return pos
+
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            end = src.find("*/", i + 2)
+            if end == -1:
+                break
+            block = src[i : end + 2]
+            if re.fullmatch(r"/\*\s*@vite-ignore\s*\*/", block):
+                out.append(block)
+            else:
+                out.append("\n" * block.count("\n"))
+            i = end + 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "\n":
+                    out.append("\n")
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            out.append(quote)
+            last_sig = quote
+            last_word = ""
+            continue
+        if ch == "`":
+            out.append("`")
+            i = scan_template_body(i + 1)
+            last_sig = "`"
+            last_word = ""
+            continue
+        if ch == "{" and template_braces:
+            template_braces[-1] += 1
+            out.append(ch)
+            last_sig = ch
+            last_word = ""
+            i += 1
+            continue
+        if ch == "}" and template_braces:
+            template_braces[-1] -= 1
+            out.append(ch)
+            if template_braces[-1] == 0:
+                template_braces.pop()
+                i = scan_template_body(i + 1)
+                last_sig = "`"
+                last_word = ""
+                continue
+            last_sig = ch
+            last_word = ""
+            i += 1
+            continue
+        if ch == "/" and can_start_regex():
+            out.append("/")
+            i += 1
+            in_class = False
+            while i < n:
+                c = src[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    i += 1
+                    break
+                elif c == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                i += 1
+            out.append(" /")
+            last_sig = "/"
+            last_word = ""
+            continue
+        out.append(ch)
+        if ch.isalnum() or ch in ("_", "$"):
+            start = i
+            i += 1
+            while i < n and (src[i].isalnum() or src[i] in ("_", "$")):
+                out.append(src[i])
+                i += 1
+            last_word = src[start:i]
+            last_sig = last_word[-1]
+            continue
+        if not ch.isspace():
+            last_sig = ch
+            last_word = ""
+        i += 1
+    return "".join(out)
+
+
+def assert_no_forbidden_bundle_imports(
+    src: str,
+    label: str,
+    *,
+    allow_exports: bool,
+    allow_annotated_runtime_import: bool,
+) -> None:
+    """Enforce zero static imports, forbidden dynamic imports, and (optionally) zero exports."""
+    masked = _mask_js_for_syntax_scan(src)
+    if STATIC_IMPORT_RE.search(masked):
+        raise ValueError(f"WOLF_BUNDLE_RESIDUAL_IMPORT: {label}")
+    if not allow_exports and STATIC_EXPORT_RE.search(masked):
+        raise ValueError(f"WOLF_BUNDLE_RESIDUAL_EXPORT: {label}")
+    for m in DYNAMIC_IMPORT_RE.finditer(masked):
+        if allow_annotated_runtime_import and ANNOTATED_RUNTIME_IMPORT_ARG_RE.fullmatch(m.group(1)):
+            continue
+        raise ValueError(f"WOLF_BUNDLE_DYNAMIC_IMPORT_FORBIDDEN: {label}: {m.group(0)}")
+
+
+def _parse_import_specifiers(raw_specifiers: str, entry_label: str) -> list[tuple[str, str]]:
+    cleaned = re.sub(r"//[^\n]*", "", raw_specifiers)
+    cleaned = re.sub(r"/\*[\s\S]*?\*/", "", cleaned)
+    parts = [part.strip() for part in cleaned.split(",")]
+    if parts and parts[-1] == "":
+        parts.pop()
+    if not parts:
+        raise ValueError(f"WOLF_BUNDLE_EMPTY_IMPORT_SPECIFIERS: {entry_label}")
+    specifiers: list[tuple[str, str]] = []
+    seen_locals: set[str] = set()
+    for part in parts:
+        m = ESM_SPECIFIER_RE.fullmatch(part)
+        if not m:
+            raise ValueError(f"WOLF_BUNDLE_INVALID_IMPORT_SPECIFIER: {entry_label}: {part!r}")
+        orig = m.group("orig")
+        local = m.group("alias") or orig
+        if local in seen_locals:
+            raise ValueError(f"WOLF_BUNDLE_DUPLICATE_LOCAL_BINDING: {entry_label}: {local}")
+        seen_locals.add(local)
+        specifiers.append((orig, local))
+    return specifiers
+
+
+def find_esm_helper_imports(entry_src: str) -> list[str]:
+    """Return every relative `./...mjs` module path imported by a named ESM import statement."""
+    return [m.group(3) for m in ESM_NAMED_IMPORT_RE.finditer(entry_src)]
+
+
+def inline_esm_helpers(
+    entry_src: str,
+    *,
+    base_dir: Path,
+    allowed_prefixes: tuple[str, ...],
+    entry_label: str,
+    allow_annotated_runtime_import: bool = False,
+    require_at_least_one: bool = True,
+    check_syntax: bool = True,
+) -> tuple[str, list[str]]:
+    """Deterministically inline single-level named ESM helper imports into isolated IIFE bindings."""
+    inlined_paths: list[str] = []
+    resolved_base = base_dir.resolve()
+
+    def repl(match: re.Match[str]) -> str:
+        specifiers = _parse_import_specifiers(match.group(1), entry_label)
+        rel_path = match.group(3)
+        if not any(
+            rel_path == prefix or (prefix.endswith("/") and rel_path.startswith(prefix))
+            for prefix in allowed_prefixes
+        ):
+            raise ValueError(f"WOLF_BUNDLE_DISALLOWED_HELPER_PATH: {entry_label}: {rel_path}")
+        helper_path = (base_dir / rel_path.removeprefix("./")).resolve()
+        if not helper_path.is_relative_to(resolved_base) or not helper_path.is_file():
+            raise ValueError(f"WOLF_BUNDLE_MISSING_HELPER: {entry_label}: {rel_path}")
+        if check_syntax:
+            run("node", "--check", str(helper_path))
+        helper_src = helper_path.read_text(encoding="utf-8")
+        helper_masked = _mask_js_for_syntax_scan(helper_src)
+        if STATIC_IMPORT_RE.search(helper_masked):
+            raise ValueError(f"WOLF_BUNDLE_NESTED_HELPER_IMPORT: {rel_path}")
+        for dm in DYNAMIC_IMPORT_RE.finditer(helper_masked):
+            if allow_annotated_runtime_import and ANNOTATED_RUNTIME_IMPORT_ARG_RE.fullmatch(dm.group(1)):
+                continue
+            raise ValueError(f"WOLF_BUNDLE_DYNAMIC_IMPORT_FORBIDDEN: {rel_path}: {dm.group(0)}")
+
+        exported_names: set[str] = set()
+
+        def strip_export(em: re.Match[str]) -> str:
+            exported_names.add(em.group(2))
+            return em.group(1) + em.group(2)
+
+        stripped = ESM_EXPORT_DECL_RE.sub(strip_export, helper_src)
+        stripped_masked = _mask_js_for_syntax_scan(stripped)
+        if STATIC_IMPORT_RE.search(stripped_masked) or STATIC_EXPORT_RE.search(stripped_masked):
+            raise ValueError(f"WOLF_BUNDLE_UNSUPPORTED_HELPER_EXPORT: {rel_path}")
+
+        for orig, _ in specifiers:
+            if orig not in exported_names:
+                raise ValueError(f"WOLF_BUNDLE_MISSING_HELPER_EXPORT: {rel_path}: {orig}")
+
+        return_names = ", ".join(dict.fromkeys(orig for orig, _ in specifiers))
+        destructure = ", ".join(
+            orig if local == orig else f"{orig}: {local}" for orig, local in specifiers
+        )
+        inlined_paths.append(rel_path)
+        return (
+            f"// Bundled helper: {rel_path}\n"
+            f"const {{{destructure}}} = (() => {{\n"
+            f"{stripped.rstrip()}\n"
+            f"  return {{{return_names}}};\n"
+            f"}})();"
+        )
+
+    result = ESM_NAMED_IMPORT_RE.sub(repl, entry_src)
+    if require_at_least_one and not inlined_paths:
+        raise ValueError(f"WOLF_BUNDLE_MISSING_HELPER_IMPORTS: {entry_label}")
+    return result, inlined_paths
+
+
+def bundle_wolf_mjs(out_path: Path) -> None:
+    """Bundle local `./dialogs.mjs` / `./host/*.mjs` helpers and `ogv-worker.mjs` into `wolf.mjs`."""
+    web_dir = ROOT / "platform/web"
+    wolf_src = (web_dir / "wolf.mjs").read_text(encoding="utf-8")
+    ogv_worker_path = web_dir / "ogv-worker.mjs"
+    run("node", "--check", str(ogv_worker_path))
+    ogv_worker_raw = ogv_worker_path.read_text(encoding="utf-8")
+    assert_no_forbidden_bundle_imports(
+        ogv_worker_raw,
+        "ogv-worker.mjs",
+        allow_exports=False,
+        allow_annotated_runtime_import=False,
+    )
+    ogv_worker_src = JS_BANNER + ogv_worker_raw
+
+    inlined_wolf, inlined_helpers = inline_esm_helpers(
+        wolf_src,
+        base_dir=web_dir,
+        allowed_prefixes=("./dialogs.mjs", "./host/"),
+        entry_label="wolf.mjs",
+        allow_annotated_runtime_import=False,
+        require_at_least_one=True,
+    )
+    if "./dialogs.mjs" not in inlined_helpers:
         raise ValueError("WOLF_BUNDLE_MISSING_DIALOGS_IMPORT")
-    if "export function createDialogController(" not in dialogs_src:
-        raise ValueError("WOLF_BUNDLE_INVALID_DIALOGS_SOURCE")
     ogv_placeholder = "const OGV_WORKER_BUNDLED_SOURCE = null;"
-    if ogv_placeholder not in wolf_src:
+    if ogv_placeholder not in inlined_wolf:
         raise ValueError("WOLF_BUNDLE_MISSING_OGV_WORKER_PLACEHOLDER")
 
-    inlined_dialogs = dialogs_src.replace(
-        "export function createDialogController(",
-        "function createDialogController(",
-        1,
-    )
-    inlined_block = (
-        "const createDialogController = (() => {\n"
-        + inlined_dialogs.rstrip()
-        + "\n  return createDialogController;\n})();"
-    )
-    bundled = JS_BANNER + wolf_src.replace(import_line, inlined_block, 1).replace(
+    bundled = JS_BANNER + inlined_wolf.replace(
         ogv_placeholder,
         "const OGV_WORKER_BUNDLED_SOURCE = " + json.dumps(ogv_worker_src, ensure_ascii=False) + ";",
         1,
     )
-    if re.search(r"^\s*import\b", bundled, re.MULTILINE):
-        raise ValueError("WOLF_BUNDLE_CONTAINS_RESIDUAL_IMPORT: wolf.mjs")
+    assert_no_forbidden_bundle_imports(
+        bundled,
+        "wolf.mjs",
+        allow_exports=True,
+        allow_annotated_runtime_import=False,
+    )
     out_path.write_text(bundled, encoding="utf-8", newline="\n")
     run("node", "--check", str(out_path))
 
 
-WORKER_HELPER_IMPORT_RE = re.compile(
-    r'^import\s*\{([^}]+)\}\s*from\s*"(\./worker/[a-z0-9_-]+\.mjs)";\s*$',
-    re.MULTILINE,
-)
-WORKER_EXPORT_DECL_RE = re.compile(
-    r"^export\s+((?:async\s+)?function|const|let|var|class)\b",
-    re.MULTILINE,
-)
-
-
-def _inline_worker_helper_imports(worker_src: str) -> str:
-    """Deterministically inline pure-ESM `./worker/*.mjs` imports into isolated IIFE bindings."""
-    inlined_count = 0
-
-    def repl(match: re.Match[str]) -> str:
-        nonlocal inlined_count
-        names = [part.strip() for part in match.group(1).split(",") if part.strip()]
-        rel_path = match.group(2)
-        if not names or any(not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", name) for name in names):
-            raise ValueError(f"WOLF_BUNDLE_INVALID_WORKER_IMPORT_NAMES: {match.group(0)}")
-        helper_path = ROOT / "platform/web" / rel_path.removeprefix("./")
-        if not helper_path.is_file():
-            raise ValueError(f"WOLF_BUNDLE_MISSING_WORKER_HELPER: {rel_path}")
-        run("node", "--check", str(helper_path))
-        helper_src = helper_path.read_text(encoding="utf-8")
-        if re.search(r"^\s*import\b", helper_src, re.MULTILINE):
-            raise ValueError(f"WOLF_BUNDLE_NESTED_WORKER_IMPORT: {rel_path}")
-        stripped = WORKER_EXPORT_DECL_RE.sub(r"\1", helper_src)
-        if re.search(r"^\s*(?:import|export)\b", stripped, re.MULTILINE):
-            raise ValueError(f"WOLF_BUNDLE_RESIDUAL_HELPER_SYNTAX: {rel_path}")
-        binding_list = ", ".join(names)
-        inlined_count += 1
-        return (
-            f"// Bundled helper: {rel_path}\n"
-            f"const {{{binding_list}}} = (() => {{\n"
-            f"{stripped.rstrip()}\n"
-            f"  return {{{binding_list}}};\n"
-            f"}})();"
-        )
-
-    result = WORKER_HELPER_IMPORT_RE.sub(repl, worker_src)
-    if inlined_count == 0:
-        raise ValueError("WOLF_BUNDLE_MISSING_WORKER_IMPORTS")
-    return result
-
-
 def bundle_wolf_worker_mjs(bindgen_js: Path, out_path: Path) -> None:
     """Bundle wasm-bindgen's wolf_web.js and `./worker/*.mjs` helpers into `wolf-worker.mjs`."""
+    web_dir = ROOT / "platform/web"
     glue_src = bindgen_js.read_text(encoding="utf-8")
-    worker_src = (ROOT / "platform/web/wolf-worker.mjs").read_text(encoding="utf-8")
-    inlined_worker_src = _inline_worker_helper_imports(worker_src)
+    worker_src = (web_dir / "wolf-worker.mjs").read_text(encoding="utf-8")
+    inlined_worker_src, _ = inline_esm_helpers(
+        worker_src,
+        base_dir=web_dir,
+        allowed_prefixes=("./worker/",),
+        entry_label="wolf-worker.mjs",
+        allow_annotated_runtime_import=True,
+        require_at_least_one=True,
+    )
 
     if "export class WolfWebSession" not in glue_src or "export { initSync, __wbg_init as default };" not in glue_src:
         raise ValueError("WOLF_BINDGEN_GLUE_UNEXPECTED_EXPORTS")
@@ -387,9 +637,12 @@ def bundle_wolf_worker_mjs(bindgen_js: Path, out_path: Path) -> None:
         "globalThis.__wolfBundledWolfWebSession = WolfWebSession;",
         1,
     )
-
-    if re.search(r"^\s*(?:import|export)\b", inlined_glue, re.MULTILINE):
-        raise ValueError("WOLF_BUNDLE_RESIDUAL_GLUE_MODULE_SYNTAX")
+    assert_no_forbidden_bundle_imports(
+        inlined_glue,
+        "wolf_web.js",
+        allow_exports=False,
+        allow_annotated_runtime_import=False,
+    )
 
     bundled = (
         JS_BANNER
@@ -399,8 +652,12 @@ def bundle_wolf_worker_mjs(bindgen_js: Path, out_path: Path) -> None:
         + "\n})();\n\n"
         + inlined_worker_src
     )
-    if re.search(r"^\s*(?:import|export)\b", bundled, re.MULTILINE):
-        raise ValueError("WOLF_BUNDLE_CONTAINS_RESIDUAL_MODULE_SYNTAX: wolf-worker.mjs")
+    assert_no_forbidden_bundle_imports(
+        bundled,
+        "wolf-worker.mjs",
+        allow_exports=False,
+        allow_annotated_runtime_import=True,
+    )
     out_path.write_text(bundled, encoding="utf-8", newline="\n")
     run("node", "--check", str(out_path))
 
@@ -623,6 +880,9 @@ def build_candidate(output: Path) -> dict:
 
 
 def main() -> None:
+    if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
+        print("Usage: build_retrom_candidate.py <absolute-empty-output-dir>")
+        return
     if len(sys.argv) != 2:
         raise SystemExit("Usage: build_retrom_candidate.py <absolute-empty-output-dir>")
     descriptor = build_candidate(Path(sys.argv[1]))

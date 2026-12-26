@@ -23,7 +23,9 @@ from build_retrom_candidate import (
     REPOSITORY,
     ROOT,
     SUPPORT_FILES,
+    assert_no_forbidden_bundle_imports,
     digest,
+    find_esm_helper_imports,
 )
 
 TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.([1-9][0-9]*))?$")
@@ -165,10 +167,17 @@ def verify_release_dir(release_dir: Path) -> dict:
             payload = tar.extractfile(entry["path"]).read()
             if len(payload) != entry["size"] or hashlib.sha256(payload).hexdigest() != entry["sha256"]:
                 raise ValueError(f"WOLF_DISTRIBUTION_ENTRY_HASH_MISMATCH: {entry['path']}")
-        for bundled_js in ("wolf.mjs", "wolf-worker.mjs"):
+        for bundled_js, allow_exports, allow_runtime_import in (
+            ("wolf.mjs", True, False),
+            ("wolf-worker.mjs", False, True),
+        ):
             js_text = tar.extractfile(bundled_js).read().decode("utf-8")
-            if re.search(r"^\s*import\b", js_text, re.MULTILINE):
-                raise ValueError(f"WOLF_DISTRIBUTION_BUNDLE_HAS_IMPORT: {bundled_js}")
+            assert_no_forbidden_bundle_imports(
+                js_text,
+                bundled_js,
+                allow_exports=allow_exports,
+                allow_annotated_runtime_import=allow_runtime_import,
+            )
         src_bytes = tar.extractfile("wolf-source.tar.gz").read()
 
     import io
@@ -185,21 +194,25 @@ def verify_release_dir(release_dir: Path) -> dict:
         ).hexdigest()
         if src_id["commit"] != meta["commit"] or rows_hash != meta["sourceTreeSha256"]:
             raise ValueError("WOLF_SOURCE_ARCHIVE_IDENTITY_MISMATCH")
+        src_name_set = set(src_names)
         for req in (
             "Cargo.toml",
             "Cargo.lock",
             "LICENSE",
             "RETROM.md",
             "retrom-fork.json",
+            "platform/web/wolf.mjs",
             "platform/web/wolf-worker.mjs",
-            "platform/web/worker/sab-content-io.mjs",
-            "platform/web/worker/audio-ring-pump.mjs",
-            "platform/web/worker/host-command-dispatch.mjs",
-            "platform/web/worker/asset-bootstrap.mjs",
             "scripts/build_retrom_candidate.py",
         ):
-            if "wolf-web/" + req not in src_names:
+            if "wolf-web/" + req not in src_name_set:
                 raise ValueError(f"WOLF_SOURCE_ARCHIVE_MISSING_INPUT: {req}")
+        for entry_rel in ("platform/web/wolf.mjs", "platform/web/wolf-worker.mjs"):
+            entry_text = src_tar.extractfile("wolf-web/" + entry_rel).read().decode("utf-8")
+            for helper_rel in find_esm_helper_imports(entry_text):
+                expected = "wolf-web/platform/web/" + helper_rel.removeprefix("./")
+                if expected not in src_name_set:
+                    raise ValueError(f"WOLF_SOURCE_ARCHIVE_MISSING_HELPER: {entry_rel} -> {helper_rel}")
 
     return meta
 

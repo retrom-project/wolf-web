@@ -367,6 +367,39 @@ impl WolfWebSession {
         self.bridge.read_vfs_bytes(path).map_err(to_js_err)
     }
 
+    /// Open a lazy random-access streaming handle for a video file without materializing its bytes
+    /// into WASM linear memory, returning the total stream byte length.
+    pub fn open_video_stream(&mut self, picture_id: i32, path: &str) -> Result<f64, JsValue> {
+        let len = self
+            .bridge
+            .open_video_stream(picture_id, path)
+            .map_err(to_js_err)?;
+        Ok(len as f64)
+    }
+
+    /// Read a bounded byte slice at `offset` (up to `max_bytes`, clamped to 1 MiB) from an opened
+    /// streaming video source.
+    pub fn read_video_chunk(
+        &self,
+        picture_id: i32,
+        offset: f64,
+        max_bytes: u32,
+    ) -> Result<Vec<u8>, JsValue> {
+        if !offset.is_finite() || offset < 0.0 {
+            return Err(JsValue::from_str(
+                "invalid negative or non-finite video chunk offset",
+            ));
+        }
+        self.bridge
+            .read_video_chunk(picture_id, offset.floor() as u64, max_bytes as usize)
+            .map_err(to_js_err)
+    }
+
+    /// Release the streaming VFS handle associated with `picture_id`.
+    pub fn close_video_stream(&mut self, picture_id: i32) {
+        self.bridge.close_video_stream(picture_id);
+    }
+
     /// Upload a freshly decoded RGBA8 video frame for `picture_id`.
     pub fn upload_video_frame(
         &mut self,
@@ -481,6 +514,7 @@ impl WolfWebSession {
     /// Stop audio, release held inputs, and mark the session closed.
     pub fn close(&mut self) {
         self.closed = true;
+        self.bridge.close_all_video_streams();
         self.bridge.set_paused(true);
         self.bridge.mixer_mut().stop_all();
     }

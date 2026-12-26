@@ -3,6 +3,19 @@
 // text-input dialogs, input forwarding, PNG/JPEG screenshot export, and structured diagnostics.
 
 export const VIDEO_FRAME_DIAG_INTERVAL_MS = 5000;
+export const OGV_STREAMING_THRESHOLD_BYTES = 2 * 1024 * 1024;
+export const OGV_INITIAL_CHUNK_BYTES = 128 * 1024;
+const MAX_VIDEO_CHUNK_BYTES = 1024 * 1024;
+
+function isOgvPath(path) {
+  return String(path || "").trim().toLowerCase().endsWith(".ogv");
+}
+
+function toOwnedBuffer(bytes) {
+  return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+    ? bytes.buffer
+    : bytes.slice().buffer;
+}
 
 export function createHostCommandDispatcher({post, now = () => performance.now()}) {
   let lastWidth = 0;
@@ -115,32 +128,53 @@ export function createHostCommandDispatcher({post, now = () => performance.now()
       if (!cmd || typeof cmd !== "object") continue;
       if (cmd.Open) {
         const {picture_id, path, looping} = cmd.Open;
+        const pictureId = picture_id | 0;
+        const pathStr = String(path);
         try {
-          const bytes = session.read_vfs_file(String(path));
-          const buffer =
-            bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-              ? bytes.buffer
-              : bytes.slice().buffer;
+          if (
+            isOgvPath(pathStr) &&
+            typeof session.open_video_stream === "function" &&
+            typeof session.read_video_chunk === "function"
+          ) {
+            const totalBytes = Number(session.open_video_stream(pictureId, pathStr));
+            if (Number.isFinite(totalBytes) && totalBytes > OGV_STREAMING_THRESHOLD_BYTES) {
+              const firstBytes = session.read_video_chunk(pictureId, 0, OGV_INITIAL_CHUNK_BYTES);
+              const initialChunk = toOwnedBuffer(firstBytes);
+              post(
+                {
+                  type: "video-open",
+                  pictureId,
+                  path: pathStr,
+                  looping: Boolean(looping),
+                  vmTimeMs,
+                  streamMode: true,
+                  totalBytes,
+                  initialChunk,
+                  initialEof: firstBytes.byteLength >= totalBytes,
+                },
+                [initialChunk],
+              );
+              continue;
+            }
+            session.close_video_stream?.(pictureId);
+          }
+          const buffer = toOwnedBuffer(session.read_vfs_file(pathStr));
           post(
-            {
-              type: "video-open",
-              pictureId: picture_id | 0,
-              path: String(path),
-              looping: Boolean(looping),
-              vmTimeMs,
-              buffer,
-            },
+            {type: "video-open", pictureId, path: pathStr, looping: Boolean(looping), vmTimeMs, buffer},
             [buffer],
           );
         } catch (error) {
+          session.close_video_stream?.(pictureId);
           session.report_video_error?.(
-            picture_id | 0,
+            pictureId,
             "VIDEO_READ_FAILED",
             String(error?.message || error),
           );
         }
       } else if (cmd.Close) {
-        post({type: "video-close", pictureId: cmd.Close.picture_id | 0});
+        const pictureId = cmd.Close.picture_id | 0;
+        session.close_video_stream?.(pictureId);
+        post({type: "video-close", pictureId});
       } else if (cmd.SetPaused) {
         post({
           type: "video-pause",
@@ -208,6 +242,27 @@ export function createHostCommandDispatcher({post, now = () => performance.now()
         String(message.code || "UNSUPPORTED_VIDEO_CODEC"),
         String(message.detail || "browser failed to decode video"),
       );
+    }
+  }
+
+  function handleVideoChunkRequest(session, message, stopped) {
+    const pictureId = message.pictureId | 0;
+    const generation = message.generation | 0;
+    const offset = Math.max(0, Math.floor(Number(message.offset) || 0));
+    if (!session || stopped || typeof session.read_video_chunk !== "function") {
+      post({type: "video-chunk-res", pictureId, generation, offset, eof: true, error: "VIDEO_STREAM_CLOSED"});
+      return;
+    }
+    const maxBytes = Math.max(
+      1024,
+      Math.min(MAX_VIDEO_CHUNK_BYTES, Math.floor(Number(message.length) || OGV_INITIAL_CHUNK_BYTES)),
+    );
+    try {
+      const bytes = session.read_video_chunk(pictureId, offset, maxBytes);
+      const buffer = toOwnedBuffer(bytes);
+      post({type: "video-chunk-res", pictureId, generation, offset, buffer, eof: bytes.byteLength === 0}, [buffer]);
+    } catch (error) {
+      post({type: "video-chunk-res", pictureId, generation, offset, eof: true, error: String(error?.message || error)});
     }
   }
 
@@ -301,6 +356,7 @@ export function createHostCommandDispatcher({post, now = () => performance.now()
     dispatchVideoCommands,
     handleVideoFrame,
     handleVideoError,
+    handleVideoChunkRequest,
     applyInputEvent,
     captureScreenshot,
     dispatchPostTick,

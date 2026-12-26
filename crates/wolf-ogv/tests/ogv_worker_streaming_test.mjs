@@ -150,6 +150,15 @@ function createMockStreamingWasm({audioFramesPerPull = 512} = {}) {
     },
     ogv_audio_pcm_ptr: () => audioPtr,
     ogv_audio_pts_ms: handle => players.get(handle)?.audioPtsMs ?? 0,
+    ogv_active_players: () => players.size,
+    ogv_resident_bytes: () => {
+      let total = 0;
+      for (const s of staging.values()) total += s.len;
+      for (const p of players.values()) {
+        total += 4096 + p.queuedVideoFrames * 1024 + p.queuedAudioChunks * 1024;
+      }
+      return total;
+    },
   };
 
   return {exports, players};
@@ -281,6 +290,46 @@ test("ogv-worker FIFO pendingAudioPulls preserves exact audioInFlight credit par
   }
 
   sandbox.onmessage({data: {type: "close", pictureId: 7}});
+  const closedMsg = posted.find(m => m.type === "closed" && m.pictureId === 7);
+  assert.ok(closedMsg?.ogvStats, "expected ogvStats on closed message");
+  assert.equal(closedMsg?.ogvStats?.activeStreams, 0);
+  assert.equal(closedMsg?.ogvStats?.residentBytes, 0);
+});
+
+test("ogv-worker reports live ogvStats from ogv_active_players and ogv_resident_bytes on opened, frame, and closed", async () => {
+  const {exports} = createMockStreamingWasm({audioFramesPerPull: 512});
+  const {sandbox, posted} = await createWorkerHarness(exports);
+
+  sandbox.onmessage({
+    data: {
+      type: "open-stream",
+      pictureId: 9,
+      path: "Video/ledger.ogv",
+      totalBytes: 4 * 1024 * 1024,
+      looping: false,
+      paused: false,
+      playbackRate: 1,
+      vmTimeMs: 0,
+      initialChunk: new Uint8Array(1024).buffer,
+      initialEof: false,
+    },
+  });
+
+  const opened = posted.find(m => m.type === "opened" && m.pictureId === 9);
+  assert.ok(opened?.ogvStats, "expected ogvStats on opened");
+  assert.equal(opened.ogvStats.activeStreams, 1);
+  assert.ok(opened.ogvStats.residentBytes > 0);
+
+  const frame = posted.find(m => m.type === "frame" && m.pictureId === 9);
+  assert.ok(frame?.ogvStats, "expected ogvStats on frame");
+  assert.equal(frame.ogvStats.activeStreams, 1);
+  assert.ok(frame.ogvStats.residentBytes > 0);
+
+  posted.length = 0;
+  sandbox.onmessage({data: {type: "close", pictureId: 9}});
+  const closedMsg = posted.find(m => m.type === "closed" && m.pictureId === 9);
+  assert.equal(closedMsg?.ogvStats?.activeStreams, 0);
+  assert.equal(closedMsg?.ogvStats?.residentBytes, 0);
 });
 
 test("host-command-dispatch routes >2 MiB .ogv via ranged stream without read_vfs_file and keeps <=2 MiB single-shot", () => {

@@ -898,3 +898,32 @@ fn streaming_cross_track_hysteresis_does_not_deadlock_starved_track() {
     // Once video is starved (0 packets), buffer_state MUST NOT stay deadlocked in BackpressureFull!
     assert_eq!(player.buffer_state(), StreamBufferState::NeedMoreData);
 }
+
+#[test]
+fn registry_ledger_resident_bytes_and_active_players_track_lifecycle_and_reset_on_close() {
+    let mut reg = Registry::new();
+    assert_eq!(reg.resident_bytes_u32(), 0);
+    assert_eq!(reg.active_players_u32(), 0);
+
+    let total = TINY_420_VORBIS_OGV.len() as u64;
+    let handle = reg.stream_open(total as u32, (total >> 32) as u32);
+    assert_ne!(handle, 0);
+    assert_eq!(reg.active_players_u32(), 1);
+
+    let buf_id = reg.buf_alloc(TINY_420_VORBIS_OGV.len() as u32);
+    assert_ne!(buf_id, 0);
+    assert!(reg.resident_bytes_u32() >= TINY_420_VORBIS_OGV.len() as u32);
+    reg.buf_slice_mut(buf_id)
+        .expect("staging slice")
+        .copy_from_slice(TINY_420_VORBIS_OGV);
+    assert!(reg.stream_push_chunk(handle, buf_id) >= 0);
+    assert_eq!(reg.active_players_u32(), 1);
+    assert!(
+        reg.resident_bytes_u32() > 0,
+        "expected non-zero ledger resident bytes while player holds buffered stream data"
+    );
+
+    assert!(reg.close_player(handle));
+    assert_eq!(reg.active_players_u32(), 0);
+    assert_eq!(reg.resident_bytes_u32(), 0);
+}

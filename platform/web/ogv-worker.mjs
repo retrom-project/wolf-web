@@ -34,6 +34,14 @@ function lastWasmError() {
   return textDecoder.decode(copy);
 }
 
+function readOgvStats() {
+  if (!ex || typeof ex.ogv_resident_bytes !== "function") return null;
+  const residentBytes = ex.ogv_resident_bytes() >>> 0;
+  const activeStreams =
+    typeof ex.ogv_active_players === "function" ? ex.ogv_active_players() >>> 0 : streams.size;
+  return {activeStreams, residentBytes};
+}
+
 function isStreamPaused(s) {
   return globalPaused || s.streamPaused;
 }
@@ -74,6 +82,7 @@ function copyRgbaAndPost(s) {
   }
   const copy = new Uint8Array(expectedLen);
   copy.set(new Uint8Array(ex.memory.buffer, ptr, expectedLen));
+  const ogvStats = readOgvStats();
   globalThis.postMessage(
     {
       type: "frame",
@@ -82,6 +91,7 @@ function copyRgbaAndPost(s) {
       height: s.height,
       ptsMs,
       buffer: copy.buffer,
+      ...(ogvStats ? {ogvStats} : {}),
     },
     [copy.buffer],
   );
@@ -100,6 +110,10 @@ function closeStream(pictureId) {
     } catch {}
   }
   s.handle = 0;
+  const ogvStats = readOgvStats();
+  if (ogvStats) {
+    globalThis.postMessage({type: "closed", pictureId, ogvStats});
+  }
   if (streams.size === 0 && tickTimer) {
     clearTimeout(tickTimer);
     tickTimer = 0;
@@ -384,6 +398,7 @@ function finalizeStreamHeaders(s) {
   s.wallAnchorMs = now;
   s.vmAnchorMs = lastVmClockMs;
 
+  const ogvStats = readOgvStats();
   globalThis.postMessage({
     type: "opened",
     pictureId: s.pictureId,
@@ -394,6 +409,7 @@ function finalizeStreamHeaders(s) {
     hasAudio,
     audioSampleRate,
     generation: s.audioGeneration,
+    ...(ogvStats ? {ogvStats} : {}),
   });
 
   if (typeof s.pendingSeekMs === "number" && s.pendingSeekMs > 0) {
@@ -851,6 +867,7 @@ globalThis.onmessage = async event => {
       };
       streams.set(pictureId, stream);
 
+      const ogvStats = readOgvStats();
       globalThis.postMessage({
         type: "opened",
         pictureId,
@@ -861,6 +878,7 @@ globalThis.onmessage = async event => {
         hasAudio,
         audioSampleRate,
         generation: stream.audioGeneration,
+        ...(ogvStats ? {ogvStats} : {}),
       });
 
       // Immediately decode & push frame 0 (or initial seek position) so first frame appears at once.

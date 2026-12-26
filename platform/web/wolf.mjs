@@ -248,6 +248,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
   let ogvWorkerPromise = null;
   let activeOgvCount = 0;
   let lastSyncedVmTimeMs = -1;
+  let ogvLedgerStats = null;
 
   const pumpOgvAudio = entry => {
     if (
@@ -315,6 +316,19 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
   const handleOgvWorkerMessage = event => {
     const msg = event.data;
     if (closed || !msg || typeof msg !== "object") return;
+    if (
+      msg.ogvStats &&
+      typeof msg.ogvStats === "object" &&
+      Number.isFinite(msg.ogvStats.residentBytes)
+    ) {
+      ogvLedgerStats = {
+        activeStreams: Math.max(0, Math.trunc(Number(msg.ogvStats.activeStreams) || 0)),
+        residentBytes: Math.max(0, Math.trunc(msg.ogvStats.residentBytes)),
+      };
+    }
+    if (msg.type === "closed") {
+      return;
+    }
     if (msg.type === "frame") {
       const entry = entries.get(msg.pictureId | 0);
       if (!entry || entry.closed || entry.kind !== "ogv") return;
@@ -1073,19 +1087,31 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
       } catch {}
     },
     getVideoStats() {
-      let activeStreams = 0;
-      let residentBytes = 0;
+      let htmlStreams = 0;
+      let ogvStreams = 0;
+      let fallbackResidentBytes = 0;
       for (const entry of entries.values()) {
         if (entry.closed) continue;
-        activeStreams += 1;
+        if (entry.kind === "ogv") {
+          ogvStreams += 1;
+        } else {
+          htmlStreams += 1;
+        }
         if (Number.isFinite(entry.residentBytes) && entry.residentBytes > 0) {
-          residentBytes += Math.trunc(entry.residentBytes);
+          fallbackResidentBytes += Math.trunc(entry.residentBytes);
         }
       }
-      return {activeStreams, residentBytes};
+      if (ogvLedgerStats) {
+        return {
+          activeStreams: htmlStreams + Math.max(ogvStreams, ogvLedgerStats.activeStreams),
+          residentBytes: ogvLedgerStats.residentBytes,
+        };
+      }
+      return {activeStreams: htmlStreams + ogvStreams, residentBytes: fallbackResidentBytes};
     },
     closeAll() {
       closed = true;
+      ogvLedgerStats = null;
       for (const id of [...entries.keys()]) {
         closeOne(id);
       }

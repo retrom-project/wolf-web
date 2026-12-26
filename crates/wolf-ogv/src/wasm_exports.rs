@@ -290,3 +290,16 @@ pub extern "C" fn ogv_last_error_ptr() -> u32 {
 pub extern "C" fn ogv_last_error_len() -> u32 {
     REGISTRY.with(|r| u32::try_from(r.borrow().last_error().len()).unwrap_or(0))
 }
+
+/// Returns total live memory tracked by the global OGV ledger (`staging + active players`),
+/// saturating to `u32::MAX`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ogv_resident_bytes() -> u32 {
+    REGISTRY.with(|r| r.borrow().resident_bytes_u32())
+}
+
+/// Returns the number of currently active OGV players in the global registry.
+#[unsafe(no_mangle)]
+pub extern "C" fn ogv_active_players() -> u32 {
+    REGISTRY.with(|r| r.borrow().active_players_u32())
+}

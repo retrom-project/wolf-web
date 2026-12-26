@@ -15,6 +15,7 @@ Clean-slate, cross-version (**WOLF RPG Editor 2.x & 3.x**) Rust + WebAssembly ru
 
 - [Architecture (`docs/architecture.md`)](docs/architecture.md): crate dependency graph, streaming VFS/rendering boundaries, and milestone overview.
 - [Compatibility Matrix & Host Reference (`docs/compatibility.md`)](docs/compatibility.md): code-verified archive/cipher/encoding/media/opcode/save support tables and `wolf-host-v1` configuration & diagnostics reference.
+- [Corpus Regression & Performance Harness (`docs/corpus-regression.md`)](docs/corpus-regression.md): multi-generation manifest schema, 4-stage native/browser runner, privacy-allowlisted baselines, and dual-threshold diff gates.
 - [Retrom Integration (`RETROM.md`)](RETROM.md): `wolf-host-v1` browser packaging, Content I/O contract, and reproducible candidate/release builds.
 
 ## License

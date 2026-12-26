@@ -16,8 +16,7 @@ mod types;
 mod var_refs;
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use wolf_data::{
     Database, GameConfig, Map, Page, ParseOptions, TextEncoding, TileSetData,
@@ -29,7 +28,7 @@ use wolf_vfs::WolfVfs;
 #[cfg(test)]
 use wolf_data::{RawCommand, RouteCommand};
 
-use crate::mount::mount_game_with_dxa_keys;
+use crate::mount::{discover_corpus_targets, mount_game_with_dxa_keys};
 
 use commands::{GameAuditContext, audit_command_list, audit_route};
 use fonts_assets::{AssetAuditContext, audit_sub_atlas_charachips, contains_wolf_var_escape};
@@ -428,36 +427,33 @@ fn audit_game_maps(
     }
 }
 
-/// Deep static audit across every `.zip` game package in `corpus_dir`.
+/// Deep static audit across every game archive or unpacked game directory under `corpus_dir`.
 pub fn audit_corpus(corpus_dir: &Path, options: &ParseOptions) -> Result<AuditReport, String> {
-    audit_corpus_with_dxa_keys(corpus_dir, options, &[])
+    audit_corpus_with_options(corpus_dir, options, &[], false)
 }
 
-/// Deep static audit across every `.zip` game package in `corpus_dir` with optional custom DXA v8 keys.
+/// Deep static audit across every game archive or unpacked game directory under `corpus_dir`
+/// with optional custom DXA v8 keys.
 pub fn audit_corpus_with_dxa_keys(
     corpus_dir: &Path,
     options: &ParseOptions,
     dxa_keys: &[String],
 ) -> Result<AuditReport, String> {
-    let entries = fs::read_dir(corpus_dir).map_err(|e| {
-        format!(
-            "failed to read corpus directory '{}': {e}",
-            corpus_dir.display()
-        )
-    })?;
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-        })
-        .collect();
-    paths.sort();
+    audit_corpus_with_options(corpus_dir, options, dxa_keys, false)
+}
+
+/// Deep static audit across every game archive or unpacked game directory under `corpus_dir`
+/// with optional custom DXA v8 keys and recursive directory discovery.
+pub fn audit_corpus_with_options(
+    corpus_dir: &Path,
+    options: &ParseOptions,
+    dxa_keys: &[String],
+    recursive: bool,
+) -> Result<AuditReport, String> {
+    let paths = discover_corpus_targets(corpus_dir, recursive)?;
     if paths.is_empty() {
         return Err(format!(
-            "no .zip game archives found in '{}'",
+            "no game archives or game directories found in '{}'",
             corpus_dir.display()
         ));
     }

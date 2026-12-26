@@ -1,5 +1,4 @@
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +12,7 @@ use crate::boot::{
     VfsAssetHost, evaluate_gameplay_render_samples,
 };
 use crate::input_script::{InputScript, InputScriptSampler};
-use crate::mount::mount_game_with_dxa_keys;
+use crate::mount::{discover_corpus_targets, mount_game_with_dxa_keys};
 
 mod tracker;
 
@@ -44,6 +43,8 @@ pub struct StressOptions {
     pub dxa_keys: Vec<String>,
     /// Explicit text encoding override for parsing project data (`--encoding`).
     pub encoding: TextEncoding,
+    /// Descend recursively into non-game subdirectories when discovering corpus targets (`--recursive`).
+    pub recursive: bool,
 }
 
 impl Default for StressOptions {
@@ -60,6 +61,7 @@ impl Default for StressOptions {
             enter_gameplay: false,
             dxa_keys: Vec::new(),
             encoding: TextEncoding::Auto,
+            recursive: false,
         }
     }
 }
@@ -609,30 +611,16 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
     })
 }
 
-/// Runs headless adversarial stress probing across every `.zip` game in `corpus_dir`.
+/// Runs headless adversarial stress probing across every `.zip` game or unpacked game directory
+/// discovered under `corpus_dir`.
 pub fn stress_corpus(
     corpus_dir: &Path,
     options: &StressOptions,
 ) -> Result<StressCorpusReport, String> {
-    let entries = fs::read_dir(corpus_dir).map_err(|e| {
-        format!(
-            "failed to read corpus directory '{}': {e}",
-            corpus_dir.display()
-        )
-    })?;
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-        })
-        .collect();
-    paths.sort();
+    let paths = discover_corpus_targets(corpus_dir, options.recursive)?;
     if paths.is_empty() {
         return Err(format!(
-            "no .zip game archives found in '{}'",
+            "no game archives or game directories found in '{}'",
             corpus_dir.display()
         ));
     }

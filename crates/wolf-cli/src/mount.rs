@@ -15,6 +15,10 @@ use wolf_vfs::{
 };
 use zip::CompressionMethod;
 
+mod discovery;
+
+pub use discovery::{discover_corpus_targets, is_game_directory};
+
 #[derive(Debug, Default)]
 pub struct IoStats {
     bytes_read: AtomicU64,

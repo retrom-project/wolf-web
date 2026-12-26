@@ -9,7 +9,7 @@ use wolf_core::stuck::StuckReport;
 use wolf_vfs::WolfVfs;
 
 use crate::input_script::InputScriptSampler;
-use crate::mount::{MountedGame, mount_game_with_dxa_keys};
+use crate::mount::{MountedGame, discover_corpus_targets, mount_game_with_dxa_keys};
 
 mod captures;
 mod format;
@@ -599,31 +599,18 @@ pub fn boot_corpus(
     )
 }
 
-/// Boot and step every `.zip` game package (or game directory) inside `dir` with full options.
+/// Boot and step every `.zip` game package or unpacked game directory discovered under `dir`
+/// with full options.
 pub fn boot_corpus_with_options(
     dir: &Path,
     options: &BootCorpusOptions,
 ) -> Result<BootCorpusReport, String> {
-    if !dir.is_dir() {
-        return Err(format!("corpus path is not a directory: {}", dir.display()));
-    }
+    let targets = discover_corpus_targets(dir, options.recursive)?;
 
     if let Some(ref d) = options.dump_dir {
         fs::create_dir_all(d)
             .map_err(|e| format!("failed to create dump dir {}: {e}", d.display()))?;
     }
-
-    let mut targets: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| {
-            p.is_dir()
-                || p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
-        })
-        .collect();
-    targets.sort();
 
     let mut games = Vec::with_capacity(targets.len());
     for (idx, target) in targets.iter().enumerate() {

@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use wolf_data::{
@@ -11,7 +10,7 @@ use wolf_data::{
 };
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
-use crate::mount::mount_game_with_dxa_keys;
+use crate::mount::{discover_corpus_targets, mount_game_with_dxa_keys};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaInventory {
@@ -680,32 +679,30 @@ pub fn inspect_game_with_dxa_keys(
     })
 }
 
-/// Inspect every `.zip` game package (or game subdirectory) inside `dir`.
+/// Inspect every `.zip` game package or unpacked game directory discovered under `dir`.
 pub fn inspect_corpus(dir: &Path, options: &ParseOptions) -> Result<CorpusReport, String> {
-    inspect_corpus_with_dxa_keys(dir, options, &[])
+    inspect_corpus_with_options(dir, options, &[], false)
 }
 
-/// Inspect every `.zip` game package (or game subdirectory) inside `dir` with optional custom DXA v8 keys.
+/// Inspect every `.zip` game package or unpacked game directory discovered under `dir` with
+/// optional custom DXA v8 keys.
 pub fn inspect_corpus_with_dxa_keys(
     dir: &Path,
     options: &ParseOptions,
     dxa_keys: &[String],
 ) -> Result<CorpusReport, String> {
-    if !dir.is_dir() {
-        return Err(format!("corpus path is not a directory: {}", dir.display()));
-    }
+    inspect_corpus_with_options(dir, options, dxa_keys, false)
+}
 
-    let mut targets: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| {
-            p.is_dir()
-                || p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
-        })
-        .collect();
-    targets.sort();
+/// Inspect every `.zip` game package or unpacked game directory discovered under `dir` with
+/// optional custom DXA v8 keys and recursive directory discovery.
+pub fn inspect_corpus_with_options(
+    dir: &Path,
+    options: &ParseOptions,
+    dxa_keys: &[String],
+    recursive: bool,
+) -> Result<CorpusReport, String> {
+    let targets = discover_corpus_targets(dir, recursive)?;
 
     let mut games = Vec::with_capacity(targets.len());
     let mut stats = CorpusStats::new();

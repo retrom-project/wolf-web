@@ -278,3 +278,68 @@ fn parse_args_wires_encoding_into_boot_and_stress_subcommands() {
         Command::StressCorpus { ref options, .. } if options.encoding == TextEncoding::Cp1252
     ));
 }
+
+#[test]
+fn parse_args_supports_recursive_on_all_corpus_subcommands_and_rejects_single_game() {
+    let inspect = parse_args(
+        ["wolf-cli", "inspect-corpus", "/tmp/corpus", "--recursive"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .expect("parse inspect-corpus --recursive");
+    assert!(matches!(
+        inspect.command,
+        Command::InspectCorpus {
+            recursive: true,
+            ..
+        }
+    ));
+
+    let audit = parse_args(
+        ["wolf-cli", "audit-corpus", "/tmp/corpus", "--recursive"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .expect("parse audit-corpus --recursive");
+    assert!(matches!(
+        audit.command,
+        Command::AuditCorpus {
+            recursive: true,
+            ..
+        }
+    ));
+
+    let boot = parse_args(
+        ["wolf-cli", "boot-corpus", "/tmp/corpus", "--recursive"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .expect("parse boot-corpus --recursive");
+    assert!(matches!(
+        boot.command,
+        Command::BootCorpus { ref options, .. } if options.recursive
+    ));
+
+    let stress = parse_args(
+        ["wolf-cli", "stress-corpus", "/tmp/corpus", "--recursive"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .expect("parse stress-corpus --recursive");
+    assert!(matches!(
+        stress.command,
+        Command::StressCorpus { ref options, .. } if options.recursive
+    ));
+
+    for single_cmd in ["inspect-game", "audit-game", "boot-game", "stress-game"] {
+        assert!(
+            parse_args(
+                ["wolf-cli", single_cmd, "game.zip", "--recursive"]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .is_err(),
+            "--recursive must be rejected on {single_cmd}"
+        );
+    }
+}

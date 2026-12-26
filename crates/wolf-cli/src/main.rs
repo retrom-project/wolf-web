@@ -8,11 +8,11 @@ use std::process::ExitCode;
 use wolf_cli::{
     BootCorpusOptions, BootOptions, CorpusReport, DEFAULT_ENTER_GAMEPLAY_TICKS,
     DEFAULT_SYNTH_BGM_SECONDS, GameReport, InputScript, StressOptions, SynthGameOptions,
-    audit_corpus_with_dxa_keys, audit_game_with_dxa_keys, boot_corpus_with_options, boot_game,
+    audit_corpus_with_options, audit_game_with_dxa_keys, boot_corpus_with_options, boot_game,
     build_synth_game_zip, format_audit_report_human, format_boot_corpus_report_human,
     format_boot_report_human, format_corpus_report_human, format_game_report_human,
     format_stress_corpus_report_human, format_stress_game_report_human,
-    format_synth_game_report_human, inspect_corpus_with_dxa_keys, inspect_game_with_dxa_keys,
+    format_synth_game_report_human, inspect_corpus_with_options, inspect_game_with_dxa_keys,
     parse_dump_ticks, parse_input_script, stress_corpus, stress_game,
 };
 use wolf_core::host::ExecutionMode;
@@ -27,6 +27,7 @@ enum Command {
     InspectCorpus {
         dir: PathBuf,
         encoding: TextEncoding,
+        recursive: bool,
     },
     AuditGame {
         path: PathBuf,
@@ -37,6 +38,7 @@ enum Command {
         dir: PathBuf,
         encoding: TextEncoding,
         check_invariants: bool,
+        recursive: bool,
     },
     StressGame {
         path: PathBuf,
@@ -88,6 +90,7 @@ struct ParsedFlags {
     stuck_ticks: u64,
     stuck_dump: Option<PathBuf>,
     dxa_keys: Vec<String>,
+    recursive: bool,
     output: Option<PathBuf>,
     bgm_seconds: Option<u32>,
 }
@@ -114,6 +117,7 @@ impl Default for ParsedFlags {
             stuck_ticks: DEFAULT_STUCK_DETECT_TICKS,
             stuck_dump: None,
             dxa_keys: Vec::new(),
+            recursive: false,
             output: None,
             bgm_seconds: None,
         }
@@ -135,6 +139,7 @@ fn parse_cli_flags<I: Iterator<Item = String>>(mut iter: I) -> Result<ParsedFlag
             "--stress-invariants" => flags.stress_invariants = true,
             "--enter-gameplay" => flags.enter_gameplay = true,
             "--trace-waits" => flags.trace_waits = true,
+            "--recursive" => flags.recursive = true,
             "--stuck-ticks" => {
                 let val = next_flag_value(&mut iter, "--stuck-ticks")?;
                 flags.stuck_ticks = val
@@ -216,7 +221,11 @@ fn parse_cli_flags<I: Iterator<Item = String>>(mut iter: I) -> Result<ParsedFlag
     Ok(flags)
 }
 
-fn build_command(subcmd: &str, path: PathBuf, flags: ParsedFlags) -> Result<Command, String> {
+fn build_boot_or_stress_command(
+    subcmd: &str,
+    path: PathBuf,
+    flags: ParsedFlags,
+) -> Result<Command, String> {
     let ParsedFlags {
         encoding,
         ticks,
@@ -233,56 +242,11 @@ fn build_command(subcmd: &str, path: PathBuf, flags: ParsedFlags) -> Result<Comm
         trace_waits,
         stuck_ticks,
         stuck_dump,
-        bgm_seconds,
+        recursive,
         ..
     } = flags;
 
     match subcmd {
-        "build-synth-game" => Ok(Command::BuildSynthGame {
-            output: path,
-            bgm_seconds: bgm_seconds.unwrap_or(DEFAULT_SYNTH_BGM_SECONDS),
-        }),
-        "inspect-game" | "inspect-corpus" => {
-            if check_invariants {
-                return Err(
-                    "--check-invariants is only supported for audit/boot/stress subcommands"
-                        .to_owned(),
-                );
-            }
-            if enter_gameplay {
-                return Err(
-                    "--enter-gameplay is only supported for boot/stress subcommands".to_owned(),
-                );
-            }
-            if subcmd == "inspect-game" {
-                Ok(Command::InspectGame { path, encoding })
-            } else {
-                Ok(Command::InspectCorpus {
-                    dir: path,
-                    encoding,
-                })
-            }
-        }
-        "audit-game" | "audit-corpus" => {
-            if enter_gameplay {
-                return Err(
-                    "--enter-gameplay is only supported for boot/stress subcommands".to_owned(),
-                );
-            }
-            if subcmd == "audit-game" {
-                Ok(Command::AuditGame {
-                    path,
-                    encoding,
-                    check_invariants,
-                })
-            } else {
-                Ok(Command::AuditCorpus {
-                    dir: path,
-                    encoding,
-                    check_invariants,
-                })
-            }
-        }
         "stress-game" | "boot-game" if subcmd == "stress-game" || stress_invariants => {
             Ok(Command::StressGame {
                 path,
@@ -309,6 +273,7 @@ fn build_command(subcmd: &str, path: PathBuf, flags: ParsedFlags) -> Result<Comm
                     ticks,
                     mode,
                     encoding,
+                    recursive,
                     input_script,
                     fallback_font,
                     enter_gameplay,
@@ -356,8 +321,76 @@ fn build_command(subcmd: &str, path: PathBuf, flags: ParsedFlags) -> Result<Comm
                     stuck_ticks,
                     dxa_keys: Vec::new(),
                     encoding,
+                    recursive,
                 }),
             })
+        }
+        other => Err(format!("unknown subcommand: {other}\n\n{}", usage())),
+    }
+}
+
+fn build_command(subcmd: &str, path: PathBuf, flags: ParsedFlags) -> Result<Command, String> {
+    let is_corpus_cmd = matches!(
+        subcmd,
+        "inspect-corpus" | "audit-corpus" | "stress-corpus" | "boot-corpus"
+    );
+    if flags.recursive && !is_corpus_cmd {
+        return Err("--recursive is only supported for *-corpus subcommands".to_owned());
+    }
+
+    match subcmd {
+        "build-synth-game" => Ok(Command::BuildSynthGame {
+            output: path,
+            bgm_seconds: flags.bgm_seconds.unwrap_or(DEFAULT_SYNTH_BGM_SECONDS),
+        }),
+        "inspect-game" | "inspect-corpus" => {
+            if flags.check_invariants {
+                return Err(
+                    "--check-invariants is only supported for audit/boot/stress subcommands"
+                        .to_owned(),
+                );
+            }
+            if flags.enter_gameplay {
+                return Err(
+                    "--enter-gameplay is only supported for boot/stress subcommands".to_owned(),
+                );
+            }
+            if subcmd == "inspect-game" {
+                Ok(Command::InspectGame {
+                    path,
+                    encoding: flags.encoding,
+                })
+            } else {
+                Ok(Command::InspectCorpus {
+                    dir: path,
+                    encoding: flags.encoding,
+                    recursive: flags.recursive,
+                })
+            }
+        }
+        "audit-game" | "audit-corpus" => {
+            if flags.enter_gameplay {
+                return Err(
+                    "--enter-gameplay is only supported for boot/stress subcommands".to_owned(),
+                );
+            }
+            if subcmd == "audit-game" {
+                Ok(Command::AuditGame {
+                    path,
+                    encoding: flags.encoding,
+                    check_invariants: flags.check_invariants,
+                })
+            } else {
+                Ok(Command::AuditCorpus {
+                    dir: path,
+                    encoding: flags.encoding,
+                    check_invariants: flags.check_invariants,
+                    recursive: flags.recursive,
+                })
+            }
+        }
+        "stress-game" | "stress-corpus" | "boot-game" | "boot-corpus" => {
+            build_boot_or_stress_command(subcmd, path, flags)
         }
         other => Err(format!("unknown subcommand: {other}\n\n{}", usage())),
     }
@@ -429,13 +462,13 @@ fn parse_mode(s: &str) -> Result<ExecutionMode, String> {
 fn usage() -> String {
     "Usage:\n  \
      wolf-cli inspect-game <dir-or-zip> [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
-     wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
+     wolf-cli inspect-corpus <dir-or-zip> [--recursive] [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
      wolf-cli audit-game <dir-or-zip> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
-     wolf-cli audit-corpus <dir-of-zips> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
+     wolf-cli audit-corpus <dir-or-zip> [--recursive] [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
      wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
-     wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
+     wolf-cli stress-corpus <dir-or-zip> [--recursive] [--ticks 300] [--mode strict|compat] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
      wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--stuck-dump <path.json>] [--check-invariants] [--stress-invariants] [--json]\n  \
-     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--check-invariants] [--stress-invariants] [--json]\n  \
+     wolf-cli boot-corpus <dir-or-zip> [--recursive] [--ticks 300] [--mode strict|compat] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--check-invariants] [--stress-invariants] [--json]\n  \
      wolf-cli build-synth-game --output <path.zip> [--bgm-seconds 4] [--json]\n\n\
      Modes:\n  \
      --mode compat (default): native-tolerant execution; degrades dangling DB/CE references and aggregates repeated diagnostics.\n  \
@@ -484,10 +517,14 @@ fn execute_command(args: CliArgs) -> ExitCode {
                 GameReport::is_ok,
             )
         }
-        Command::InspectCorpus { dir, encoding } => {
+        Command::InspectCorpus {
+            dir,
+            encoding,
+            recursive,
+        } => {
             let options = ParseOptions::with_encoding(encoding);
             handle_report_result(
-                inspect_corpus_with_dxa_keys(&dir, &options, &dxa_keys),
+                inspect_corpus_with_options(&dir, &options, &dxa_keys, recursive),
                 json,
                 format_corpus_report_human,
                 CorpusReport::is_ok,
@@ -502,7 +539,8 @@ fn execute_command(args: CliArgs) -> ExitCode {
             dir,
             encoding,
             check_invariants,
-        } => run_audit_corpus(&dir, encoding, &dxa_keys, json, check_invariants),
+            recursive,
+        } => run_audit_corpus(&dir, encoding, &dxa_keys, recursive, json, check_invariants),
         Command::StressGame {
             path,
             mut options,
@@ -570,12 +608,13 @@ fn run_audit_corpus(
     dir: &std::path::Path,
     encoding: TextEncoding,
     dxa_keys: &[String],
+    recursive: bool,
     json: bool,
     check_invariants: bool,
 ) -> ExitCode {
     let options = ParseOptions::with_encoding(encoding);
     handle_report_result(
-        audit_corpus_with_dxa_keys(dir, &options, dxa_keys),
+        audit_corpus_with_options(dir, &options, dxa_keys, recursive),
         json,
         format_audit_report_human,
         |r| {

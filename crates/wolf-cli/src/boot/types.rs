@@ -81,6 +81,8 @@ pub struct BootCorpusOptions {
     pub dxa_keys: Vec<String>,
     /// Explicit text encoding override for parsing project data (`--encoding`).
     pub encoding: TextEncoding,
+    /// Descend recursively into non-game subdirectories when discovering corpus targets (`--recursive`).
+    pub recursive: bool,
 }
 
 impl Default for BootCorpusOptions {
@@ -98,6 +100,7 @@ impl Default for BootCorpusOptions {
             stuck_ticks: DEFAULT_STUCK_DETECT_TICKS,
             dxa_keys: Vec::new(),
             encoding: TextEncoding::Auto,
+            recursive: false,
         }
     }
 }

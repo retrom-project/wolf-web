@@ -63,8 +63,9 @@ function safeReportProgress(onLoadProgress, payload) {
 
 export async function readResponseBytesWithProgress(
   response,
-  {phase = "download", asset = "", onLoadProgress = null} = {},
+  {phase = "download", asset = "", fromCache = false, onLoadProgress = null} = {},
 ) {
+  const cachedFlag = Boolean(fromCache);
   const totalBytes = parseContentLength(response);
   if (
     typeof onLoadProgress === "function" &&
@@ -85,7 +86,13 @@ export async function readResponseBytesWithProgress(
               : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
           chunks.push(view);
           loadedBytes += view.byteLength;
-          safeReportProgress(onLoadProgress, {phase, asset, loadedBytes, totalBytes});
+          safeReportProgress(onLoadProgress, {
+            phase,
+            asset,
+            loadedBytes,
+            totalBytes,
+            fromCache: cachedFlag,
+          });
         }
       }
     } finally {
@@ -94,7 +101,13 @@ export async function readResponseBytesWithProgress(
       } catch {}
     }
     if (chunks.length === 0) {
-      safeReportProgress(onLoadProgress, {phase, asset, loadedBytes: 0, totalBytes: totalBytes ?? 0});
+      safeReportProgress(onLoadProgress, {
+        phase,
+        asset,
+        loadedBytes: 0,
+        totalBytes: totalBytes ?? 0,
+        fromCache: cachedFlag,
+      });
       return new ArrayBuffer(0);
     }
     if (chunks.length === 1 && chunks[0].byteOffset === 0 && chunks[0].byteLength === chunks[0].buffer.byteLength) {
@@ -115,13 +128,14 @@ export async function readResponseBytesWithProgress(
     asset,
     loadedBytes: buffer.byteLength,
     totalBytes: totalBytes ?? buffer.byteLength,
+    fromCache: cachedFlag,
   });
   return buffer;
 }
 
 function wrapResponseForStreamingProgress(
   response,
-  {phase = "download", asset = "", onLoadProgress = null} = {},
+  {phase = "download", asset = "", fromCache = false, onLoadProgress = null} = {},
 ) {
   if (
     typeof onLoadProgress !== "function" ||
@@ -132,6 +146,7 @@ function wrapResponseForStreamingProgress(
   ) {
     return response;
   }
+  const cachedFlag = Boolean(fromCache);
   const totalBytes = parseContentLength(response);
   const reader = response.body.getReader();
   let loadedBytes = 0;
@@ -146,6 +161,7 @@ function wrapResponseForStreamingProgress(
               asset,
               loadedBytes: 0,
               totalBytes: totalBytes ?? 0,
+              fromCache: cachedFlag,
             });
           }
           controller.close();
@@ -153,7 +169,13 @@ function wrapResponseForStreamingProgress(
         }
         if (value && value.byteLength > 0) {
           loadedBytes += value.byteLength;
-          safeReportProgress(onLoadProgress, {phase, asset, loadedBytes, totalBytes});
+          safeReportProgress(onLoadProgress, {
+            phase,
+            asset,
+            loadedBytes,
+            totalBytes,
+            fromCache: cachedFlag,
+          });
           controller.enqueue(value);
           return;
         }
@@ -221,7 +243,7 @@ export function createAssetLoader(options = {}) {
 
     if (cached) {
       if (assetCacheVersion !== null) {
-        return {response: cached, cacheWritePromise: Promise.resolve()};
+        return {response: cached, cacheWritePromise: Promise.resolve(), fromCache: true};
       }
       let cachedEtag = null;
       try {
@@ -230,22 +252,23 @@ export function createAssetLoader(options = {}) {
         cachedEtag = null;
       }
       if (!cachedEtag) {
-        return {response: cached, cacheWritePromise: Promise.resolve()};
+        return {response: cached, cacheWritePromise: Promise.resolve(), fromCache: true};
       }
       try {
         const revalidated = await fetchImpl(url, {headers: {"If-None-Match": cachedEtag}});
         if (revalidated.status === 304) {
-          return {response: cached, cacheWritePromise: Promise.resolve()};
+          return {response: cached, cacheWritePromise: Promise.resolve(), fromCache: true};
         }
         if (revalidated.ok) {
           return {
             response: revalidated,
             cacheWritePromise: startCacheWrite(cache, url, revalidated),
+            fromCache: false,
           };
         }
-        return {response: revalidated, cacheWritePromise: Promise.resolve()};
+        return {response: revalidated, cacheWritePromise: Promise.resolve(), fromCache: false};
       } catch {
-        return {response: cached, cacheWritePromise: Promise.resolve()};
+        return {response: cached, cacheWritePromise: Promise.resolve(), fromCache: true};
       }
     }
 
@@ -253,6 +276,7 @@ export function createAssetLoader(options = {}) {
     return {
       response,
       cacheWritePromise: startCacheWrite(cache, url, response),
+      fromCache: false,
     };
   }
 
@@ -262,13 +286,18 @@ export function createAssetLoader(options = {}) {
   }
 
   async function fetchArrayBuffer(url, {phase = "download", asset = "", errorPrefix = "WOLF_ASSET"} = {}) {
-    const {response, cacheWritePromise} = await fetchCachedEntry(url);
+    const {response, cacheWritePromise, fromCache} = await fetchCachedEntry(url);
     if (!response.ok) {
       await cacheWritePromise;
       throw new Error(`${errorPrefix}_HTTP_${response.status}`);
     }
     try {
-      return await readResponseBytesWithProgress(response, {phase, asset: asset || url, onLoadProgress});
+      return await readResponseBytesWithProgress(response, {
+        phase,
+        asset: asset || url,
+        fromCache,
+        onLoadProgress,
+      });
     } finally {
       await cacheWritePromise;
     }
@@ -287,7 +316,7 @@ export function createAssetLoader(options = {}) {
     {mode, imports = {}, phase = "wasm", asset = "", errorPrefix = "WOLF_WASM"} = {},
   ) {
     const assetName = asset || url;
-    const {response, cacheWritePromise} = await fetchCachedEntry(url);
+    const {response, cacheWritePromise, fromCache} = await fetchCachedEntry(url);
     if (!response.ok) {
       await cacheWritePromise;
       throw new Error(`${errorPrefix}_HTTP_${response.status}`);
@@ -305,6 +334,7 @@ export function createAssetLoader(options = {}) {
         const streamingResponse = wrapResponseForStreamingProgress(response, {
           phase,
           asset: assetName,
+          fromCache,
           onLoadProgress,
         });
         try {
@@ -324,6 +354,7 @@ export function createAssetLoader(options = {}) {
           const bytes = await readResponseBytesWithProgress(fallbackResp, {
             phase,
             asset: assetName,
+            fromCache: Boolean(fallbackClone && fromCache),
             onLoadProgress,
           });
           if (mode === "instantiate") {
@@ -343,6 +374,7 @@ export function createAssetLoader(options = {}) {
       const bytes = await readResponseBytesWithProgress(response, {
         phase,
         asset: assetName,
+        fromCache,
         onLoadProgress,
       });
       if (mode === "instantiate") {

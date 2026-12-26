@@ -322,6 +322,10 @@ export function sanitizeDiagnosticReport(raw) {
     video: {
       activeStreams: toNonNegInt(video.activeStreams, 4096),
       residentBytes: toNonNegInt(video.residentBytes),
+      peakResidentBytes: Math.max(
+        toNonNegInt(video.residentBytes),
+        toNonNegInt(video.peakResidentBytes),
+      ),
     },
     compat: {
       cosmetic: toNonNegInt(compatRaw.cosmetic),

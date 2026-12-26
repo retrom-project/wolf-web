@@ -32,10 +32,11 @@ pub use input_script::{
     parse_input_script,
 };
 pub use inspect::{
-    CorpusReport, DatabaseSummary, GameReport, MediaInventory, ParseFailure,
-    format_corpus_report_human, format_game_report_human, inspect_corpus,
-    inspect_corpus_with_dxa_keys, inspect_corpus_with_options, inspect_game,
-    inspect_game_with_dxa_keys,
+    CorpusReport, DatabaseSummary, GameFingerprint, GameReport, GenerationBucket,
+    HEAVY_OGV_THRESHOLD_BYTES, MediaInventory, MediaSummary, ParseFailure,
+    classify_generation_bucket, compute_game_fingerprint, format_corpus_report_human,
+    format_game_report_human, inspect_corpus, inspect_corpus_with_dxa_keys,
+    inspect_corpus_with_options, inspect_game, inspect_game_with_dxa_keys,
 };
 pub use mount::{
     IoStats, MountedGame, discover_corpus_targets, is_game_directory, mount_game,

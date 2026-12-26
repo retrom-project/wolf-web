@@ -12,6 +12,13 @@ use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
 use crate::mount::{discover_corpus_targets, mount_game_with_dxa_keys};
 
+mod fingerprint;
+
+pub use fingerprint::{
+    GameFingerprint, GenerationBucket, HEAVY_OGV_THRESHOLD_BYTES, MediaSummary,
+    classify_generation_bucket, compute_game_fingerprint,
+};
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaInventory {
     pub images: BTreeMap<String, usize>,
@@ -148,6 +155,8 @@ pub struct GameReport {
     pub map_versions: BTreeMap<u32, usize>,
     pub stats: CorpusStats,
     pub media: MediaInventory,
+    #[serde(default)]
+    pub fingerprint: GameFingerprint,
     pub failures: Vec<ParseFailure>,
 }
 
@@ -552,6 +561,7 @@ pub fn inspect_game_with_dxa_keys(
     let mounted = mount_game_with_dxa_keys(path, dxa_keys)?;
     let vfs = &mounted.vfs;
     let vfs_version = vfs.detect_wolf_version();
+    let vfs_entries = vfs.entries();
     let media = MediaInventory::from_vfs(vfs);
 
     let mut stats = CorpusStats::new();
@@ -587,6 +597,14 @@ pub fn inspect_game_with_dxa_keys(
             "unsupported legacy format: WOLF RPG Editor alpha/pre-2.0 layout detected (unparseable root Game.dat / BasicData/SysDataBaseBasic.dat without BasicData/Game.dat)",
             &head,
         ));
+        let fingerprint = compute_game_fingerprint(
+            &vfs_version,
+            &vfs_entries,
+            false,
+            false,
+            None,
+            options.encoding,
+        );
         return Ok(GameReport {
             label: mounted.label,
             vfs_version,
@@ -615,6 +633,7 @@ pub fn inspect_game_with_dxa_keys(
             map_versions: BTreeMap::new(),
             stats,
             media,
+            fingerprint,
             failures,
         });
     }
@@ -646,6 +665,14 @@ pub fn inspect_game_with_dxa_keys(
     );
     let (maps_total, maps_parsed) = inspect_maps(vfs, &parse_opts, &mut stats, &mut failures);
     let map_versions = stats.map_versions.clone();
+    let fingerprint = compute_game_fingerprint(
+        &vfs_version,
+        &vfs_entries,
+        game_dat.game_string_count.is_some(),
+        game_dat.game_is_utf8,
+        game_dat.native_version_word,
+        game_dat.effective_encoding,
+    );
 
     Ok(GameReport {
         label: mounted.label,
@@ -675,6 +702,7 @@ pub fn inspect_game_with_dxa_keys(
         map_versions,
         stats,
         media,
+        fingerprint,
         failures,
     })
 }
@@ -754,6 +782,7 @@ pub fn inspect_corpus_with_options(
                     map_versions: BTreeMap::new(),
                     stats: CorpusStats::new(),
                     media: MediaInventory::default(),
+                    fingerprint: GameFingerprint::default(),
                     failures: vec![ParseFailure {
                         path: "<mount>".into(),
                         error: err,
@@ -843,6 +872,17 @@ pub fn format_game_report_human(r: &GameReport) -> String {
         r.stats.map_command_count,
     );
     let _ = writeln!(out, "  Media: {}", r.media.compact_summary());
+    let _ = writeln!(
+        out,
+        "  Fingerprint: {} heavy_media={} (ogv={} max={}B midi={} wolfx_fonts={} sav={})",
+        r.fingerprint.generation_bucket,
+        r.fingerprint.has_heavy_media,
+        r.fingerprint.media_summary.ogv_count,
+        r.fingerprint.media_summary.max_ogv_bytes,
+        r.fingerprint.media_summary.has_midi,
+        r.fingerprint.media_summary.wolfx_font_count,
+        r.fingerprint.media_summary.prebundled_native_sav_count,
+    );
     if !r.failures.is_empty() {
         let _ = writeln!(out, "  Failures ({}):", r.failures.len());
         for f in r.failures.iter().take(20) {

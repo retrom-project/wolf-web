@@ -7,6 +7,7 @@ mod fonts;
 mod input;
 mod lifecycle;
 mod scene_render;
+mod telemetry;
 mod text_raster;
 mod video;
 #[cfg(test)]
@@ -30,6 +31,10 @@ use wolf_render::software::SoftwareTexture;
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
 pub use assets::VfsAssetStore;
+pub use telemetry::{
+    BakedFilterCacheTelemetry, CompatTelemetry, GameMetadataTelemetry, RuntimeTelemetrySnapshot,
+    SanitizedDiagnosticEntry, TextureAtlasTelemetry, TextureCacheTelemetry,
+};
 pub use video::{MAX_VIDEO_CHUNK_BYTES, OGV_STREAMING_THRESHOLD_BYTES};
 
 use crate::error::WebHostError;
@@ -213,6 +218,10 @@ pub struct WebHostBridge {
     pending_haptic_commands: VecDeque<HapticCommand>,
     pending_stuck_reports: VecDeque<wolf_core::stuck::StuckReport>,
     diagnostics: VecDeque<Diagnostic>,
+    /// Binary layout/version metadata detected during the most recent `mount_sources` call.
+    mount_version: Option<WolfVersionInfo>,
+    /// Cumulative count of completed GPU device-lost recoveries / backend fallbacks.
+    device_recovery_count: u32,
     /// Optional host wall clock `(unix_utc_secs, local_tz_offset_secs)` forwarded into `WolfEngine`.
     wall_clock: Option<(i64, i32)>,
 }
@@ -304,6 +313,8 @@ impl WebHostBridge {
             pending_haptic_commands: VecDeque::new(),
             pending_stuck_reports: VecDeque::new(),
             diagnostics: VecDeque::new(),
+            mount_version: None,
+            device_recovery_count: 0,
             wall_clock: None,
         })
     }

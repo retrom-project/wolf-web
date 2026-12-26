@@ -11,6 +11,7 @@ export const AUDIO_CTRL_RESET_GEN = 2;
 export const AUDIO_CTRL_ACK_GEN = 3;
 export const AUDIO_CTRL_RESET_BASE = 4;
 export const AUDIO_CTRL_ACTIVE = 5;
+export const AUDIO_CTRL_UNDERRUNS = 6;
 export const AUDIO_CTRL_CONSUMED_GEN = 7;
 export const AUDIO_CHUNK_FRAMES = 1024;
 export const AUDIO_TARGET_FRAMES = 4096;
@@ -149,6 +150,25 @@ export function createAudioRingPump({emitDiagnostic, now = () => performance.now
     }
   }
 
+  function getRingStats() {
+    const capacityFrames = AUDIO_RING_FRAMES - 1;
+    if (!audioCtrl) {
+      return {fillFrames: 0, capacityFrames, fillRatio: 0, underrunCount: 0};
+    }
+    const w = Atomics.load(audioCtrl, AUDIO_CTRL_WRITE_POS);
+    const consumedGen = Atomics.load(audioCtrl, AUDIO_CTRL_CONSUMED_GEN);
+    const r =
+      consumedGen === audioAckGen ? Atomics.load(audioCtrl, AUDIO_CTRL_READ_POS) : audioResetBase;
+    const underrunCount = Math.max(0, Atomics.load(audioCtrl, AUDIO_CTRL_UNDERRUNS) | 0);
+    if (w < 0 || w >= AUDIO_RING_FRAMES || r < 0 || r >= AUDIO_RING_FRAMES) {
+      return {fillFrames: 0, capacityFrames, fillRatio: 0, underrunCount};
+    }
+    const fillFrames = w >= r ? w - r : AUDIO_RING_FRAMES - r + w;
+    const fillRatio =
+      capacityFrames > 0 ? Math.max(0, Math.min(1, fillFrames / capacityFrames)) : 0;
+    return {fillFrames, capacityFrames, fillRatio, underrunCount};
+  }
+
   function getState() {
     return {audioAckGen, audioResetBase, audioErrorCount, audioBackoffUntilMs};
   }
@@ -159,6 +179,7 @@ export function createAudioRingPump({emitDiagnostic, now = () => performance.now
     resetErrorBackoff,
     syncAudioResetGen,
     pumpAudioRing,
+    getRingStats,
     close,
     getState,
   };

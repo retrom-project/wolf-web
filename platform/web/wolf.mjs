@@ -5,6 +5,16 @@ import {createDialogController} from "./dialogs.mjs";
 import {createAssetLoader, toTransferableBuffer} from "./host/asset-loader.mjs";
 import {createAudioUnlocker, openAudio} from "./host/audio-host.mjs";
 import {
+  DIAGNOSTIC_REPORT_SCHEMA_VERSION,
+  probeBrowserCapabilities,
+  sanitizeDiagnosticReport,
+} from "./host/diagnostic-report.mjs";
+import {
+  createDiagnosticsHud,
+  matchesHudShortcut,
+  parseHudShortcut,
+} from "./host/diagnostics-hud.mjs";
+import {
   applyGamepadHaptics,
   mapStandardGamepad,
   mapStandardGamepadSources,
@@ -22,16 +32,22 @@ import {createVirtualKeyOverlay} from "./host/virtual-keys.mjs";
 
 export const abi = "wolf-host-v1";
 export {
+  DIAGNOSTIC_REPORT_SCHEMA_VERSION,
   applyGamepadHaptics,
   createAudioUnlocker,
   createCanvasCursorController,
+  createDiagnosticsHud,
   createPointerMoveCoalescer,
   createVirtualKeyOverlay,
   mapClientPointToLogical,
   mapStandardGamepad,
   mapStandardGamepadSources,
+  matchesHudShortcut,
   mergeConnectedGamepads,
   mergeConnectedGamepadsSources,
+  parseHudShortcut,
+  probeBrowserCapabilities,
+  sanitizeDiagnosticReport,
 };
 
 const SAB_HEADER_BYTES = 16;
@@ -232,6 +248,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
   let ogvWorkerPromise = null;
   let activeOgvCount = 0;
   let lastSyncedVmTimeMs = -1;
+  let ogvLedgerStats = null;
 
   const pumpOgvAudio = entry => {
     if (
@@ -299,13 +316,32 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
   const handleOgvWorkerMessage = event => {
     const msg = event.data;
     if (closed || !msg || typeof msg !== "object") return;
+    if (
+      msg.ogvStats &&
+      typeof msg.ogvStats === "object" &&
+      Number.isFinite(msg.ogvStats.residentBytes)
+    ) {
+      ogvLedgerStats = {
+        activeStreams: Math.max(0, Math.trunc(Number(msg.ogvStats.activeStreams) || 0)),
+        residentBytes: Math.max(0, Math.trunc(msg.ogvStats.residentBytes)),
+      };
+    }
+    if (msg.type === "closed") {
+      return;
+    }
     if (msg.type === "frame") {
       const entry = entries.get(msg.pictureId | 0);
       if (!entry || entry.closed || entry.kind !== "ogv") return;
+      if (Number.isFinite(msg.residentBytes)) {
+        entry.residentBytes = Math.max(0, Math.trunc(msg.residentBytes));
+      }
       onFrame(entry.pictureId, msg.width >>> 0, msg.height >>> 0, msg.buffer);
     } else if (msg.type === "opened") {
       const entry = entries.get(msg.pictureId | 0);
       if (!entry || entry.closed || entry.kind !== "ogv") return;
+      if (Number.isFinite(msg.residentBytes)) {
+        entry.residentBytes = Math.max(0, Math.trunc(msg.residentBytes));
+      }
       entry.hasAudio = Boolean(msg.hasAudio);
       entry.audioSampleRate = msg.audioSampleRate >>> 0;
       entry.audioGeneration = msg.generation | 0;
@@ -655,6 +691,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
           audioInFlight: 0,
           audioEnded: false,
           audioNeedsSync: false,
+          residentBytes: transferable.byteLength >>> 0,
           pcmStream: null,
           closed: false,
         };
@@ -1049,8 +1086,32 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
         ogvWorker.postMessage({type: "vm-clock", vmTimeMs});
       } catch {}
     },
+    getVideoStats() {
+      let htmlStreams = 0;
+      let ogvStreams = 0;
+      let fallbackResidentBytes = 0;
+      for (const entry of entries.values()) {
+        if (entry.closed) continue;
+        if (entry.kind === "ogv") {
+          ogvStreams += 1;
+        } else {
+          htmlStreams += 1;
+        }
+        if (Number.isFinite(entry.residentBytes) && entry.residentBytes > 0) {
+          fallbackResidentBytes += Math.trunc(entry.residentBytes);
+        }
+      }
+      if (ogvLedgerStats) {
+        return {
+          activeStreams: htmlStreams + Math.max(ogvStreams, ogvLedgerStats.activeStreams),
+          residentBytes: ogvLedgerStats.residentBytes,
+        };
+      }
+      return {activeStreams: htmlStreams + ogvStreams, residentBytes: fallbackResidentBytes};
+    },
     closeAll() {
       closed = true;
+      ogvLedgerStats = null;
       for (const id of [...entries.keys()]) {
         closeOne(id);
       }
@@ -1099,6 +1160,7 @@ export async function create(config) {
   let disposeInput = null;
   let virtualKeys = null;
   let dialogs = null;
+  let diagnosticsHud = null;
   let cursorController = createCanvasCursorController(canvas);
   const emitDiagnosticEvent = diag => {
     const code = String(diag?.code || "DIAGNOSTIC");
@@ -1201,6 +1263,7 @@ export async function create(config) {
       stopped = true;
       applyGamepadHaptics(canvas.ownerDocument?.defaultView || globalThis, ["Stop"], config.onDiagnostic);
       cursorController.restore();
+      diagnosticsHud?.dispose();
       viewportManager.dispose();
       dialogs?.close();
       videoController?.closeAll();
@@ -1243,6 +1306,33 @@ export async function create(config) {
     dialogs = createDialogController(canvas, (dialogId, text) => {
       cursorController.setModalOpen(false);
       notify("text-input-answer", {dialogId, text});
+    });
+
+    const exportDiagnosticReport = async () => {
+      if (stopped) throw new Error("WOLF_STOPPED");
+      const workerSnap = await command("export-diagnostic-report");
+      const video = videoController?.getVideoStats?.() || {activeStreams: 0, residentBytes: 0};
+      const capabilities = probeBrowserCapabilities(canvas.ownerDocument?.defaultView || globalThis);
+      return sanitizeDiagnosticReport({
+        ...workerSnap,
+        video,
+        capabilities,
+        generatedAt: new Date().toISOString(),
+      });
+    };
+
+    let hudUserToggledBeforeReady = false;
+    diagnosticsHud = createDiagnosticsHud(canvas, {
+      shortcut: config.debugHudShortcut ?? null,
+      isDialogOpen: () => Boolean(dialogs?.isOpen()),
+      exportReport: exportDiagnosticReport,
+      onVisibilityChange: visible => {
+        if (readyState && !stopped) {
+          notify("set-debug-hud", {visible});
+        } else if (!readyState) {
+          hudUserToggledBeforeReady = true;
+        }
+      },
     });
 
     const ready = new Promise((resolve, reject) => {
@@ -1476,6 +1566,12 @@ export async function create(config) {
           })();
         } else if (message.type === "soundfont-loaded") {
           soundfontLoaded = true;
+        } else if (message.type === "telemetry") {
+          const video = videoController?.getVideoStats?.() || {
+            activeStreams: 0,
+            residentBytes: 0,
+          };
+          diagnosticsHud?.update({...message.snapshot, video});
         } else if (message.type === "diagnostic") {
           emitDiagnosticEvent(message);
         } else if (message.type === "stuck") {
@@ -1616,6 +1712,7 @@ export async function create(config) {
         audioPort: audio.port,
         sabTimeoutMs: config.sabTimeoutMs,
         sabWaitSliceMs: config.sabWaitSliceMs,
+        debugHud: Boolean(config.debugHud),
         ...(initialGamepad ? {initialGamepad} : {}),
       },
       transfer,
@@ -1623,6 +1720,14 @@ export async function create(config) {
 
     await ready;
     readyState = true;
+    const workerHudInitial = Boolean(config.debugHud);
+    if (!stopped && !exitOnStart) {
+      if (workerHudInitial && !hudUserToggledBeforeReady) {
+        diagnosticsHud?.setVisible(true, {notify: false});
+      } else if (Boolean(diagnosticsHud?.isVisible()) !== workerHudInitial) {
+        notify("set-debug-hud", {visible: Boolean(diagnosticsHud?.isVisible())});
+      }
+    }
     if (exitOnStart) {
       exited = true;
       audio?.setActive(false);
@@ -1694,6 +1799,11 @@ export async function create(config) {
       exitFullscreen: () => viewportManager.exitFullscreen(),
       toggleFullscreen: () => viewportManager.toggleFullscreen(),
       isFullscreen: () => viewportManager.isFullscreen(),
+      setDebugHudVisible: visible => {
+        if (!stopped) diagnosticsHud?.setVisible(Boolean(visible));
+      },
+      isDebugHudVisible: () => Boolean(diagnosticsHud?.isVisible()),
+      exportDiagnosticReport,
       close,
     };
   } catch (error) {

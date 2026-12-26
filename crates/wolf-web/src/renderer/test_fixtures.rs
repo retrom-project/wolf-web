@@ -8,7 +8,8 @@ use wolf_core::host::Diagnostic;
 use wolf_core::render_scene::{DynamicRgbaImage, RenderScene, TextureRef};
 use wolf_render::software::SoftwareSurface;
 use wolf_render::wgpu_backend::{
-    DEFAULT_MAX_TEXTURE_CACHE_BYTES, GpuDeviceHealth, TextureCacheStats,
+    BakedFilterCacheStats, DEFAULT_MAX_TEXTURE_CACHE_BYTES, GpuDeviceHealth, TextureAtlasStats,
+    TextureCacheStats,
 };
 
 use super::recovery::{
@@ -157,6 +158,14 @@ impl SimulatedGpuTarget {
             hits: 0,
             evictions: 0,
         }
+    }
+
+    pub fn atlas_stats(&self) -> TextureAtlasStats {
+        TextureAtlasStats::default()
+    }
+
+    pub fn baked_filter_telemetry(&self) -> (usize, BakedFilterCacheStats) {
+        (0, BakedFilterCacheStats::default())
     }
 
     pub fn upload_rgba_texture(

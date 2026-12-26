@@ -180,6 +180,7 @@ impl WebHostBridge {
         }
 
         let version = vfs.detect_wolf_version();
+        self.mount_version = Some(version.clone());
         self.assets.set_vfs(vfs);
         self.engine = None;
         self.render_scale = 1;

@@ -11,7 +11,8 @@ use wasm_bindgen::JsCast;
 use wolf_core::host::Diagnostic;
 use wolf_core::render_scene::{DynamicRgbaImage, RenderScene, TextureRef};
 use wolf_render::wgpu_backend::{
-    DEFAULT_MAX_TEXTURE_CACHE_BYTES, GpuDeviceHealth, TextureCacheStats, WgpuCompositor,
+    BakedFilterCacheStats, DEFAULT_MAX_TEXTURE_CACHE_BYTES, GpuDeviceHealth, TextureAtlasStats,
+    TextureCacheStats, WgpuCompositor,
 };
 
 use super::recovery::{
@@ -492,6 +493,25 @@ impl WgpuCanvasTarget {
                 evictions: 0,
             }
         }
+    }
+
+    pub(super) fn atlas_stats(&self) -> TextureAtlasStats {
+        self.active
+            .as_ref()
+            .map_or_else(TextureAtlasStats::default, |active| {
+                active.compositor.atlas_stats()
+            })
+    }
+
+    pub(super) fn baked_filter_telemetry(&self) -> (usize, BakedFilterCacheStats) {
+        self.active
+            .as_ref()
+            .map_or((0, BakedFilterCacheStats::default()), |active| {
+                (
+                    active.compositor.baked_filter_bytes(),
+                    active.compositor.baked_filter_stats(),
+                )
+            })
     }
 
     pub(super) fn pin_scene_textures(&mut self, scene: &RenderScene) {

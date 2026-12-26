@@ -512,6 +512,9 @@ impl WebHostBridge {
     fn poll_renderer_recovery(&mut self) -> bool {
         let mut gpu_diags = Vec::new();
         let rehydrated = self.renderer.poll_recovery(&mut gpu_diags);
+        if rehydrated {
+            self.device_recovery_count = self.device_recovery_count.saturating_add(1);
+        }
         for diag in gpu_diags {
             push_diagnostic_dedup_deque(&mut self.diagnostics, diag, MAX_RETAINED_DIAGNOSTICS);
         }

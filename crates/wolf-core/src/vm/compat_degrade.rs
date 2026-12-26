@@ -19,16 +19,96 @@ use crate::picture::PictureError;
 use crate::save::SaveError;
 use crate::scene::SceneError;
 use crate::world::WorldError;
+use serde::{Deserialize, Serialize};
 
 /// Progression risk tier assigned to a Compat-mode VM degradation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum CompatDegradeRisk {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompatDegradeRisk {
     /// Visual, audio, or optional external extension degradation unlikely to affect game logic.
     Cosmetic,
     /// Missing image/audio/media asset reference.
     AssetMissing,
     /// Control-flow, variable/DB, scene/transfer, or save degradation that may trigger soft-locks.
     LogicHazard,
+}
+
+impl CompatDegradeRisk {
+    /// Canonical lowercase identifier for diagnostics & telemetry export.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cosmetic => "cosmetic",
+            Self::AssetMissing => "assetMissing",
+            Self::LogicHazard => "logicHazard",
+        }
+    }
+}
+
+/// Cumulative counts of Compat-mode degradations partitioned by [`CompatDegradeRisk`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatDegradeCounts {
+    pub cosmetic: u64,
+    pub asset_missing: u64,
+    pub logic_hazard: u64,
+}
+
+impl CompatDegradeCounts {
+    /// Increments the counter matching `risk` by `delta`.
+    #[inline]
+    pub fn record_n(&mut self, risk: CompatDegradeRisk, delta: u64) {
+        match risk {
+            CompatDegradeRisk::Cosmetic => self.cosmetic = self.cosmetic.saturating_add(delta),
+            CompatDegradeRisk::AssetMissing => {
+                self.asset_missing = self.asset_missing.saturating_add(delta);
+            }
+            CompatDegradeRisk::LogicHazard => {
+                self.logic_hazard = self.logic_hazard.saturating_add(delta);
+            }
+        }
+    }
+
+    /// Increments the counter matching `risk` by `1`.
+    #[inline]
+    pub fn record(&mut self, risk: CompatDegradeRisk) {
+        self.record_n(risk, 1);
+    }
+}
+
+/// Classifies any structured runtime/host diagnostic code into a [`CompatDegradeRisk`] tier.
+pub fn classify_diagnostic_risk(code: &str) -> CompatDegradeRisk {
+    match code {
+        "INVALID_PICTURE_ARGS"
+        | "UNSUPPORTED_PICTURE_COMMAND"
+        | "PICTURE_LIMIT_EXCEEDED"
+        | "PICTURE_OVERFLOW"
+        | "INVALID_PICTURE_STATE"
+        | "UNSUPPORTED_AUDIO_COMMAND"
+        | "INVALID_140_ARGS"
+        | "AUDIO_LIMIT_EXCEEDED"
+        | "AUDIO_COMPAT_DEGRADED"
+        | "RICH_TEXT_COMPAT_DEGRADED"
+        | "UNSUPPORTED_VIDEO_CODEC"
+        | "VIDEO_DECODE_ERROR"
+        | "WOLF_GPU_DEVICE_LOST"
+        | "WOLF_GPU_DEVICE_RECOVERED"
+        | "WOLF_GPU_BACKEND_FALLBACK"
+        | "WOLF_GPU_UNCAPTURED_ERROR"
+        | "WOLF_AUDIO_RENDER_ERROR"
+        | "WOLF_SOUNDFONT_LOAD_ERROR"
+        | "WOLF_HAPTIC_ERROR"
+        | "WOLF_ASSET_CACHE_DEGRADED"
+        | "WOLF_RENDERER_PROBE_FALLBACK"
+        | "NATIVE_SAV_CDB_OVERLAY_FALLBACK"
+        | "NATIVE_SAV_TILE_FLAGS_LENGTH_MISMATCH"
+        | "NATIVE_SAV_TILE_BUFFER_LENGTH_MISMATCH"
+        | "NATIVE_SAV_INVALID_PICTURE_SPEC"
+        | "NATIVE_SAV_TEXT_PICTURE_LAYOUT_FAILED"
+        | "NATIVE_SAV_UNSUPPORTED_PICTURE_TYPE" => CompatDegradeRisk::Cosmetic,
+        "WOLF_VIDEO_NOT_FOUND" => CompatDegradeRisk::AssetMissing,
+        other => classify_fault_risk(other),
+    }
 }
 
 /// Classified Compat-mode opcode degradation entry.

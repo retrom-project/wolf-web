@@ -128,6 +128,7 @@ impl Vm {
                 let Some(deg) = classify_compat_opcode_error(cmd.opcode, &err) else {
                     return Err(err);
                 };
+                self.compat_counts.record(deg.risk);
                 if deg.risk == CompatDegradeRisk::LogicHazard {
                     self.record_stuck_event(
                         "compat_logic_hazard",
@@ -676,7 +677,9 @@ impl Vm {
                 })
             }
             ExecutionMode::Compat => {
-                if classify_fault_risk(code) == CompatDegradeRisk::LogicHazard
+                let risk = classify_fault_risk(code);
+                self.compat_counts.record(risk);
+                if risk == CompatDegradeRisk::LogicHazard
                     && let Some(top) = self.fibers[fiber_idx].stack.last()
                 {
                     let prog_id = top.program.clone();

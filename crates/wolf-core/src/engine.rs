@@ -296,6 +296,32 @@ impl WolfEngine {
         self.vm.wait_trace_snapshot()
     }
 
+    /// Returns cumulative Compat-mode degradation counts grouped by risk tier.
+    #[inline]
+    pub const fn compat_degrade_counts(&self) -> crate::vm::CompatDegradeCounts {
+        self.vm.compat_degrade_counts()
+    }
+
+    /// Returns a privacy-safe live summary of the engine's [`StuckDetector`] and fiber wait stack.
+    pub fn stuck_detector_summary(&self) -> crate::stuck::StuckDetectorSummary {
+        self.stuck_detector.summary(self.vm.fibers())
+    }
+
+    /// Returns the effective text encoding inferred for this booted game project.
+    pub fn inferred_encoding(&self) -> wolf_data::TextEncoding {
+        if self.game_config.is_utf8 {
+            wolf_data::TextEncoding::Utf8
+        } else if self.parse_opts.encoding != wolf_data::TextEncoding::Auto {
+            self.parse_opts.encoding
+        } else if let Some(hint) = self.parse_opts.cjk_hint {
+            hint
+        } else if self.game_config.title.encoding != wolf_data::TextEncoding::Auto {
+            self.game_config.title.encoding
+        } else {
+            wolf_data::TextEncoding::Cp932
+        }
+    }
+
     /// Re-measures all active and queued `op=150` `DynamicText` pictures against the current
     /// `text_metrics` provider (e.g. after a late/lazy fallback font is registered), preserving
     /// progressive reveal state and bumping picture revisions so stale narrow `.notdef` canvas

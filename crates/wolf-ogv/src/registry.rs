@@ -147,6 +147,18 @@ impl Registry {
             .saturating_add(self.active_players_resident_bytes)
     }
 
+    pub fn active_players(&self) -> usize {
+        self.players.len()
+    }
+
+    pub fn resident_bytes_u32(&self) -> u32 {
+        u32::try_from(self.total_memory_bytes()).unwrap_or(u32::MAX)
+    }
+
+    pub fn active_players_u32(&self) -> u32 {
+        u32::try_from(self.active_players()).unwrap_or(u32::MAX)
+    }
+
     fn available_headroom(&self) -> usize {
         self.memory_limit_bytes
             .saturating_sub(self.total_memory_bytes())

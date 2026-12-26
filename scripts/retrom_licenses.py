@@ -8,9 +8,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-FONT_COMMIT = "a85815a42757630ce188fdad368c2dfc444d4773"
-FONT_SHA256 = "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da"
-FONT_LICENSE_SHA256 = "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9"
+FONT_COMMIT = "f8d157532fbfaeda587e826d4cd5b21a49186f7c"
+FONT_SHA256 = "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b"
+FONT_LICENSE_SHA256 = "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
 
 SOUNDFONT_COMMIT = "90c33ef9d87b3f5ff92efd3b07d89eb455fb1fef"
 SOUNDFONT_SHA256 = "c5378b62028c920cb11e4803327983fee2f2cdff5dc89c708e39da417e51c854"
@@ -88,8 +88,8 @@ def write_notices(output: Path, packages: list[dict]) -> None:
         "# Third-Party Notices (`wolf-web`)\n",
         "`wolf-web` itself is licensed under the Mozilla Public License 2.0 (see `LICENSE` and `wolf-source.tar.gz`).\n",
         "## Bundled fallback font (`font.ttf`)\n",
-        "- Asset: `NotoSansSC[wght].ttf` (`font.ttf`)\n"
-        f"- Source: `https://raw.githubusercontent.com/google/fonts/{FONT_COMMIT}/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf`\n"
+        "- Asset: `NotoSansCJKsc-Regular.otf` (`font.ttf`)\n"
+        f"- Source: `https://raw.githubusercontent.com/notofonts/noto-cjk/{FONT_COMMIT}/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf`\n"
         f"- SHA-256: `{FONT_SHA256}`\n"
         f"- License: SIL Open Font License 1.1 (see `FONT-OFL.txt`, SHA-256 `{FONT_LICENSE_SHA256}`)\n",
         "## Bundled General MIDI SoundFont (`soundfont.sf2`, lazy-loaded on MIDI playback)\n",

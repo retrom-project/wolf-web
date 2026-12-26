@@ -157,7 +157,238 @@ fn build_sc_test_ttf(
     }
 
     tables.sort_by_key(|(tag, _)| *tag);
-    serialize_sfnt_tables(&tables)
+    serialize_sfnt_tables(*b"\x00\x01\x00\x00", &tables)
+}
+
+fn cff_encode_int(val: i32) -> Vec<u8> {
+    if (-107..=107).contains(&val) {
+        vec![(val + 139) as u8]
+    } else if (108..=1131).contains(&val) {
+        let v = val - 108;
+        vec![(v / 256 + 247) as u8, (v % 256) as u8]
+    } else if (-1131..=-108).contains(&val) {
+        let v = -val - 108;
+        vec![(v / 256 + 251) as u8, (v % 256) as u8]
+    } else {
+        let mut out = vec![29u8];
+        out.extend_from_slice(&val.to_be_bytes());
+        out
+    }
+}
+
+fn cff_encode_index(items: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(items.len() as u16).to_be_bytes());
+    if items.is_empty() {
+        return out;
+    }
+    let total_data: usize = items.iter().map(|it| it.len()).sum();
+    let off_size: u8 = if total_data < 255 { 1 } else { 4 };
+    out.push(off_size);
+    let mut off = 1u32;
+    let push_off = |buf: &mut Vec<u8>, v: u32| {
+        if off_size == 1 {
+            buf.push(v as u8);
+        } else {
+            buf.extend_from_slice(&v.to_be_bytes());
+        }
+    };
+    push_off(&mut out, off);
+    for item in items {
+        off += item.len() as u32;
+        push_off(&mut out, off);
+    }
+    for item in items {
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+fn build_minimal_cff_table(num_glyphs: u16, glyph_adv: u16) -> Vec<u8> {
+    // Type 2 CharString for a solid rectangle: 50 0 rmoveto (box_w) hlineto 700 vlineto (-box_w) hlineto endchar
+    let box_w = i32::from(glyph_adv).saturating_sub(100).max(200);
+    let mut rect_cs = Vec::new();
+    rect_cs.extend_from_slice(&cff_encode_int(50));
+    rect_cs.extend_from_slice(&cff_encode_int(0));
+    rect_cs.push(21); // rmoveto
+    rect_cs.extend_from_slice(&cff_encode_int(box_w));
+    rect_cs.push(6); // hlineto
+    rect_cs.extend_from_slice(&cff_encode_int(700));
+    rect_cs.push(7); // vlineto
+    rect_cs.extend_from_slice(&cff_encode_int(-box_w));
+    rect_cs.push(6); // hlineto
+    rect_cs.push(14); // endchar
+
+    let empty_cs: &[u8] = &[14]; // endchar only (.notdef and space)
+    let mut cs_items: Vec<&[u8]> = Vec::with_capacity(usize::from(num_glyphs));
+    cs_items.push(empty_cs); // gid 0 (.notdef)
+    cs_items.push(empty_cs); // gid 1 (space)
+    for _ in 2..num_glyphs {
+        cs_items.push(&rect_cs);
+    }
+    let charstrings_idx = cff_encode_index(&cs_items);
+    let name_idx = cff_encode_index(&[b"NotoSansCJKsc-Regular"]);
+    let string_idx = cff_encode_index(&[]);
+    let gsubr_idx = cff_encode_index(&[]);
+
+    // Private DICT: defaultWidthX (op 20) + nominalWidthX (op 21)
+    let mut private_dict = Vec::new();
+    private_dict.extend_from_slice(&cff_encode_int(i32::from(glyph_adv)));
+    private_dict.push(20);
+    private_dict.extend_from_slice(&cff_encode_int(i32::from(glyph_adv)));
+    private_dict.push(21);
+
+    // Build Top DICT with fixed-size 5-byte i32 offsets (op 29) so offsets stay exact.
+    let encode_top_dict = |cs_off: i32, priv_off: i32| -> Vec<u8> {
+        let mut d = Vec::new();
+        // charset = 0 (ISOAdobe, op 15)
+        d.push(139);
+        d.push(15);
+        // CharStrings offset (op 17)
+        d.push(29);
+        d.extend_from_slice(&cs_off.to_be_bytes());
+        d.push(17);
+        // Private (size, offset, op 18)
+        d.push(29);
+        d.extend_from_slice(&(private_dict.len() as i32).to_be_bytes());
+        d.push(29);
+        d.extend_from_slice(&priv_off.to_be_bytes());
+        d.push(18);
+        d
+    };
+
+    let header = [1u8, 0, 4, 1];
+    let dummy_top_idx = cff_encode_index(&[&encode_top_dict(0, 0)]);
+    let cs_offset =
+        (header.len() + name_idx.len() + dummy_top_idx.len() + string_idx.len() + gsubr_idx.len())
+            as i32;
+    let priv_offset = cs_offset + charstrings_idx.len() as i32;
+    let top_idx = cff_encode_index(&[&encode_top_dict(cs_offset, priv_offset)]);
+    assert_eq!(top_idx.len(), dummy_top_idx.len());
+
+    let mut cff = Vec::new();
+    cff.extend_from_slice(&header);
+    cff.extend_from_slice(&name_idx);
+    cff.extend_from_slice(&top_idx);
+    cff.extend_from_slice(&string_idx);
+    cff.extend_from_slice(&gsubr_idx);
+    cff.extend_from_slice(&charstrings_idx);
+    cff.extend_from_slice(&private_dict);
+    cff
+}
+
+/// Build a synthetic valid OpenType CFF (`OTTO`) font mirroring `NotoSansCJKsc-Regular.otf`:
+/// no `glyf`/`loca`, `maxp` v0.5, `CFF ` outlines, `cmap` Format 4 + Format 12 (SMP), `OS/2`, `name`.
+fn build_sc_test_cff_otf(
+    family: &str,
+    chars: &[char],
+    glyph_adv: u16,
+    os2_cp1: Option<u32>,
+) -> Vec<u8> {
+    let mut unique: Vec<char> = chars.iter().copied().filter(|&c| c != ' ').collect();
+    unique.sort_unstable();
+    unique.dedup();
+    let num_glyphs = (2 + unique.len()) as u16;
+
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[36..38].copy_from_slice(&0i16.to_be_bytes());
+    head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+    head[40..42].copy_from_slice(&(glyph_adv as i16).to_be_bytes());
+    head[42..44].copy_from_slice(&800i16.to_be_bytes());
+
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[10..12].copy_from_slice(&glyph_adv.to_be_bytes());
+    hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+    // CFF OpenType uses `maxp` version 0.5 (6 bytes).
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+
+    let mut hmtx = Vec::with_capacity(usize::from(num_glyphs) * 4);
+    hmtx.extend_from_slice(&600u16.to_be_bytes());
+    hmtx.extend_from_slice(&0i16.to_be_bytes());
+    hmtx.extend_from_slice(&400u16.to_be_bytes());
+    hmtx.extend_from_slice(&0i16.to_be_bytes());
+    for _ in 0..unique.len() {
+        hmtx.extend_from_slice(&glyph_adv.to_be_bytes());
+        hmtx.extend_from_slice(&50i16.to_be_bytes());
+    }
+
+    let mut bmp_entries: Vec<(u16, u16)> = vec![(0x0020, 1)];
+    let mut all_entries: Vec<(u32, u32)> = vec![(0x0020, 1)];
+    for (idx, &ch) in unique.iter().enumerate() {
+        let gid = (idx + 2) as u32;
+        let cp = ch as u32;
+        all_entries.push((cp, gid));
+        if let Ok(bmp) = u16::try_from(cp) {
+            bmp_entries.push((bmp, gid as u16));
+        }
+    }
+    bmp_entries.sort_by_key(|&(c, _)| c);
+    all_entries.sort_by_key(|&(c, _)| c);
+    let f4 = build_cmap_format4(&bmp_entries);
+    let f12 = build_cmap_format12(&all_entries);
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&2u16.to_be_bytes());
+    let f4_off = 20u32;
+    let f12_off = f4_off + f4.len() as u32;
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&f4_off.to_be_bytes());
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&10u16.to_be_bytes());
+    cmap.extend_from_slice(&f12_off.to_be_bytes());
+    cmap.extend_from_slice(&f4);
+    cmap.extend_from_slice(&f12);
+
+    let utf16_bytes: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let mut name = Vec::new();
+    name.extend_from_slice(&0u16.to_be_bytes());
+    name.extend_from_slice(&1u16.to_be_bytes());
+    name.extend_from_slice(&18u16.to_be_bytes());
+    name.extend_from_slice(&3u16.to_be_bytes());
+    name.extend_from_slice(&1u16.to_be_bytes());
+    name.extend_from_slice(&0x0409u16.to_be_bytes());
+    name.extend_from_slice(&1u16.to_be_bytes());
+    name.extend_from_slice(&(utf16_bytes.len() as u16).to_be_bytes());
+    name.extend_from_slice(&0u16.to_be_bytes());
+    name.extend_from_slice(&utf16_bytes);
+
+    let mut post = vec![0u8; 32];
+    post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+    let cff = build_minimal_cff_table(num_glyphs, glyph_adv);
+    let mut tables = vec![
+        (*b"CFF ", cff),
+        (*b"cmap", cmap),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"maxp", maxp),
+        (*b"name", name),
+        (*b"post", post),
+    ];
+    if let Some(cp1) = os2_cp1 {
+        let mut os2 = vec![0u8; 86];
+        os2[0..2].copy_from_slice(&1u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+        os2[78..82].copy_from_slice(&cp1.to_be_bytes());
+        tables.push((*b"OS/2", os2));
+    }
+    tables.sort_by_key(|(tag, _)| *tag);
+    serialize_sfnt_tables(*b"OTTO", &tables)
 }
 
 fn build_cmap_format4(entries: &[(u16, u16)]) -> Vec<u8> {
@@ -214,7 +445,7 @@ fn build_cmap_format12(entries: &[(u32, u32)]) -> Vec<u8> {
     f12
 }
 
-fn serialize_sfnt_tables(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+fn serialize_sfnt_tables(sfnt_version: [u8; 4], tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut cursor = 12 + tables.len() * 16;
     let mut records = Vec::with_capacity(tables.len());
     let mut payloads = Vec::new();
@@ -239,7 +470,7 @@ fn serialize_sfnt_tables(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let entry_selector = max_pow2.trailing_zeros() as u16;
     let range_shift = num * 16 - search_range;
     let mut out = Vec::with_capacity(cursor);
-    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&sfnt_version);
     out.extend_from_slice(&num.to_be_bytes());
     out.extend_from_slice(&search_range.to_be_bytes());
     out.extend_from_slice(&entry_selector.to_be_bytes());
@@ -393,4 +624,77 @@ fn font_bank_keeps_sc_capable_primary_font_when_primary_passes_probe() {
     // Primary font itself passes the SC probe -> stays primary for CJK too!
     assert_eq!(bank.resolve_glyph_for_test(custom_id, '门').0, custom_id);
     assert_eq!(bank.resolve_glyph_for_test(custom_id, 'A').0, custom_id);
+}
+
+#[test]
+fn font_bank_sc_priority_loads_otto_cff_pan_cjk_and_renders_ext_a_and_ext_b_smp() {
+    // Primary JP font covers ASCII + common kanji, lacks Ext-A/Ext-B and fails SC probe.
+    let jp_ttf = build_sc_test_ttf("MS Gothic", &['A', 'B', '门', '复'], 500, Some(1 << 17));
+
+    // Bundled Pan-CJK `OTTO` CFF/OTF (`NotoSansCJKsc-Regular.otf` equivalent): covers full SC
+    // core/extended probes + Ext-A (`㐀`) + JIS/GB Ext-B SMP (`𠮷`, `𠮟`, `𩸽`).
+    let mut pan_cjk_chars: Vec<char> = SC_CORE_COVERAGE_PROBE.to_vec();
+    pan_cjk_chars.extend_from_slice(SC_EXTENDED_COVERAGE_PROBE);
+    pan_cjk_chars.extend_from_slice(&['A', '门', '广', '复', '㐀', '𠮷', '𠮟', '𩸽']);
+    let cff_otf = build_sc_test_cff_otf(
+        "Noto Sans CJK SC",
+        &pan_cjk_chars,
+        900,
+        Some((1 << 18) | (1 << 17)),
+    );
+    assert_eq!(&cff_otf[..4], b"OTTO");
+
+    let assess = assess_sc_font_bytes(&cff_otf, 0).expect("assess OTTO CFF Pan-CJK SC");
+    assert_eq!(assess.region, CjkFontRegion::SimplifiedChinese);
+    assert!(assess.is_acceptable_sc());
+
+    let mut bank = FontBank::new();
+    let jp_id = bank.register_font_bytes(jp_ttf).unwrap()[0];
+    let otf_id = bank.register_font_bytes(cff_otf).unwrap()[0];
+    bank.bind_slot(0, jp_id).unwrap();
+    bank.add_fallback(jp_id).unwrap();
+    bank.add_fallback(otf_id).unwrap();
+    bank.set_system_fallback(otf_id).unwrap();
+    bank.set_sc_font_priority(true);
+
+    // ASCII stays on primary JP font.
+    assert_eq!(bank.resolve_glyph_for_test(jp_id, 'A').0, jp_id);
+
+    // BMP SC + Ext-A + Ext-B SMP (`𠮷` U+20BB7, `𠮟` U+20B9F, `𩸽` U+29E3D) resolve to `OTTO`
+    // CFF/OTF with non-`.notdef` glyph IDs and rasterize visible non-empty coverage pixels.
+    for ch in ['门', '广', '复', '㐀', '𠮷', '𠮟', '𩸽'] {
+        let (resolved_id, gid) = bank.resolve_glyph_for_test(jp_id, ch);
+        assert_eq!(
+            resolved_id, otf_id,
+            "expected '{ch}' (U+{:04X}) to route to OTTO Pan-CJK SC face",
+            ch as u32
+        );
+        assert_ne!(
+            gid,
+            GlyphId(0),
+            "expected '{ch}' (U+{:04X}) to resolve to non-.notdef glyph",
+            ch as u32
+        );
+        let glyph = bank
+            .rasterize_glyph(ch, FontSelector::Slot(0), 24)
+            .expect("rasterize OTTO CFF glyph");
+        assert!(
+            glyph.width > 0 && glyph.height > 0 && glyph.coverage.iter().any(|&a| a > 0),
+            "expected '{ch}' (U+{:04X}) to rasterize visible CFF outline pixels",
+            ch as u32
+        );
+    }
+
+    let raster = bank
+        .rasterize_text(
+            "A𠮷𠮟𩸽㐀门广复",
+            FontSelector::Slot(0),
+            TextStyle::new(24, [255, 255, 255]),
+        )
+        .expect("rasterize mixed ASCII + OTTO CFF Ext-A/Ext-B run");
+    assert!(raster.image.width > 0 && raster.image.height > 0);
+    assert!(
+        raster.image.as_bytes().chunks_exact(4).any(|px| px[3] > 0),
+        "expected visible RGBA pixels from OTTO CFF text run"
+    );
 }

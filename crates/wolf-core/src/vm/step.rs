@@ -78,7 +78,9 @@ impl Vm {
             );
         }
 
-        if let Some(err_msg) = program.index.structural_errors.get(&pc) {
+        if !program.index.structural_errors.is_empty()
+            && let Some(err_msg) = program.index.structural_errors.get(&pc)
+        {
             return self.handle_fault(
                 fiber_idx,
                 "STRUCTURAL_BLOCK_ERROR",

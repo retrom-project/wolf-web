@@ -1,10 +1,9 @@
-use super::database_mutate::first_matching_name;
 use super::database_table::{DatabaseTable, FieldDescriptor};
 use super::{DatabaseValue, WorldError};
 use crate::arithmetic::{DatabaseAddress, DatabaseKind};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use wolf_data::{Database, DatabaseProject};
 
@@ -47,6 +46,8 @@ pub struct DatabaseBank {
     pub(super) static_overlays: BTreeMap<(DatabaseKind, usize), DatabaseTable>,
     /// Shared immutable boot snapshot of `System` + `User` banks (never serialized).
     pub(super) boot_static: Option<Arc<BTreeMap<DatabaseKind, Vec<DatabaseTable>>>>,
+    /// Derived O(1) first-match type-name index per bank (non-serialized).
+    type_name_indexes: BTreeMap<DatabaseKind, HashMap<String, usize>>,
 }
 
 impl PartialEq for DatabaseBank {
@@ -97,12 +98,15 @@ impl<'de> Deserialize<'de> for DatabaseBank {
                 static_overlays.insert((kind, type_id), table);
             }
         }
-        Ok(Self {
+        let mut bank = Self {
             tables,
             dirty_static_tables,
             static_overlays,
             boot_static: None,
-        })
+            type_name_indexes: BTreeMap::new(),
+        };
+        bank.rebuild_all_type_name_indexes();
+        Ok(bank)
     }
 }
 
@@ -126,7 +130,30 @@ impl DatabaseBank {
         self.tables.insert(kind, out);
         self.dirty_static_tables.retain(|(k, _)| *k != kind);
         self.static_overlays.retain(|(k, _), _| *k != kind);
+        self.rebuild_type_name_index(kind);
         Ok(())
+    }
+
+    fn rebuild_type_name_index(&mut self, kind: DatabaseKind) {
+        let index = self.tables_in_bank(kind).ok().map(build_type_name_map);
+        match index {
+            Some(map) => {
+                self.type_name_indexes.insert(kind, map);
+            }
+            None => {
+                self.type_name_indexes.remove(&kind);
+            }
+        }
+    }
+
+    fn rebuild_all_type_name_indexes(&mut self) {
+        for kind in [
+            DatabaseKind::System,
+            DatabaseKind::User,
+            DatabaseKind::Mutable,
+        ] {
+            self.rebuild_type_name_index(kind);
+        }
     }
 
     /// Captures the currently loaded `System`, `User`, and `Mutable` (`CDataBase`) banks as the
@@ -155,12 +182,15 @@ impl DatabaseBank {
 
     /// Returns a lightweight handle holding only the shared immutable boot `System`/`User` banks.
     pub fn boot_static_baseline(&self) -> Self {
-        Self {
+        let mut bank = Self {
             tables: BTreeMap::new(),
             dirty_static_tables: BTreeSet::new(),
             static_overlays: BTreeMap::new(),
             boot_static: self.boot_static.as_ref().map(Arc::clone),
-        }
+            type_name_indexes: BTreeMap::new(),
+        };
+        bank.rebuild_all_type_name_indexes();
+        bank
     }
 
     /// Attaches the shared immutable boot `System`/`User` baseline from `source` (`O(1)` when
@@ -169,6 +199,7 @@ impl DatabaseBank {
     pub fn attach_boot_static_from(&mut self, source: &Self) {
         if let Some(boot) = &source.boot_static {
             self.boot_static = Some(Arc::clone(boot));
+            self.rebuild_all_type_name_indexes();
             return;
         }
         let mut fallback = BTreeMap::new();
@@ -183,6 +214,7 @@ impl DatabaseBank {
         }
         if !fallback.is_empty() {
             self.boot_static = Some(Arc::new(fallback));
+            self.rebuild_all_type_name_indexes();
         }
     }
 
@@ -202,10 +234,12 @@ impl DatabaseBank {
                 .map(|t| {
                     let mut cloned = t.clone();
                     cloned.rows = cloned.initial_rows.clone();
+                    cloned.rebuild_row_indexes();
                     cloned
                 })
                 .collect();
             self.tables.insert(DatabaseKind::Mutable, fresh);
+            self.rebuild_type_name_index(DatabaseKind::Mutable);
         }
     }
 
@@ -232,6 +266,7 @@ impl DatabaseBank {
                 table.field_defaults.clone_from(&tpl.field_defaults);
                 table.row_names.clone_from(&tpl.row_names);
                 table.initial_rows.clone_from(&tpl.initial_rows);
+                table.rebuild_all_name_indexes();
             }
             out.push(table);
         }
@@ -240,6 +275,7 @@ impl DatabaseBank {
             .retain(|(k, _)| *k != DatabaseKind::Mutable);
         self.static_overlays
             .retain(|(k, _), _| *k != DatabaseKind::Mutable);
+        self.rebuild_type_name_index(DatabaseKind::Mutable);
         Ok(())
     }
 
@@ -265,12 +301,15 @@ impl DatabaseBank {
                 dirty_static_tables.insert((kind, type_id));
             }
         }
-        Self {
+        let mut snapshot = Self {
             tables,
             dirty_static_tables,
             static_overlays,
             boot_static: None,
-        }
+            type_name_indexes: BTreeMap::new(),
+        };
+        snapshot.rebuild_all_type_name_indexes();
+        snapshot
     }
 
     /// Re-hydrates a snapshot's sparse `System`/`User` overlays onto a clean copy of the boot
@@ -299,6 +338,7 @@ impl DatabaseBank {
             }
         }
         self.boot_static = boot_arc;
+        self.rebuild_all_type_name_indexes();
     }
 
     /// Returns `true` if `(kind, type_id)` is currently marked dirty for snapshot persistence.
@@ -658,14 +698,22 @@ impl DatabaseBank {
             .ok_or(WorldError::MissingBank(kind))
     }
 
-    /// Looks up the first matching type index by `.project` type name (native linear `strcmp` scan).
+    /// Looks up the first matching type index by `.project` type name in O(1) (preserving native
+    /// first-match exact `strcmp` semantics).
     pub fn resolve_type_name(&self, kind: DatabaseKind, name: &str) -> Result<usize, WorldError> {
-        let list = self.tables_in_bank(kind)?;
-        first_matching_name(list.iter().map(|t| t.name.as_str()), name)
+        let index = self
+            .type_name_indexes
+            .get(&kind)
+            .ok_or(WorldError::MissingBank(kind))?;
+        index.get(name).copied().ok_or_else(|| {
+            WorldError::DatabaseNameLookup(format!("database name not found: {name:?}"))
+        })
     }
 
     /// Looks up the first matching row index by dynamic row name (`947C80`: manual `.project`
-    /// names, first-string-field names, `tag == 2` inherited names, or cross-bank references).
+    /// names, first-string-field names, `tag == 2` inherited names, or cross-bank references),
+    /// using O(1) indexed lookups for manual (`tag == 0`/`100_000`) and first-string (`tag == 1`)
+    /// tables.
     pub fn resolve_row_name(
         &self,
         kind: DatabaseKind,
@@ -675,22 +723,31 @@ impl DatabaseBank {
         let table = self.table(kind, type_id)?;
         if matches!(table.tag, 0 | 100_000) {
             if !table.row_names.is_empty()
-                && let Ok(idx) =
-                    first_matching_name(table.row_names.iter().map(String::as_str), name)
+                && let Some(idx) = table.lookup_project_row_name(name)
             {
                 return Ok(idx);
             }
-            if !table.has_project
-                && let Some(FieldDescriptor::String(slot)) =
-                    table.first_string_field().map(|f| table.fields[f])
+            if !table.has_project && table.first_str_slot.is_some() {
+                return table.lookup_first_str_row_name(name).ok_or_else(|| {
+                    WorldError::DatabaseNameLookup(format!("database name not found: {name:?}"))
+                });
+            }
+            return Err(WorldError::DatabaseNameLookup(format!(
+                "row name {name:?} not found in {kind:?} type {type_id}"
+            )));
+        }
+        if table.tag == 1 {
+            if table.first_str_slot.is_some() {
+                if let Some(idx) = table.lookup_first_str_row_name(name) {
+                    return Ok(idx);
+                }
+            } else if !table.rows.is_empty() && name.is_empty() {
+                return Ok(0);
+            }
+            if !table.row_names.is_empty()
+                && let Some(idx) = table.lookup_project_row_name(name)
             {
-                return first_matching_name(
-                    table
-                        .rows
-                        .iter()
-                        .map(|r| r.strings.get(slot).map_or("", String::as_str)),
-                    name,
-                );
+                return Ok(idx);
             }
             return Err(WorldError::DatabaseNameLookup(format!(
                 "row name {name:?} not found in {kind:?} type {type_id}"
@@ -703,7 +760,7 @@ impl DatabaseBank {
             }
         }
         if !table.row_names.is_empty()
-            && let Ok(idx) = first_matching_name(table.row_names.iter().map(String::as_str), name)
+            && let Some(idx) = table.lookup_project_row_name(name)
         {
             return Ok(idx);
         }
@@ -712,7 +769,7 @@ impl DatabaseBank {
         )))
     }
 
-    /// Looks up the first matching field index by `.project` field name.
+    /// Looks up the first matching field index by `.project` field name in O(1).
     pub fn resolve_field_name(
         &self,
         kind: DatabaseKind,
@@ -720,6 +777,16 @@ impl DatabaseBank {
         name: &str,
     ) -> Result<usize, WorldError> {
         let table = self.table(kind, type_id)?;
-        first_matching_name(table.field_names.iter().map(String::as_str), name)
+        table.lookup_field_name(name).ok_or_else(|| {
+            WorldError::DatabaseNameLookup(format!("database name not found: {name:?}"))
+        })
     }
+}
+
+fn build_type_name_map(tables: &[DatabaseTable]) -> HashMap<String, usize> {
+    let mut map = HashMap::with_capacity(tables.len());
+    for (idx, table) in tables.iter().enumerate() {
+        map.entry(table.name.clone()).or_insert(idx);
+    }
+    map
 }

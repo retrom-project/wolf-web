@@ -13,6 +13,7 @@ use wolf_media::{FontBank, decode_image};
 use wolf_render::software::{SoftwareSurface, SoftwareTexture};
 use wolf_vfs::WolfVfs;
 
+use super::assets::StagedRawImageCache;
 use super::text_raster::{
     TextOverlayRasterCtx, collect_overlay_anime_steps, rasterize_dynamic_text_overlay,
 };
@@ -150,6 +151,7 @@ pub(super) struct SceneTextureContext<'a> {
     pub vfs: Option<&'a WolfVfs>,
     pub font_bank: &'a mut FontBank,
     pub image_dim_cache: &'a mut HashMap<String, [u32; 2]>,
+    pub staged_raw_images: &'a mut StagedRawImageCache,
     pub mode: ExecutionMode,
     pub diagnostics: &'a mut VecDeque<Diagnostic>,
     pub text_cache_out: Option<&'a mut BTreeMap<(i32, u64), SoftwareTexture>>,
@@ -260,15 +262,18 @@ fn upload_missing_image_paths<T: TextureUploadTarget>(
     ctx: &mut SceneTextureContext<'_>,
 ) -> Result<(), WebHostError> {
     for path in missing_paths {
-        let decode_result = ctx
-            .vfs
-            .ok_or_else(|| WebHostError::Host(HostError::NotFound(path.clone())))
-            .and_then(|v| Ok(v.read_bytes(&path)?))
-            .and_then(|raw| Ok(decode_image(&raw)?));
+        let key = path.to_ascii_lowercase();
+        let decode_result = if let Some(staged) = ctx.staged_raw_images.take(&key) {
+            decode_image(&staged).map_err(WebHostError::from)
+        } else {
+            ctx.vfs
+                .ok_or_else(|| WebHostError::Host(HostError::NotFound(path.clone())))
+                .and_then(|v| Ok(v.read_wolfx(&path, &[])?))
+                .and_then(|raw| Ok(decode_image(&raw)?))
+        };
         match decode_result {
             Ok(img) => {
-                ctx.image_dim_cache
-                    .insert(path.to_ascii_lowercase(), [img.width, img.height]);
+                ctx.image_dim_cache.insert(key, [img.width, img.height]);
                 target.upload_tex(
                     TextureRef::ImagePath(path),
                     img.width,
@@ -436,6 +441,7 @@ impl WebHostBridge {
             vfs: self.assets.vfs.as_ref(),
             font_bank: &mut self.font_bank,
             image_dim_cache: &mut self.assets.image_dim_cache,
+            staged_raw_images: &mut self.assets.staged_raw_images,
             mode: ExecutionMode::Strict,
             diagnostics: &mut self.diagnostics,
             text_cache_out: gpu_cache,
@@ -493,6 +499,7 @@ impl WebHostBridge {
                             vfs: self.assets.vfs.as_ref(),
                             font_bank: &mut self.font_bank,
                             image_dim_cache: &mut self.assets.image_dim_cache,
+                            staged_raw_images: &mut self.assets.staged_raw_images,
                             mode,
                             diagnostics: &mut self.diagnostics,
                             text_cache_out: None,
@@ -516,6 +523,7 @@ impl WebHostBridge {
                             vfs: self.assets.vfs.as_ref(),
                             font_bank: &mut self.font_bank,
                             image_dim_cache: &mut self.assets.image_dim_cache,
+                            staged_raw_images: &mut self.assets.staged_raw_images,
                             mode,
                             diagnostics: &mut self.diagnostics,
                             text_cache_out: None,
@@ -579,6 +587,7 @@ impl WebHostBridge {
             vfs: self.assets.vfs.as_ref(),
             font_bank: &mut self.font_bank,
             image_dim_cache: &mut self.assets.image_dim_cache,
+            staged_raw_images: &mut self.assets.staged_raw_images,
             mode,
             diagnostics: &mut self.diagnostics,
             text_cache_out: gpu_cache,
@@ -608,6 +617,7 @@ impl WebHostBridge {
             vfs: self.assets.vfs.as_ref(),
             font_bank: &mut self.font_bank,
             image_dim_cache: &mut self.assets.image_dim_cache,
+            staged_raw_images: &mut self.assets.staged_raw_images,
             mode,
             diagnostics: &mut self.diagnostics,
             text_cache_out: None,
@@ -818,6 +828,7 @@ impl WebHostBridge {
                             vfs: self.assets.vfs.as_ref(),
                             font_bank: &mut self.font_bank,
                             image_dim_cache: &mut self.assets.image_dim_cache,
+                            staged_raw_images: &mut self.assets.staged_raw_images,
                             mode,
                             diagnostics: &mut scratch_diagnostics,
                             text_cache_out: None,
@@ -837,6 +848,7 @@ impl WebHostBridge {
                             vfs: self.assets.vfs.as_ref(),
                             font_bank: &mut self.font_bank,
                             image_dim_cache: &mut self.assets.image_dim_cache,
+                            staged_raw_images: &mut self.assets.staged_raw_images,
                             mode,
                             diagnostics: &mut scratch_diagnostics,
                             text_cache_out: None,
@@ -856,6 +868,7 @@ impl WebHostBridge {
             vfs: self.assets.vfs.as_ref(),
             font_bank: &mut self.font_bank,
             image_dim_cache: &mut self.assets.image_dim_cache,
+            staged_raw_images: &mut self.assets.staged_raw_images,
             mode,
             diagnostics: &mut scratch_diagnostics,
             text_cache_out: None,

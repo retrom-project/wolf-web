@@ -173,3 +173,44 @@ fn gif_roundtrip_transparency_and_limits() {
     // Truncated GIF fails cleanly.
     assert!(decode_image(&encoded[..10]).is_err());
 }
+
+#[test]
+fn probe_image_dimensions_matches_decode_across_formats_and_enforces_limits() {
+    let mut img = RgbaImage::blank(7, 5).unwrap();
+    img.set_pixel(0, 0, [10, 20, 30, 255]);
+    img.set_pixel(6, 4, [200, 150, 100, 128]);
+
+    let png = encode_png(&img).unwrap();
+    let jpg = encode_jpeg(&img, 85).unwrap();
+    let bmp = img.encode_bmp().unwrap();
+    let gif = img.encode_gif().unwrap();
+    let tga = img.encode_tga().unwrap();
+
+    for (label, bytes) in [
+        ("png", png.as_slice()),
+        ("jpg", jpg.as_slice()),
+        ("bmp", bmp.as_slice()),
+        ("gif", gif.as_slice()),
+        ("tga", tga.as_slice()),
+    ] {
+        assert_eq!(
+            probe_image_dimensions(bytes).unwrap(),
+            [7, 5],
+            "probe_image_dimensions mismatch for {label}"
+        );
+    }
+
+    // Truncated PNG (missing IEND) is rejected by chunk-framing validation.
+    assert!(probe_image_dimensions(&png[..png.len() - 4]).is_err());
+    // Unrecognized signature is rejected.
+    assert!(matches!(
+        probe_image_dimensions(b"not an image"),
+        Err(MediaError::UnsupportedImageFormat)
+    ));
+    // Oversized GIF dimensions rejected before allocation.
+    let mut oversized_gif = b"GIF87a".to_vec();
+    oversized_gif.extend_from_slice(&((MAX_IMAGE_WIDTH + 1) as u16).to_le_bytes());
+    oversized_gif.extend_from_slice(&4u16.to_le_bytes());
+    oversized_gif.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
+    assert!(probe_image_dimensions(&oversized_gif).is_err());
+}

@@ -12,6 +12,7 @@ mod sc_priority;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use ab_glyph::{Font, FontRef, GlyphId, ScaleFont, VariableFont, point};
 use self_cell::self_cell;
@@ -191,12 +192,39 @@ struct LoadedFont {
     families: Vec<String>,
     vertical_metrics: VerticalMetrics,
     sc_assessment: ScFontAssessment,
+    /// Per-glyph cached outline visibility (`0 = unknown`, `1 = empty`, `2 = visible`) so
+    /// repeated `measure_text`/`rasterize_text` calls skip re-parsing TTF/CFF outlines.
+    outline_visible: Vec<AtomicU8>,
 }
 
 impl LoadedFont {
     #[inline]
     fn font_ref(&self) -> &FontRef<'_> {
         self.font.borrow_dependent()
+    }
+
+    #[inline]
+    fn visible_glyph_id(&self, ch: char) -> Option<GlyphId> {
+        let font = self.font_ref();
+        let gid = font.glyph_id(ch);
+        if gid == GlyphId(0) {
+            return None;
+        }
+        if is_invisible_format_char(ch) || ch.is_whitespace() {
+            return Some(gid);
+        }
+        if let Some(slot) = self.outline_visible.get(usize::from(gid.0)) {
+            match slot.load(Ordering::Relaxed) {
+                2 => return Some(gid),
+                1 => return None,
+                _ => {
+                    let visible = font.outline(gid).is_some();
+                    slot.store(if visible { 2 } else { 1 }, Ordering::Relaxed);
+                    return visible.then_some(gid);
+                }
+            }
+        }
+        font.outline(gid).is_some().then_some(gid)
     }
 }
 
@@ -293,7 +321,7 @@ impl FontBank {
     pub fn has_glyph(&self, ch: char) -> bool {
         self.faces
             .iter()
-            .any(|face| face_visible_glyph_id(face.font_ref(), ch).is_some())
+            .any(|face| face.visible_glyph_id(ch).is_some())
     }
 
     /// Return `true` if `text` contains any non-control, non-whitespace, non-zero-width-format
@@ -730,11 +758,14 @@ impl FontBank {
             face_index,
             font.borrow_dependent(),
         );
+        let glyph_count = font.borrow_dependent().glyph_count().min(65_536);
+        let outline_visible = (0..glyph_count).map(|_| AtomicU8::new(0)).collect();
         self.faces.push(LoadedFont {
             font,
             families: extracted_names,
             vertical_metrics,
             sc_assessment,
+            outline_visible,
         });
         Ok(id)
     }
@@ -779,18 +810,18 @@ impl FontBank {
             && is_cjk_sc_priority_char(ch)
             && !self.faces[primary_id.0].sc_assessment.is_acceptable_sc()
             && let Some(sc_id) = self.preferred_sc_font_id(primary_id)
-            && let Some(gid) = face_visible_glyph_id(self.faces[sc_id.0].font_ref(), ch)
+            && let Some(gid) = self.faces[sc_id.0].visible_glyph_id(ch)
         {
             return (sc_id, gid);
         }
-        if let Some(primary_gid) = face_visible_glyph_id(self.faces[primary_id.0].font_ref(), ch) {
+        if let Some(primary_gid) = self.faces[primary_id.0].visible_glyph_id(ch) {
             return (primary_id, primary_gid);
         }
         for &fb_id in &self.fallbacks {
             if fb_id == primary_id {
                 continue;
             }
-            if let Some(gid) = face_visible_glyph_id(self.faces[fb_id.0].font_ref(), ch) {
+            if let Some(gid) = self.faces[fb_id.0].visible_glyph_id(ch) {
                 return (fb_id, gid);
             }
         }
@@ -799,7 +830,7 @@ impl FontBank {
             if id == primary_id || self.fallbacks.contains(&id) {
                 continue;
             }
-            if let Some(gid) = face_visible_glyph_id(face.font_ref(), ch) {
+            if let Some(gid) = face.visible_glyph_id(ch) {
                 return (id, gid);
             }
         }

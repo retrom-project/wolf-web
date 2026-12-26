@@ -864,3 +864,280 @@ fn wall_clock_override_populates_local_and_utc_sys77_82() {
         [2026, 12, 20, 22, 19, 45]
     );
 }
+
+fn build_indexed_db_fixture() -> (Database, DatabaseProject) {
+    use wolf_data::{DatabaseProjectField, DatabaseProjectType, DatabaseRow, Span};
+
+    let make_row = |n: i32, s: &str| DatabaseRow {
+        span: Span::new(0, 0),
+        integers: vec![n],
+        strings: vec![ws(s)],
+    };
+    let make_field = |name: &str, field_type: u8| DatabaseProjectField {
+        name: ws(name),
+        field_type,
+        memo: ws(""),
+        string_args: vec![],
+        int_args: vec![],
+        default_value: 0,
+    };
+
+    let cdb = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: vec![
+            // Type 0: tag == 1 (first-string row name), duplicate row names
+            DatabaseType {
+                span: Span::new(0, 0),
+                tag: 1,
+                extra: None,
+                fields: vec![1000, 2000],
+                rows: vec![
+                    make_row(10, "Slime"),
+                    make_row(20, "Goblin"),
+                    make_row(30, "Slime"),
+                ],
+            },
+            // Type 1: duplicate type name + tag == 0 with .project row_names
+            DatabaseType {
+                span: Span::new(0, 0),
+                tag: 0,
+                extra: None,
+                fields: vec![1000, 2000],
+                rows: vec![make_row(1, "A"), make_row(2, "B")],
+            },
+        ],
+        terminator: 0xC4,
+    };
+    let proj = DatabaseProject {
+        types: vec![
+            DatabaseProjectType {
+                span: Span::new(0, 0),
+                name: ws("Monster"),
+                description: ws(""),
+                fields: vec![make_field("HP", 0), make_field("Name", 1)],
+                row_names: vec![ws("Row0"), ws("Row1"), ws("Row2")],
+                raw_field_type_list_size: 2,
+            },
+            DatabaseProjectType {
+                span: Span::new(0, 0),
+                name: ws("Monster"),
+                description: ws(""),
+                fields: vec![make_field("Dup", 0), make_field("Dup", 1)],
+                row_names: vec![ws("First"), ws("First")],
+                raw_field_type_list_size: 2,
+            },
+        ],
+    };
+    (cdb, proj)
+}
+
+#[test]
+fn db_name_index_matches_linear_semantics_and_updates_on_writes_and_bulk_ops() {
+    let (cdb, proj) = build_indexed_db_fixture();
+    let mut bank = DatabaseBank::new();
+    bank.load(DatabaseKind::Mutable, &cdb, Some(&proj)).unwrap();
+
+    // First-match semantics & case sensitivity across type, field, and row lookups.
+    assert_eq!(
+        bank.resolve_type_name(DatabaseKind::Mutable, "Monster")
+            .unwrap(),
+        0
+    );
+    assert!(
+        bank.resolve_type_name(DatabaseKind::Mutable, "monster")
+            .is_err()
+    );
+    assert_eq!(
+        bank.resolve_field_name(DatabaseKind::Mutable, 1, "Dup")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 1, "First")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Slime")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Goblin")
+            .unwrap(),
+        1
+    );
+
+    // Overwriting row 0's first string advances first-match for "Slime" to row 2 and indexes "Dragon".
+    bank.write_mutable(
+        DatabaseAddress {
+            kind: DatabaseKind::Mutable,
+            type_id: 0,
+            row: 0,
+            field: 1,
+        },
+        DatabaseValue::Text("Dragon".into()),
+    )
+    .unwrap();
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Dragon")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Slime")
+            .unwrap(),
+        2
+    );
+
+    // Auto-grow append indexes newly written row 4 and empty intermediate row 3.
+    bank.write_mutable(
+        DatabaseAddress {
+            kind: DatabaseKind::Mutable,
+            type_id: 0,
+            row: 4,
+            field: 1,
+        },
+        DatabaseValue::Text("Phoenix".into()),
+    )
+    .unwrap();
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "").unwrap(),
+        3
+    );
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Phoenix")
+            .unwrap(),
+        4
+    );
+
+    // Sort descending by integer field 0 updates row indexes cleanly.
+    bank.sort_mutable_rows(0, 0, 5, 0, true).unwrap();
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Slime")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Goblin")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Dragon")
+            .unwrap(),
+        2
+    );
+
+    // Insert / delete / copy keep row indexes consistent.
+    bank.insert_mutable_rows(0, 0, 1).unwrap();
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Slime")
+            .unwrap(),
+        1
+    );
+    bank.copy_mutable_row(0, 0, 2).unwrap();
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Goblin")
+            .unwrap(),
+        0
+    );
+    bank.delete_mutable_rows(0, 0, 1).unwrap();
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Slime")
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn db_name_index_rebuilds_on_csv_reset_serde_and_native_sav_overlay() {
+    let (cdb, proj) = build_indexed_db_fixture();
+    let mut bank = DatabaseBank::new();
+    bank.load(DatabaseKind::Mutable, &cdb, Some(&proj)).unwrap();
+
+    // CSV import updates `.project` row_names index.
+    bank.import_csv_rows(
+        DatabaseKind::Mutable,
+        1,
+        0,
+        &[vec!["9".into(), "Z".into(), "RenamedRow".into()]],
+    )
+    .unwrap();
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 1, "RenamedRow")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 1, "First")
+            .unwrap(),
+        1
+    );
+
+    // Reset restores defaults and rebuilds row index.
+    bank.write_mutable(
+        DatabaseAddress {
+            kind: DatabaseKind::Mutable,
+            type_id: 0,
+            row: 0,
+            field: 1,
+        },
+        DatabaseValue::Text("Dragon".into()),
+    )
+    .unwrap();
+    bank.reset_mutable(0, None).unwrap();
+    assert!(
+        bank.resolve_row_name(DatabaseKind::Mutable, 0, "Dragon")
+            .is_err()
+    );
+
+    // Serde round-trip rebuilds all non-serialized O(1) name indexes cleanly.
+    let json = serde_json::to_string(&bank).unwrap();
+    let restored: DatabaseBank = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        restored
+            .resolve_type_name(DatabaseKind::Mutable, "Monster")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        restored
+            .resolve_field_name(DatabaseKind::Mutable, 0, "Name")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        restored
+            .resolve_row_name(DatabaseKind::Mutable, 1, "RenamedRow")
+            .unwrap(),
+        0
+    );
+
+    // Native `.sav` overlay copies `.project` metadata and rebuilds indexes.
+    let mut from_sav = DatabaseBank::new();
+    from_sav
+        .load_mutable_overlay_from_native_sav(&cdb, &bank)
+        .unwrap();
+    assert_eq!(
+        from_sav
+            .resolve_type_name(DatabaseKind::Mutable, "Monster")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        from_sav
+            .resolve_field_name(DatabaseKind::Mutable, 0, "HP")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        from_sav
+            .resolve_row_name(DatabaseKind::Mutable, 0, "Goblin")
+            .unwrap(),
+        1
+    );
+}

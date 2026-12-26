@@ -1,14 +1,18 @@
-//! GPU ordinary texture memory budget tracker with active-frame-pinned LRU eviction.
+//! GPU ordinary texture memory budget tracker with `O(log N)` active-frame-pinned LRU eviction
+//! and `O(log N)` secondary video lookup index.
 //!
 //! Keeps GPU VRAM usage strictly bounded across long gameplay sessions while guaranteeing:
 //! - Active-frame textures (`last_used_frame == frame_generation`) are NEVER evicted mid-frame.
 //! - Non-reconstructible runtime textures (`SolidWhite`, `ScreenCapture`, `MapCapture`, `Video`,
 //!   `DynamicRgba`) are marked `unpin_evictable = false` so LRU eviction never blanks live captures.
-//! - Reconstructible textures (`ImagePath`, `Gradient`, `DynamicText`) evict in strict LRU order
-//!   once cold (`last_used_frame < min_pinned_frame`) and re-upload transparently on reuse.
+//! - Reconstructible standalone textures (`ImagePath`, `Gradient`, `DynamicText` with `byte_size > 0`)
+//!   are indexed in `evictable_lru: BTreeSet<(u64, u64, TextureRef)>` so eviction pops cold victims
+//!   from the front in `O(K log N)` (and terminates in `O(1)` when no cold entries exist).
+//! - Active `TextureRef::Video` entries are indexed by `picture_id` in `video_refs` so fallback
+//!   lookups, touches, and evictions avoid full-map linear scans.
 
 use super::tiling::TextureTileRect;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use wolf_core::render_scene::TextureRef;
 
 /// Default VRAM byte budget for ordinary GPU textures (`256 MiB`).
@@ -51,6 +55,11 @@ pub const fn texture_is_evictable(key: &TextureRef) -> bool {
     )
 }
 
+#[inline]
+const fn is_in_evictable_index(unpin_evictable: bool, byte_size: usize) -> bool {
+    unpin_evictable && byte_size > 0
+}
+
 struct CachedTexture<V> {
     value: V,
     byte_size: usize,
@@ -59,9 +68,15 @@ struct CachedTexture<V> {
     unpin_evictable: bool,
 }
 
-/// Bounded LRU GPU texture store with active-frame pinning and non-reconstructible protection.
+/// Bounded LRU GPU texture store with active-frame pinning, `O(log N)` eviction index,
+/// `O(log N)` video secondary index, and non-reconstructible protection.
 pub struct GpuTextureCache<V> {
     entries: BTreeMap<TextureRef, CachedTexture<V>>,
+    /// Ordered secondary index of `(last_used_frame, last_used_seq, key)` containing ONLY
+    /// standalone evictable entries (`unpin_evictable && byte_size > 0`).
+    evictable_lru: BTreeSet<(u64, u64, TextureRef)>,
+    /// Secondary index mapping video `picture_id -> active frame_index`es currently resident.
+    video_refs: BTreeMap<i32, BTreeSet<u64>>,
     max_bytes: usize,
     resident_bytes: usize,
     external_bytes: usize,
@@ -81,6 +96,8 @@ impl<V> GpuTextureCache<V> {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
+            evictable_lru: BTreeSet::new(),
+            video_refs: BTreeMap::new(),
             max_bytes: max_bytes.max(1),
             resident_bytes: 0,
             external_bytes: 0,
@@ -88,6 +105,47 @@ impl<V> GpuTextureCache<V> {
             hits: 0,
             evictions: 0,
         }
+    }
+
+    fn index_video_insert(&mut self, key: &TextureRef) {
+        if let TextureRef::Video {
+            picture_id,
+            frame_index,
+        } = *key
+        {
+            self.video_refs
+                .entry(picture_id)
+                .or_default()
+                .insert(frame_index);
+        }
+    }
+
+    fn index_video_remove(&mut self, key: &TextureRef) {
+        if let TextureRef::Video {
+            picture_id,
+            frame_index,
+        } = *key
+            && let Some(frames) = self.video_refs.get_mut(&picture_id)
+        {
+            frames.remove(&frame_index);
+            if frames.is_empty() {
+                self.video_refs.remove(&picture_id);
+            }
+        }
+    }
+
+    fn remove_entry_internal(&mut self, key: &TextureRef) -> Option<CachedTexture<V>> {
+        let removed = self.entries.remove(key)?;
+        self.resident_bytes = self.resident_bytes.saturating_sub(removed.byte_size);
+        if is_in_evictable_index(removed.unpin_evictable, removed.byte_size) {
+            self.evictable_lru.remove(&(
+                removed.last_used_frame,
+                removed.last_used_seq,
+                key.clone(),
+            ));
+        }
+        self.index_video_remove(key);
+        Some(removed)
     }
 
     /// Updates externally accounted VRAM bytes (e.g., allocated dynamic texture atlas pages)
@@ -139,6 +197,55 @@ impl<V> GpuTextureCache<V> {
         self.entries.is_empty()
     }
 
+    /// Number of standalone evictable entries currently tracked in the `O(log N)` LRU index.
+    #[inline]
+    pub fn evictable_lru_len(&self) -> usize {
+        self.evictable_lru.len()
+    }
+
+    /// Total number of resident `TextureRef::Video` entries tracked in the secondary video index.
+    pub fn video_index_len(&self) -> usize {
+        self.video_refs.values().map(BTreeSet::len).sum()
+    }
+
+    /// Verifies exact consistency between `entries`, `resident_bytes`, `evictable_lru`, and
+    /// `video_refs` (intended for unit/integration invariant verification).
+    pub fn invariants_hold(&self) -> bool {
+        let mut expected_bytes = 0usize;
+        let mut expected_evictable = 0usize;
+        let mut expected_videos = 0usize;
+        for (key, entry) in &self.entries {
+            expected_bytes = expected_bytes.saturating_add(entry.byte_size);
+            if is_in_evictable_index(entry.unpin_evictable, entry.byte_size) {
+                expected_evictable += 1;
+                if !self.evictable_lru.contains(&(
+                    entry.last_used_frame,
+                    entry.last_used_seq,
+                    key.clone(),
+                )) {
+                    return false;
+                }
+            }
+            if let TextureRef::Video {
+                picture_id,
+                frame_index,
+            } = *key
+            {
+                expected_videos += 1;
+                if !self
+                    .video_refs
+                    .get(&picture_id)
+                    .is_some_and(|frames| frames.contains(&frame_index))
+                {
+                    return false;
+                }
+            }
+        }
+        expected_bytes == self.resident_bytes
+            && expected_evictable == self.evictable_lru.len()
+            && expected_videos == self.video_index_len()
+    }
+
     /// Returns `true` when an exact key is currently resident.
     #[inline]
     pub fn contains_key(&self, key: &TextureRef) -> bool {
@@ -149,6 +256,45 @@ impl<V> GpuTextureCache<V> {
     #[inline]
     pub fn get(&self, key: &TextureRef) -> Option<&V> {
         self.entries.get(key).map(|entry| &entry.value)
+    }
+
+    /// Looks up the latest active uploaded video texture for `picture_id` in `O(log N)` time.
+    pub fn get_video_for_picture(&self, picture_id: i32) -> Option<&V> {
+        let frame_index = *self.video_refs.get(&picture_id)?.iter().next_back()?;
+        self.get(&TextureRef::Video {
+            picture_id,
+            frame_index,
+        })
+    }
+
+    /// Collects all resident `TextureRef::Video` keys for `picture_id` in `O(log V)` time.
+    pub fn video_keys_for_picture(&self, picture_id: i32) -> Vec<TextureRef> {
+        self.video_refs
+            .get(&picture_id)
+            .map(|frames| {
+                frames
+                    .iter()
+                    .map(|&frame_index| TextureRef::Video {
+                        picture_id,
+                        frame_index,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Collects all resident `TextureRef::Video` keys across all pictures in `O(V)` time.
+    pub fn all_video_keys(&self) -> Vec<TextureRef> {
+        let mut keys = Vec::new();
+        for (&picture_id, frames) in &self.video_refs {
+            for &frame_index in frames {
+                keys.push(TextureRef::Video {
+                    picture_id,
+                    frame_index,
+                });
+            }
+        }
+        keys
     }
 
     /// Mutably borrows a resident entry without mutating LRU metadata or tracked byte size.
@@ -174,8 +320,7 @@ impl<V> GpuTextureCache<V> {
     pub fn evict_keys(&mut self, keys: &[TextureRef]) -> usize {
         let mut count = 0usize;
         for key in keys {
-            if let Some(removed) = self.entries.remove(key) {
-                self.resident_bytes = self.resident_bytes.saturating_sub(removed.byte_size);
+            if self.remove_entry_internal(key).is_some() {
                 self.evictions = self.evictions.saturating_add(1);
                 count += 1;
             }
@@ -183,13 +328,8 @@ impl<V> GpuTextureCache<V> {
         count
     }
 
-    /// Collects all resident keys matching `pred`.
-    pub fn keys_matching(&self, pred: impl Fn(&TextureRef) -> bool) -> Vec<TextureRef> {
-        self.entries.keys().filter(|k| pred(k)).cloned().collect()
-    }
-
     /// Inserts or replaces a texture entry, tracking its `byte_size`, `last_used_frame`,
-    /// and evictability policy (`texture_is_evictable(&key)`).
+    /// evictability policy (`texture_is_evictable(&key)`), and secondary indices in `O(log N)`.
     pub fn insert(
         &mut self,
         key: TextureRef,
@@ -197,96 +337,137 @@ impl<V> GpuTextureCache<V> {
         byte_size: usize,
         frame_generation: u64,
     ) -> Option<V> {
-        let prev = self.entries.remove(&key).map(|old| {
-            self.resident_bytes = self.resident_bytes.saturating_sub(old.byte_size);
-            old.value
-        });
+        let prev = self.remove_entry_internal(&key).map(|old| old.value);
         let unpin_evictable = texture_is_evictable(&key);
         self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
         self.resident_bytes = self.resident_bytes.saturating_add(byte_size);
+        if is_in_evictable_index(unpin_evictable, byte_size) {
+            self.evictable_lru
+                .insert((frame_generation, seq, key.clone()));
+        }
+        self.index_video_insert(&key);
         self.entries.insert(
             key,
             CachedTexture {
                 value,
                 byte_size,
                 last_used_frame: frame_generation,
-                last_used_seq: self.access_seq,
+                last_used_seq: seq,
                 unpin_evictable,
             },
         );
         prev
     }
 
-    /// Removes `key`, deducting its tracked `byte_size` from `resident_bytes`.
+    /// Removes `key`, deducting its tracked `byte_size` and updating secondary indices in `O(log N)`.
     pub fn remove(&mut self, key: &TextureRef) -> Option<V> {
-        self.entries.remove(key).map(|removed| {
-            self.resident_bytes = self.resident_bytes.saturating_sub(removed.byte_size);
-            removed.value
-        })
+        self.remove_entry_internal(key).map(|removed| removed.value)
     }
 
-    /// Retains entries for which `pred(key, value)` returns `true`, reclaiming removed bytes.
+    /// Retains entries for which `pred(key, value)` returns `true`, reclaiming removed bytes and
+    /// updating secondary indices cleanly.
     pub fn retain(&mut self, mut pred: impl FnMut(&TextureRef, &V) -> bool) {
         let mut removed_bytes = 0usize;
+        let evictable_lru = &mut self.evictable_lru;
+        let video_refs = &mut self.video_refs;
         self.entries.retain(|k, entry| {
             if pred(k, &entry.value) {
                 true
             } else {
                 removed_bytes = removed_bytes.saturating_add(entry.byte_size);
+                if is_in_evictable_index(entry.unpin_evictable, entry.byte_size) {
+                    evictable_lru.remove(&(entry.last_used_frame, entry.last_used_seq, k.clone()));
+                }
+                if let TextureRef::Video {
+                    picture_id,
+                    frame_index,
+                } = *k
+                    && let Some(frames) = video_refs.get_mut(&picture_id)
+                {
+                    frames.remove(&frame_index);
+                    if frames.is_empty() {
+                        video_refs.remove(&picture_id);
+                    }
+                }
                 false
             }
         });
         self.resident_bytes = self.resident_bytes.saturating_sub(removed_bytes);
     }
 
-    /// Marks `key` as active in `frame_generation`, updating LRU recency and hit count.
+    /// Marks `key` as active in `frame_generation`, updating `evictable_lru` recency and hit count
+    /// in `O(log N)` time.
     ///
-    /// Also resolves active `TextureRef::Video { picture_id, .. }` fallback keys when a newer
-    /// decoded frame superseded `frame_index` in-place.
+    /// Also resolves active `TextureRef::Video { picture_id, .. }` fallback keys via `video_refs`
+    /// in `O(log N)` without scanning unrelated textures.
     pub fn touch_for_frame(&mut self, key: &TextureRef, frame_generation: u64) -> bool {
         if let Some(entry) = self.entries.get_mut(key) {
+            let old_frame = entry.last_used_frame;
+            let old_seq = entry.last_used_seq;
             self.access_seq = self.access_seq.wrapping_add(1);
-            entry.last_used_frame = entry.last_used_frame.max(frame_generation);
-            entry.last_used_seq = self.access_seq;
+            let new_frame = old_frame.max(frame_generation);
+            let new_seq = self.access_seq;
+            if is_in_evictable_index(entry.unpin_evictable, entry.byte_size) {
+                self.evictable_lru
+                    .remove(&(old_frame, old_seq, key.clone()));
+                self.evictable_lru.insert((new_frame, new_seq, key.clone()));
+            }
+            entry.last_used_frame = new_frame;
+            entry.last_used_seq = new_seq;
             self.hits = self.hits.saturating_add(1);
             return true;
         }
-        if let TextureRef::Video { picture_id, .. } = key
-            && let Some((_, entry)) = self.entries.iter_mut().find(|(k, _)| {
-                matches!(k, TextureRef::Video { picture_id: pid, .. } if pid == picture_id)
-            })
+        if let TextureRef::Video { picture_id, .. } = *key
+            && let Some(&frame_index) = self
+                .video_refs
+                .get(&picture_id)
+                .and_then(|frames| frames.iter().next_back())
         {
-            self.access_seq = self.access_seq.wrapping_add(1);
-            entry.last_used_frame = entry.last_used_frame.max(frame_generation);
-            entry.last_used_seq = self.access_seq;
-            self.hits = self.hits.saturating_add(1);
-            return true;
+            let resolved = TextureRef::Video {
+                picture_id,
+                frame_index,
+            };
+            if let Some(entry) = self.entries.get_mut(&resolved) {
+                self.access_seq = self.access_seq.wrapping_add(1);
+                entry.last_used_frame = entry.last_used_frame.max(frame_generation);
+                entry.last_used_seq = self.access_seq;
+                self.hits = self.hits.saturating_add(1);
+                return true;
+            }
         }
         false
     }
 
-    /// Evicts cold evictable textures (`unpin_evictable && last_used_frame < min_pinned_frame`)
-    /// in strict LRU order until `resident_bytes <= max_bytes` or no eligible victims remain.
-    ///
-    /// Returns the evicted keys so dependent caches (e.g. `BakedFilterCache`) can invalidate them.
+    /// Evicts cold evictable standalone textures (`unpin_evictable && byte_size > 0 &&
+    /// last_used_frame < min_pinned_frame`) in strict LRU order directly from `evictable_lru` in
+    /// `O(K log N)` time until `total_resident_bytes() <= max_bytes` or no cold victims remain.
     pub fn evict_cold_below(&mut self, min_pinned_frame: u64) -> Vec<TextureRef> {
+        self.evict_cold_below_target(min_pinned_frame, self.max_bytes)
+    }
+
+    /// Evicts cold evictable standalone textures (`last_used_frame < min_pinned_frame`) directly
+    /// from the front of `evictable_lru` in `O(K log N)` until `total_resident_bytes() <= target_max_bytes`
+    /// or no cold victims remain (never evicting active-frame textures `>= min_pinned_frame`).
+    pub fn evict_cold_below_target(
+        &mut self,
+        min_pinned_frame: u64,
+        target_max_bytes: usize,
+    ) -> Vec<TextureRef> {
         let mut evicted = Vec::new();
-        while self.total_resident_bytes() > self.max_bytes {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.unpin_evictable
-                        && entry.byte_size > 0
-                        && entry.last_used_frame < min_pinned_frame
-                })
-                .min_by_key(|(_, entry)| (entry.last_used_frame, entry.last_used_seq))
-                .map(|(k, _)| k.clone());
-            let Some(victim_key) = victim else {
+        while self.total_resident_bytes() > target_max_bytes {
+            let Some((oldest_frame, _, _)) = self.evictable_lru.first() else {
+                break;
+            };
+            if *oldest_frame >= min_pinned_frame {
+                break;
+            }
+            let Some((_, _, victim_key)) = self.evictable_lru.pop_first() else {
                 break;
             };
             if let Some(removed) = self.entries.remove(&victim_key) {
                 self.resident_bytes = self.resident_bytes.saturating_sub(removed.byte_size);
+                self.index_video_remove(&victim_key);
                 self.evictions = self.evictions.saturating_add(1);
                 evicted.push(victim_key);
             }

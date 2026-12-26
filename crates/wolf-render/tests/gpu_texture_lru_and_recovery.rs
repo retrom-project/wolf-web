@@ -805,3 +805,94 @@ fn gpu_compositor_pin_scene_textures_protects_older_resident_texture_during_uplo
     assert!(compositor.texture_dimensions(&t1).is_none());
     assert!(compositor.texture_dimensions(&t0).is_some());
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-backend"))]
+#[test]
+fn texture_cache_secondary_lru_and_video_indices_maintain_exact_invariants() {
+    let one_mib = 1024 * 1024;
+    let mut cache: GpuTextureCache<u32> = GpuTextureCache::new(4 * one_mib);
+    assert!(cache.invariants_hold());
+
+    // 1. Insert mix of standalone evictable, atlas (byte_size == 0), protected, and Video entries.
+    let img_a = TextureRef::ImagePath("Picture/idx_a.png".into());
+    let img_b = TextureRef::ImagePath("Picture/idx_b.png".into());
+    let img_c = TextureRef::ImagePath("Picture/idx_c.png".into());
+    let atlas_glyph = TextureRef::ImagePath("Picture/atlas_zero_bytes.png".into());
+    let vid_p1_f1 = TextureRef::Video {
+        picture_id: 1,
+        frame_index: 1,
+    };
+    let vid_p1_f2 = TextureRef::Video {
+        picture_id: 1,
+        frame_index: 2,
+    };
+    let vid_p2_f1 = TextureRef::Video {
+        picture_id: 2,
+        frame_index: 1,
+    };
+
+    cache.insert(TextureRef::SolidWhite, 0, 4, 0);
+    cache.insert(img_a.clone(), 1, one_mib, 1);
+    cache.insert(img_b.clone(), 2, one_mib, 1);
+    cache.insert(img_c.clone(), 3, one_mib, 2);
+    cache.insert(atlas_glyph.clone(), 4, 0, 1); // atlas-backed -> NOT in evictable_lru!
+    cache.insert(vid_p1_f1.clone(), 10, 512 * 1024, 1);
+    cache.insert(vid_p1_f2.clone(), 11, 512 * 1024, 2);
+    cache.insert(vid_p2_f1.clone(), 20, 512 * 1024, 2);
+    assert!(cache.invariants_hold());
+    assert_eq!(cache.evictable_lru_len(), 3); // only img_a, img_b, img_c
+    assert_eq!(cache.video_index_len(), 3);
+    assert_eq!(cache.get_video_for_picture(1), Some(&11)); // latest frame_index = 2
+    assert_eq!(
+        cache.video_keys_for_picture(1),
+        vec![vid_p1_f1.clone(), vid_p1_f2.clone()]
+    );
+    assert_eq!(cache.all_video_keys().len(), 3);
+
+    // 2. Video fallback touch via stale frame_index updates latest entry in O(log N) without scan.
+    assert!(cache.touch_for_frame(
+        &TextureRef::Video {
+            picture_id: 1,
+            frame_index: 999,
+        },
+        5
+    ));
+    assert!(cache.invariants_hold());
+
+    // 3. Touch `img_a` to frame 3 -> `img_b` (frame 1) becomes oldest cold victim, then `img_c` (frame 2).
+    assert!(cache.touch_for_frame(&img_a, 3));
+    assert!(cache.invariants_hold());
+
+    // 4. Transition `atlas_glyph` byte_size 0 -> 1 MiB (promotion to standalone) adds it to evictable_lru,
+    //    and transitioning `img_c` byte_size 1 MiB -> 0 removes it from evictable_lru.
+    cache.insert(atlas_glyph.clone(), 40, one_mib, 1);
+    assert_eq!(cache.evictable_lru_len(), 4);
+    assert!(cache.invariants_hold());
+    cache.insert(img_c.clone(), 30, 0, 2);
+    assert_eq!(cache.evictable_lru_len(), 3);
+    assert!(cache.invariants_hold());
+
+    // 5. `evict_cold_below_target` pops directly from front of `evictable_lru` in strict LRU order,
+    //    terminating immediately once `frame >= min_pinned_frame` (never touching frame-3 `img_a`!).
+    let evicted = cache.evict_cold_below_target(3, one_mib);
+    assert_eq!(evicted, vec![img_b.clone(), atlas_glyph.clone()]);
+    assert!(cache.contains_key(&img_a));
+    assert!(cache.contains_key(&img_c)); // byte_size == 0 atlas entry untouched
+    assert!(cache.contains_key(&TextureRef::SolidWhite));
+    assert_eq!(cache.evictable_lru_len(), 1);
+    assert!(cache.invariants_hold());
+
+    // 6. `retain`, `evict_keys`, and `remove` keep both secondary indices strictly consistent.
+    cache.retain(|k, _| !matches!(k, TextureRef::Video { picture_id: 2, .. }));
+    assert_eq!(cache.video_index_len(), 2);
+    assert!(cache.invariants_hold());
+    assert_eq!(cache.evict_keys(&[img_a.clone(), img_c]), 2);
+    assert_eq!(cache.evictable_lru_len(), 0);
+    assert!(cache.invariants_hold());
+    assert_eq!(cache.remove(&vid_p1_f2), Some(11));
+    assert_eq!(cache.get_video_for_picture(1), Some(&10));
+    assert_eq!(cache.remove(&vid_p1_f1), Some(10));
+    assert_eq!(cache.get_video_for_picture(1), None);
+    assert_eq!(cache.video_index_len(), 0);
+    assert!(cache.invariants_hold());
+}

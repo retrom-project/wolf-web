@@ -135,7 +135,8 @@ pub(super) fn classify_fault_risk(code: &str) -> CompatDegradeRisk {
         | "MISSING_FONT"
         | "MISSING_INLINE_ICON"
         | "MISSING_INLINE_IMAGE"
-        | "NATIVE_SAV_MISSING_PICTURE_ASSET" => CompatDegradeRisk::AssetMissing,
+        | "NATIVE_SAV_MISSING_PICTURE_ASSET"
+        | "WORLD_MISSING_MEDIA_ASSET" => CompatDegradeRisk::AssetMissing,
         // Missing script/data/persistence targets that alter control flow, table state, or file
         // expectations MUST remain `LogicHazard` so `StuckDetector` captures downstream soft-locks:
         // - `MISSING_PROGRAM` / `MISSING_COMMON_EVENT` / `MISSING_MAP_EVENT_PAGE`: skips script execution.
@@ -277,14 +278,14 @@ pub(super) fn classify_compat_opcode_error(
             risk: CompatDegradeRisk::Cosmetic,
         }),
         VmError::World(werr) => {
-            let risk = match werr {
+            let (code, risk) = match werr {
                 WorldError::Host(HostError::NotFound(_)) if is_pure_media_asset_opcode(opcode) => {
-                    CompatDegradeRisk::AssetMissing
+                    ("WORLD_MISSING_MEDIA_ASSET", CompatDegradeRisk::AssetMissing)
                 }
-                _ => CompatDegradeRisk::LogicHazard,
+                _ => ("WORLD_COMPAT_DEGRADED", CompatDegradeRisk::LogicHazard),
             };
             Some(CompatDegradation {
-                code: "WORLD_COMPAT_DEGRADED".to_owned(),
+                code: code.to_owned(),
                 message: format!("op={opcode}: {werr}"),
                 risk,
             })

@@ -2,7 +2,9 @@
 //! `classify_compat_opcode_error`), ensuring every enumerated cosmetic, pure missing-asset,
 //! and control-flow/data `LogicHazard` fault code maps to its expected tier.
 
-use super::{CompatDegradeRisk, classify_compat_opcode_error, classify_fault_risk};
+use super::{
+    CompatDegradeRisk, classify_compat_opcode_error, classify_diagnostic_risk, classify_fault_risk,
+};
 use crate::host::HostError;
 use crate::picture::PictureError;
 use crate::save::SaveError;
@@ -37,11 +39,17 @@ fn classify_fault_risk_covers_all_pure_missing_asset_codes() {
         "MISSING_INLINE_ICON",
         "MISSING_INLINE_IMAGE",
         "NATIVE_SAV_MISSING_PICTURE_ASSET",
+        "WORLD_MISSING_MEDIA_ASSET",
     ] {
         assert_eq!(
             classify_fault_risk(code),
             CompatDegradeRisk::AssetMissing,
             "expected AssetMissing for {code}"
+        );
+        assert_eq!(
+            classify_diagnostic_risk(code),
+            CompatDegradeRisk::AssetMissing,
+            "expected classify_diagnostic_risk AssetMissing for {code}"
         );
     }
 }
@@ -112,11 +120,21 @@ fn classify_compat_opcode_error_delegates_strict_fault_and_preserves_hard_caps()
         "Picture/mask.png".into(),
     )));
     let deg_media = classify_compat_opcode_error(150, &world_missing_media).expect("recoverable");
+    assert_eq!(deg_media.code, "WORLD_MISSING_MEDIA_ASSET");
     assert_eq!(deg_media.risk, CompatDegradeRisk::AssetMissing);
+    assert_eq!(
+        classify_diagnostic_risk(&deg_media.code),
+        CompatDegradeRisk::AssetMissing
+    );
 
     let world_missing_csv = VmError::World(WorldError::Host(HostError::NotFound("x.csv".into())));
     let deg_world = classify_compat_opcode_error(256, &world_missing_csv).expect("recoverable");
+    assert_eq!(deg_world.code, "WORLD_COMPAT_DEGRADED");
     assert_eq!(deg_world.risk, CompatDegradeRisk::LogicHazard);
+    assert_eq!(
+        classify_diagnostic_risk(&deg_world.code),
+        CompatDegradeRisk::LogicHazard
+    );
 
     let save_missing = VmError::Save(SaveError::MissingOrForeignSlot("slot1".into()));
     let deg_save = classify_compat_opcode_error(220, &save_missing).expect("recoverable");
@@ -135,30 +153,49 @@ fn classify_compat_opcode_error_delegates_strict_fault_and_preserves_hard_caps()
 fn classify_world_host_not_found_distinguishes_media_opcodes_from_data_opcodes() {
     let not_found = VmError::World(WorldError::Host(HostError::NotFound("missing.dat".into())));
 
-    // Pure visual/audio/font/mask presentation opcodes -> AssetMissing.
+    // Pure visual/audio/font/mask presentation opcodes -> WORLD_MISSING_MEDIA_ASSET (AssetMissing).
     for opcode in [101, 102, 140, 150, 151, 160, 161, 162, 280, 290] {
         let deg = classify_compat_opcode_error(opcode, &not_found).expect("recoverable");
+        assert_eq!(
+            deg.code, "WORLD_MISSING_MEDIA_ASSET",
+            "media opcode {opcode} HostError::NotFound should emit WORLD_MISSING_MEDIA_ASSET"
+        );
         assert_eq!(
             deg.risk,
             CompatDegradeRisk::AssetMissing,
             "media opcode {opcode} HostError::NotFound should classify as AssetMissing"
         );
+        assert_eq!(
+            classify_diagnostic_risk(&deg.code),
+            CompatDegradeRisk::AssetMissing,
+            "downstream classify_diagnostic_risk must preserve AssetMissing for {opcode}"
+        );
     }
 
-    // Data/file/CSV/script/save/map opcodes -> LogicHazard so StuckDetector catches soft-locks.
+    // Data/file/CSV/script/save/map opcodes -> WORLD_COMPAT_DEGRADED (LogicHazard).
     for opcode in [
         122, 130, 210, 220, 221, 222, 241, 250, 251, 252, 255, 256, 257, 300, 1000,
     ] {
         let deg = classify_compat_opcode_error(opcode, &not_found).expect("recoverable");
         assert_eq!(
+            deg.code, "WORLD_COMPAT_DEGRADED",
+            "data/script opcode {opcode} HostError::NotFound must stay WORLD_COMPAT_DEGRADED"
+        );
+        assert_eq!(
             deg.risk,
             CompatDegradeRisk::LogicHazard,
             "data/script opcode {opcode} HostError::NotFound must classify as LogicHazard"
         );
+        assert_eq!(
+            classify_diagnostic_risk(&deg.code),
+            CompatDegradeRisk::LogicHazard,
+            "downstream classify_diagnostic_risk must preserve LogicHazard for {opcode}"
+        );
     }
 
-    // Non-NotFound WorldError on a media opcode still classifies as LogicHazard.
+    // Non-NotFound WorldError on a media opcode still classifies as WORLD_COMPAT_DEGRADED (LogicHazard).
     let db_err = VmError::World(WorldError::DatabaseLimit("overflow".into()));
     let deg_db = classify_compat_opcode_error(150, &db_err).expect("recoverable");
+    assert_eq!(deg_db.code, "WORLD_COMPAT_DEGRADED");
     assert_eq!(deg_db.risk, CompatDegradeRisk::LogicHazard);
 }

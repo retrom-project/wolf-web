@@ -26,6 +26,7 @@ use wolf_core::native_sav::{
     NativeSavExportOptions, NativeSavExportResult, export_snapshot_to_native_sav_with_metadata,
 };
 use wolf_core::render_scene::{RenderScene, TextureRef};
+use wolf_core::text_hook::TextHook;
 use wolf_media::{AudioClip, FontBank, RustySynthMidi, SoftwareMixer, VoiceId};
 use wolf_render::software::SoftwareTexture;
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
@@ -224,6 +225,8 @@ pub struct WebHostBridge {
     device_recovery_count: u32,
     /// Optional host wall clock `(unix_utc_secs, local_tz_offset_secs)` forwarded into `WolfEngine`.
     wall_clock: Option<(i64, i32)>,
+    /// Optional compiled `RTXTTHK1` display-boundary translation hook applied read-only.
+    text_hook: Option<Arc<TextHook>>,
 }
 
 impl WebHostBridge {
@@ -316,6 +319,7 @@ impl WebHostBridge {
             mount_version: None,
             device_recovery_count: 0,
             wall_clock: None,
+            text_hook: None,
         })
     }
 
@@ -343,6 +347,34 @@ impl WebHostBridge {
         if let Some(engine) = self.engine.as_mut() {
             engine.set_wall_clock(unix_utc_secs, local_tz_offset_secs);
         }
+    }
+
+    /// Parse and install a `RTXTTHK1` display-boundary translation hook, enabling Simplified
+    /// Chinese font priority in [`FontBank`] when requested by the payload flags.
+    pub fn set_text_hook(&mut self, bytes: Vec<u8>) -> Result<(), WebHostError> {
+        let hook = Arc::new(TextHook::parse(&bytes)?);
+        let font_priority = hook.font_priority();
+        self.text_hook = Some(Arc::clone(&hook));
+        self.font_bank.set_sc_font_priority(font_priority);
+        if font_priority && !self.fallback_font_registered {
+            self.glyph_fallback_needed = true;
+        }
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_text_hook(Some(hook));
+        }
+        self.font_bank.clear_cache();
+        self.gpu_text_textures.clear();
+        self.animated_text_steps.clear();
+        self.renderer.invalidate_dynamic_text();
+        Ok(())
+    }
+
+    /// Return `true` when the active `RTXTTHK1` text hook requests Simplified Chinese font priority.
+    #[inline]
+    pub fn text_hook_font_priority(&self) -> bool {
+        self.text_hook
+            .as_deref()
+            .is_some_and(TextHook::font_priority)
     }
 
     /// Drain pending host video playback commands emitted by [`WolfEngine`].

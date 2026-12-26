@@ -49,6 +49,7 @@ fn import_roundtrip(raw: &[u8], engine: &WolfEngine, assets: &mut TestAssets) ->
         boot_static_databases: &engine.world.databases,
         vm_config: VmConfig::default(),
         text_encoding: TextEncoding::Auto,
+        text_hook: None,
     };
     match import_native_sav_to_snapshot(raw, &ctx, assets).expect("import should not hard-error") {
         NativeSavImportOutcome::Imported(snap) => *snap,

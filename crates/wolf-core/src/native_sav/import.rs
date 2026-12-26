@@ -19,9 +19,11 @@ use crate::scene::{
     ActiveRoute, ActorAutoFlash, ActorFlash, ActorState, MapParallaxState, MapScene, ScalarTween,
     resolve_fog_image_dimensions,
 };
+use crate::text_hook::TextHook;
 use crate::vm::{Vm, VmConfig};
 use crate::world::{DatabaseBank, WorldState};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use wolf_data::{
     GameConfig, ParseOptions, RouteCommand, Span, TextEncoding, TileSetData, WolfString, parse_map,
 };
@@ -38,6 +40,7 @@ pub(crate) struct NativeSavImportCtx<'a> {
     pub boot_static_databases: &'a DatabaseBank,
     pub vm_config: VmConfig,
     pub text_encoding: TextEncoding,
+    pub text_hook: Option<Arc<TextHook>>,
 }
 
 /// Outcome of attempting to import raw bytes as a playable PC native WOLF `.sav`.
@@ -103,6 +106,7 @@ pub(crate) fn import_decoded_native_sav_to_snapshot(
         .hydrate_from_boot_static(ctx.boot_static_databases);
     world.active_map_id = Some(map_id);
     world.text_encoding = ctx.text_encoding;
+    world.text_hook.clone_from(&ctx.text_hook);
 
     let scene = build_scene_from_native(decoded, &mut world, ctx, assets)?;
     let pictures = build_pictures_from_native(decoded, &scene, &mut world, ctx, assets)?;

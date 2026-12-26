@@ -8,6 +8,7 @@
 mod cache;
 mod metrics;
 mod raster;
+mod sc_priority;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,6 +32,11 @@ use metrics::{
 };
 pub use raster::apply_circular_outline;
 use raster::{PlacedGlyph, compose_placed_glyphs};
+use sc_priority::assess_loaded_sc_face;
+pub use sc_priority::{
+    CjkFontRegion, SC_CORE_COVERAGE_PROBE, SC_EXTENDED_COVERAGE_PROBE, ScFontAssessment,
+    assess_sc_font_bytes, is_cjk_sc_priority_char,
+};
 
 /// Minimum supported WOLF font pixel size.
 pub const MIN_FONT_SIZE_PX: u32 = 2;
@@ -184,6 +190,7 @@ struct LoadedFont {
     font: SharedFontFace,
     families: Vec<String>,
     vertical_metrics: VerticalMetrics,
+    sc_assessment: ScFontAssessment,
 }
 
 impl LoadedFont {
@@ -200,6 +207,7 @@ pub struct FontBank {
     slots: HashMap<usize, FontId>,
     fallbacks: Vec<FontId>,
     system_fallback: Option<FontId>,
+    sc_font_priority: bool,
     cache: GlyphLruCache,
 }
 
@@ -223,8 +231,39 @@ impl FontBank {
             slots: HashMap::new(),
             fallbacks: Vec::new(),
             system_fallback: None,
+            sc_font_priority: false,
             cache: GlyphLruCache::new(config),
         }
+    }
+
+    /// Enables or disables Simplified Chinese CJK glyph priority routing.
+    ///
+    /// When enabled and the selected primary font fails [`ScFontAssessment::is_acceptable_sc`],
+    /// CJK ideographs and CJK punctuation resolve first from the highest-ranked SC font (such as
+    /// the preloaded `NotoSansSC` fallback) while preserving the game font for ASCII/custom symbols.
+    pub fn set_sc_font_priority(&mut self, enabled: bool) {
+        if self.sc_font_priority != enabled {
+            self.sc_font_priority = enabled;
+            self.cache.clear();
+        }
+    }
+
+    /// Returns `true` when Simplified Chinese CJK glyph priority routing is enabled.
+    #[inline]
+    pub const fn sc_font_priority(&self) -> bool {
+        self.sc_font_priority
+    }
+
+    /// Returns the graded Simplified Chinese assessment for a registered [`FontId`].
+    pub fn face_sc_assessment(&self, id: FontId) -> Option<ScFontAssessment> {
+        self.faces.get(id.0).map(|f| f.sc_assessment)
+    }
+
+    /// Returns `true` when `id` passes the Simplified Chinese core coverage probe and is not
+    /// tagged as a non-SC CJK region.
+    pub fn face_supports_sc(&self, id: FontId) -> bool {
+        self.face_sc_assessment(id)
+            .is_some_and(ScFontAssessment::is_acceptable_sc)
     }
 
     /// Number of registered font faces.
@@ -686,10 +725,16 @@ impl FontBank {
                 self.families.entry(norm).or_insert(id);
             }
         }
+        let sc_assessment = assess_loaded_sc_face(
+            font.borrow_owner().as_slice(),
+            face_index,
+            font.borrow_dependent(),
+        );
         self.faces.push(LoadedFont {
             font,
             families: extracted_names,
             vertical_metrics,
+            sc_assessment,
         });
         Ok(id)
     }
@@ -699,7 +744,45 @@ impl FontBank {
         self.faces.get(id.0).map(|f| f.font.borrow_owner())
     }
 
+    /// Resolves the concrete `(FontId, GlyphId)` used for `ch` given `primary_id`.
+    #[cfg(test)]
+    pub(crate) fn resolve_glyph_for_test(&self, primary_id: FontId, ch: char) -> (FontId, GlyphId) {
+        self.resolve_glyph(primary_id, ch)
+    }
+
+    fn preferred_sc_font_id(&self, primary_id: FontId) -> Option<FontId> {
+        let mut best: Option<((u8, usize, bool), FontId)> = None;
+        for (idx, face) in self.faces.iter().enumerate() {
+            let id = FontId(idx);
+            if let Some((tier, ext)) = face.sc_assessment.sc_rank() {
+                let is_sys = self.system_fallback == Some(id);
+                let key = (tier, ext, is_sys);
+                if best.is_none_or(|(best_key, _)| key > best_key) {
+                    best = Some((key, id));
+                }
+            }
+        }
+        if let Some((_, id)) = best {
+            return Some(id);
+        }
+        self.system_fallback.filter(|&fb| {
+            fb != primary_id
+                && !matches!(
+                    self.faces[fb.0].sc_assessment.region,
+                    CjkFontRegion::NonScCjk
+                )
+        })
+    }
+
     fn resolve_glyph(&self, primary_id: FontId, ch: char) -> (FontId, GlyphId) {
+        if self.sc_font_priority
+            && is_cjk_sc_priority_char(ch)
+            && !self.faces[primary_id.0].sc_assessment.is_acceptable_sc()
+            && let Some(sc_id) = self.preferred_sc_font_id(primary_id)
+            && let Some(gid) = face_visible_glyph_id(self.faces[sc_id.0].font_ref(), ch)
+        {
+            return (sc_id, gid);
+        }
         if let Some(primary_gid) = face_visible_glyph_id(self.faces[primary_id.0].font_ref(), ch) {
             return (primary_id, primary_gid);
         }
@@ -848,3 +931,6 @@ mod slot_fallback_tests;
 
 #[cfg(test)]
 mod ttc_sharing_tests;
+
+#[cfg(test)]
+mod sc_priority_tests;

@@ -27,6 +27,7 @@ mod xy_array;
 
 pub use database::DatabaseBank;
 pub(crate) use database_mutate::is_db_oob_error as is_db_compat_degradable_error;
+pub(crate) use expansion::find_matching_closing_bracket;
 pub(crate) use regex::wolf_regex_search;
 pub(crate) use text_utils::wolf_find_substring;
 pub(crate) use vars::resolve_actor_slot;
@@ -394,6 +395,9 @@ pub struct WorldState {
     /// Transient active VM instruction location for on-demand `SysS[55]` (`[読]Ev実行経路`) reads.
     #[serde(skip)]
     pub(crate) current_exec_location: Option<ExecLocation>,
+    /// Optional read-only `RTXTTHK1` display-boundary translation hook (never serialized in saves).
+    #[serde(skip)]
+    pub text_hook: Option<Arc<crate::text_hook::TextHook>>,
 }
 
 const fn default_text_spacing_scale() -> i32 {
@@ -470,6 +474,7 @@ impl Default for WorldState {
             pending_compat_diagnostics: Vec::new(),
             image_rgba_cache: VecDeque::new(),
             current_exec_location: None,
+            text_hook: None,
         }
     }
 }
@@ -752,7 +757,19 @@ impl WorldState {
             pending_compat_diagnostics: Vec::new(),
             image_rgba_cache: VecDeque::new(),
             current_exec_location: None,
+            text_hook: None,
         }
+    }
+
+    /// Installs or clears the read-only `RTXTTHK1` display-boundary translation hook.
+    pub fn set_text_hook(&mut self, hook: Option<Arc<crate::text_hook::TextHook>>) {
+        self.text_hook = hook;
+    }
+
+    /// Borrows the active `RTXTTHK1` display-boundary translation hook, if loaded.
+    #[inline]
+    pub fn text_hook(&self) -> Option<&crate::text_hook::TextHook> {
+        self.text_hook.as_deref()
     }
 
     /// Records `dir` and all of its non-empty ancestor directory prefixes in [`Self::virtual_dirs`].

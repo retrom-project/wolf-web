@@ -181,6 +181,16 @@ impl WolfWebSession {
         self.bridge.is_fallback_font_registered()
     }
 
+    /// Load a compiled `RTXTTHK1` custom translation hook into the session before `boot_game()`.
+    pub fn set_text_hook(&mut self, bytes: Vec<u8>) -> Result<(), JsValue> {
+        self.bridge.set_text_hook(bytes).map_err(to_js_err)
+    }
+
+    /// Return `true` when the active `RTXTTHK1` text hook requests Simplified Chinese font priority.
+    pub fn text_hook_font_priority(&self) -> bool {
+        self.bridge.text_hook_font_priority()
+    }
+
     /// Return `true` when a MIDI track was requested and no SoundFont2 bank is loaded yet.
     pub fn needs_soundfont(&self) -> bool {
         self.bridge.needs_soundfont()

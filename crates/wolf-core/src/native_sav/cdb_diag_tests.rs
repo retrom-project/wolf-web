@@ -162,6 +162,7 @@ fn op220_import_and_direct_slot_load_propagate_corrupt_cdb_diagnostics() {
         boot_static_databases: &engine.world.databases,
         vm_config: VmConfig::default(),
         text_encoding: TextEncoding::Utf8,
+        text_hook: None,
     };
     match import_native_sav_to_snapshot(&corrupt_cdb_sav, &ctx, &mut assets).unwrap() {
         NativeSavImportOutcome::CorruptCdb(diags) => {

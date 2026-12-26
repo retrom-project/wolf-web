@@ -52,4 +52,8 @@ pub enum WebHostError {
     /// Error propagated from `wolf-core` [`wolf_core::engine::WolfEngine`].
     #[error(transparent)]
     Engine(#[from] wolf_core::engine::EngineError),
+
+    /// Error parsing a `RTXTTHK1` custom translation hook payload.
+    #[error(transparent)]
+    TextHook(#[from] wolf_core::text_hook::TextHookError),
 }

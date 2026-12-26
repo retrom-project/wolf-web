@@ -17,6 +17,7 @@ pub mod rich_text;
 pub mod save;
 pub mod scene;
 pub mod stuck;
+pub mod text_hook;
 pub mod tile_actor;
 pub mod video_probe;
 pub mod vm;

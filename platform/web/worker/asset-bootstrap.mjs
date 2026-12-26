@@ -201,6 +201,19 @@ export function createLazyAssetBridge({post, emitDiagnostic}) {
     canLoadFont = Boolean(message.canLoadFont);
     fontLoadState = "idle";
     pendingFontWaiter = null;
+    if (message.textHook !== null && message.textHook !== undefined) {
+      const hookBytes =
+        message.textHook instanceof Uint8Array
+          ? message.textHook
+          : new Uint8Array(message.textHook);
+      message.textHook = null;
+      if (hookBytes.byteLength > 0) {
+        if (typeof session.set_text_hook !== "function") {
+          throw new Error("WOLF_TEXT_HOOK_UNSUPPORTED");
+        }
+        session.set_text_hook(hookBytes);
+      }
+    }
     if (message.font !== null && message.font !== undefined) {
       if (message.font.byteLength === 0) {
         throw new Error("WOLF_FONT_EMPTY");
@@ -231,7 +244,11 @@ export function createLazyAssetBridge({post, emitDiagnostic}) {
     }
     const preBootFontFaces =
       typeof session.font_face_count === "function" ? Number(session.font_face_count()) : -1;
-    if (preBootFontFaces === 0 && canLoadFont && fontLoadState === "idle") {
+    const forceFallbackFont =
+      typeof session.text_hook_font_priority === "function" &&
+      Boolean(session.text_hook_font_priority()) &&
+      !isFallbackFontLoaded(session);
+    if ((preBootFontFaces === 0 || forceFallbackFont) && canLoadFont && fontLoadState === "idle") {
       fontLoadState = "requested";
       await new Promise((resolve, reject) => {
         pendingFontWaiter = {resolve, reject};

@@ -339,6 +339,7 @@ impl WolfEngine {
                     boot_static_databases: &self.boot_static_databases,
                     vm_config: self.vm.config,
                     text_encoding: native_sav_import_ctx,
+                    text_hook: self.world.text_hook.clone(),
                 }),
             };
             self.vm

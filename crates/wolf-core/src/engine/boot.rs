@@ -159,10 +159,12 @@ impl WolfEngine {
         assets: &mut dyn AssetHost,
         saves: &mut dyn SaveStore,
     ) -> Result<(), EngineError> {
+        let prev_text_hook = self.world.text_hook.clone();
         let mut boot_cfg = self.config.clone();
         boot_cfg.render_scale = Some(self.render_scale);
         let mut fresh = Self::boot(assets, saves, boot_cfg)?;
         fresh.config.render_scale = self.config.render_scale;
+        fresh.world.text_hook = prev_text_hook;
         // Sys[120] (`ﾘｾｯﾄ履歴`): `0` fresh boot, `2` returned via `[タイトル画面へ]` (`op=174`).
         fresh.world.systems.set_number(120, 2);
         *self = fresh;

@@ -734,6 +734,7 @@ fn pic_video_wire_order_defaults_free_deform_z_order_and_fade_deleting_roundtrip
         boot_static_databases: &engine.world.databases,
         vm_config: VmConfig::default(),
         text_encoding: TextEncoding::Utf8,
+        text_hook: None,
     };
     let mut reimp = import_decoded_native_sav_to_snapshot(&dec, &ctx, &mut assets).unwrap();
     assert_eq!(reimp.pictures.picture_count(), 4);
@@ -862,6 +863,7 @@ fn chara_hidden_flag_zeroed_active_self_vars_and_leading_neg1_tile_sentinel() {
         boot_static_databases: &engine.world.databases,
         vm_config: VmConfig::default(),
         text_encoding: TextEncoding::Utf8,
+        text_hook: None,
     };
     let reimp_erased =
         import_decoded_native_sav_to_snapshot(&dec_erased, &ctx, &mut assets).unwrap();
@@ -954,11 +956,10 @@ fn native_pc_export_tile_flags_screen_tone_key_assigns_and_mode00_checksum() {
     let mut assets = TestAssets::new();
     let (mut engine, _) = setup_two_map_engine(&mut assets);
     let ts_bytes = assets.read_bytes("BasicData/TileSetData.dat").unwrap();
-    let tilesets =
-        wolf_data::parse_tilesets(&ts_bytes, &wolf_data::ParseOptions::default()).unwrap();
+    let parse_opts = wolf_data::ParseOptions::default();
+    let tilesets = wolf_data::parse_tilesets(&ts_bytes, &parse_opts).unwrap();
     let game_dat_bytes = assets.read_bytes("BasicData/Game.dat").unwrap();
-    let game_config =
-        wolf_data::parse_game(&game_dat_bytes, &wolf_data::ParseOptions::default()).unwrap();
+    let game_config = wolf_data::parse_game(&game_dat_bytes, &parse_opts).unwrap();
 
     // Give active Map 0 distinctive passability/priority flags (`0x0F`, `0x10`, `0x100`, `0x200`).
     let sc = engine.scene.as_mut().unwrap();
@@ -1023,10 +1024,7 @@ fn native_pc_export_tile_flags_screen_tone_key_assigns_and_mode00_checksum() {
     );
     let mut bad_hdr2 = raw.clone();
     bad_hdr2[2] ^= 0x01;
-    assert!(
-        decrypt_native_sav(&bad_hdr2).is_none(),
-        "corrupted mode=0x00 header[2] checksum must be rejected"
-    );
+    assert!(decrypt_native_sav(&bad_hdr2).is_none());
 
     // Wire check: idle 32-byte tone block contains `-1i16, -1i16` at +18..+22 & +28..+32, and
     // default key-assigns `[144, 16, 145, 32, 146, 64]` appear intact!
@@ -1037,17 +1035,13 @@ fn native_pc_export_tile_flags_screen_tone_key_assigns_and_mode00_checksum() {
     assert!(
         plain
             .windows(idle_tone_needle.len())
-            .any(|w| w == idle_tone_needle),
-        "Sec 3 idle 32B screen tone block must write -1 sentinels (never 0/0 idiv crash)"
+            .any(|w| w == idle_tone_needle)
     );
     let keys_needle: Vec<u8> = DEFAULT_NATIVE_KEY_ASSIGNS
         .into_iter()
         .flat_map(i32::to_le_bytes)
         .collect();
-    assert!(
-        plain.windows(keys_needle.len()).any(|w| w == keys_needle),
-        "Sec 3 sver>=101 key-assign block must write default [144,16,145,32,146,64]"
-    );
+    assert!(plain.windows(keys_needle.len()).any(|w| w == keys_needle));
 
     let dec = decode_native_sav_with_encoding(&raw, &engine.world.databases, TextEncoding::Gbk)
         .expect("decode exported sver=128 sav");
@@ -1062,8 +1056,7 @@ fn native_pc_export_tile_flags_screen_tone_key_assigns_and_mode00_checksum() {
         dec.pictures[0]
             .content
             .raw_bytes()
-            .starts_with(&[0x01, 0x03, 0x07, 0x7b]),
-        "exported DynamicText must be compiled into native 0x01 binary rich-text packets"
+            .starts_with(&[0x01, 0x03, 0x07, 0x7b])
     );
     assert_eq!(
         dec.pictures[0]
@@ -1094,7 +1087,7 @@ fn native_pc_export_tile_flags_screen_tone_key_assigns_and_mode00_checksum() {
 
     let ctx = NativeSavImportCtx {
         game_identity: &engine.game_identity,
-        parse_opts: &wolf_data::ParseOptions::default(),
+        parse_opts: &parse_opts,
         game_config: &game_config,
         tilesets: &tilesets,
         viewport: [320, 240],
@@ -1102,6 +1095,7 @@ fn native_pc_export_tile_flags_screen_tone_key_assigns_and_mode00_checksum() {
         boot_static_databases: &engine.world.databases,
         vm_config: VmConfig::default(),
         text_encoding: TextEncoding::Gbk,
+        text_hook: None,
     };
     let reimp = import_decoded_native_sav_to_snapshot(&dec_back, &ctx, &mut assets).unwrap();
     assert_eq!(

@@ -4962,3 +4962,84 @@ test("v0.7 line-budget guard: wolf-worker.mjs <= 398 lines and host/*.mjs <= 600
     assert.ok(lines <= 600, `platform/web/host/${name} must stay <= 600 lines (got ${lines})`);
   }
 });
+
+test("wolf.mjs forwards coreOptions.textHook copy to worker without detaching caller buffer", async () => {
+  const original = Uint8Array.of(0x52, 0x54, 0x58, 0x54, 0x54, 0x48, 0x4b, 0x31);
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") {
+        worker.emit({
+          type: "started",
+          backend: "software2d",
+          fontLoaded: true,
+          fallbackFontLoaded: true,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      }
+    },
+    async ({makeCanvas, postedToWorker}) => {
+      const session = await create({
+        canvas: makeCanvas(),
+        files: [],
+        readFile: async () => new Uint8Array(),
+        textHook: original,
+      });
+      try {
+        const startEntry = postedToWorker.find(e => e.msg.type === "start");
+        assert.ok(startEntry, "expected start message");
+        assert.ok(startEntry.msg.textHook instanceof ArrayBuffer);
+        assert.deepEqual(Array.from(new Uint8Array(startEntry.msg.textHook)), Array.from(original));
+        assert.ok(startEntry.transfer.includes(startEntry.msg.textHook));
+        assert.equal(original.byteLength, 8, "caller Uint8Array must stay intact");
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+test("asset-bootstrap configures textHook before boot and preloads font.ttf when text_hook_font_priority() is true", async () => {
+  const posted = [];
+  const callOrder = [];
+  const bridge = createLazyAssetBridge({
+    post: msg => posted.push(msg),
+    emitDiagnostic: () => {},
+  });
+  let fallbackRegistered = false;
+  const fakeSession = {
+    set_text_hook(bytes) {
+      callOrder.push(`set_text_hook:${bytes.byteLength}`);
+    },
+    autoload_vfs_fonts() {
+      callOrder.push("autoload_vfs_fonts");
+      return 1;
+    },
+    font_face_count() {
+      return 1; // Bundled Japanese font already loaded!
+    },
+    text_hook_font_priority() {
+      return true;
+    },
+    is_fallback_font_registered() {
+      return fallbackRegistered;
+    },
+    register_font(bytes, slot) {
+      callOrder.push(`register_font:${bytes.byteLength}:${slot}`);
+      fallbackRegistered = true;
+    },
+  };
+
+  const hookBuf = Uint8Array.of(1, 2, 3, 4).buffer;
+  bridge.configureFromStart(fakeSession, {canLoadFont: true, textHook: hookBuf});
+  assert.deepEqual(callOrder, ["set_text_hook:4"]);
+
+  const preBootPromise = bridge.ensurePreBootFonts(fakeSession);
+  await new Promise(r => setTimeout(r, 5));
+  assert.deepEqual(posted, [{type: "need-font"}]);
+  bridge.handleFontPayload(fakeSession, {buffer: Uint8Array.of(9, 8, 7).buffer}, false);
+  await preBootPromise;
+  assert.deepEqual(callOrder, ["set_text_hook:4", "autoload_vfs_fonts", "register_font:3:undefined"]);
+});

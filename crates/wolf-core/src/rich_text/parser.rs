@@ -43,6 +43,37 @@ pub fn expand_window_title(
     Ok(text)
 }
 
+/// Read-only display-translated variant of [`expand_window_title`], applying `text_hook`
+/// to the title components and post-expansion fallback without mutating `SysS[60]` / `SysS[80]`.
+pub fn expand_window_title_with_hook(
+    template: &str,
+    game_title: &str,
+    title_plus: &str,
+    software_label: &str,
+    text_hook: Option<&crate::text_hook::TextHook>,
+) -> Result<String, RichTextError> {
+    let Some(hook) = text_hook.filter(|h| h.is_active()) else {
+        return expand_window_title(template, game_title, title_plus, software_label);
+    };
+    let mapped_template = hook.resolve_text(template);
+    let mapped_title = hook.resolve_text(game_title);
+    let mapped_plus = hook.resolve_text(title_plus);
+    let expanded = expand_window_title(
+        mapped_template.as_deref().unwrap_or(template),
+        mapped_title.as_deref().unwrap_or(game_title),
+        mapped_plus.as_deref().unwrap_or(title_plus),
+        software_label,
+    )?;
+    if mapped_template.is_none()
+        && mapped_title.is_none()
+        && mapped_plus.is_none()
+        && let Some(mapped) = hook.resolve_text(&expanded)
+    {
+        return Ok(mapped);
+    }
+    Ok(expanded)
+}
+
 /// Expands WOLF variable tokens (`\cself[n]`, `\v[n]`, `\s[n]`, `\sysS[n]`) while preserving
 /// rich-text display controls (`94FC50` / `94FF3F..94FF50`).
 ///

@@ -166,14 +166,18 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMa
     let n_ev = r.count_i32()?;
     let mut events = Vec::with_capacity(n_ev.min(4096));
     for _ in 0..n_ev {
-        let ch = read_chara(r, sver)?;
-        if sver >= 156 && r.u8()? != 0 {
-            let _ = r.str_u16()?;
+        let mut ch = read_chara(r, sver)?;
+        if sver >= 156 {
+            let flag = r.u8()?;
+            if flag != 0 {
+                ch.event_name_override = Some((flag, r.path_u16()?));
+            }
         }
         events.push(ch);
     }
     let mut zoom = None;
     let mut zoom_tween = None;
+    let mut extra_words = Vec::new();
     if sver >= 114 {
         let mut z = [0i32; 11];
         for slot in &mut z {
@@ -193,7 +197,10 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMa
             });
         }
         let n_extra = r.count_i32()?;
-        r.skip(n_extra.checked_mul(4)?)?;
+        extra_words.reserve(n_extra.min(256));
+        for _ in 0..n_extra {
+            extra_words.push(r.i32()?);
+        }
     }
     Some(NativeMapState {
         map_id,
@@ -208,6 +215,7 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMa
         events,
         zoom,
         zoom_tween,
+        extra_words,
     })
 }
 
@@ -219,14 +227,20 @@ fn read_sec3_system_base(
 ) -> Option<()> {
     r.skip(2)?;
     world.systems.set_number(29, r.i32()?);
-    r.skip(8)?;
+    r.skip(4)?;
+    media.bgm_sdb_index = r.i32()?;
+    media.bgs_sdb_indices.clear();
     if sver < 147 {
-        r.skip(4)?;
+        media.bgs_sdb_indices.push((0, r.i32()?));
     } else {
         let cnt = r.count_i32()?;
-        r.skip(cnt.checked_mul(8)?)?;
+        media.bgs_sdb_indices.reserve(cnt.min(64));
+        for _ in 0..cnt {
+            media.bgs_sdb_indices.push((r.i32()?, r.i32()?));
+        }
     }
-    r.skip(8)?;
+    media.game_speed_scale_bits = r.u32()?;
+    media.system_extra_word = r.i32()?;
     for idx in [0, 1, 2, 3, 4, 17, 18, 19, 7] {
         world.systems.set_number(idx, r.i32()?);
     }
@@ -276,9 +290,9 @@ fn read_sec3_system_base(
     world.systems.set_number(10, r.i32()?);
     world.systems.set_number(14, i32::from(r.i8()?));
     r.skip_if(sver <= 96, 4)?;
-    r.skip(4)?;
+    media.scroll_lock_mask = r.i32()?;
     if sver >= 98 {
-        r.skip(4)?;
+        world.systems.set_number(21, r.i32()?);
         world.systems.set_number(73, r.i32()?);
     }
     Some(())
@@ -392,7 +406,7 @@ fn read_sec3_system_v100_to_v119(
     media: &mut NativeSystemMedia,
 ) -> Option<()> {
     if sver >= 100 {
-        r.skip(4 + 4 + 1)?;
+        media.system_graphic_override = (r.i32()?, r.i32()?, r.u8()?);
         let n_s = r.count_i32()?;
         for _ in 0..n_s {
             let _ = r.str_u32()?;
@@ -404,7 +418,8 @@ fn read_sec3_system_v100_to_v119(
                 world.systems.set_number(87 + i as i32, val);
             }
         }
-        r.skip(12)?;
+        world.systems.set_number(22, r.i32()?);
+        r.skip(8)?;
         world.systems.set_number(59, r.i32()?);
         world.systems.set_number(60, r.i32()?);
     }
@@ -444,7 +459,9 @@ fn read_sec3_system_v100_to_v119(
         }
         world.systems.set_number(74, i32::from(r.u8()? != 0));
     }
-    r.skip_if(sver >= 110, 1)?;
+    if sver >= 110 {
+        media.map_draw_enabled = r.u8()? != 0;
+    }
     if sver >= 119 {
         // `CSystem+0xab4/+0xae4/+0xacc`: legacy custom window/skin path slots unused by modern runtime.
         for _ in 0..3 {
@@ -462,7 +479,7 @@ fn read_sec3_system_v120_to_v136(
     read_sys_i32_if(r, sver, 121, world, 34)?;
     read_sys_i32_if(r, sver, 122, world, 42)?;
     read_sys_i32_if(r, sver, 124, world, 49)?;
-    r.skip_if(sver >= 126, 4)?;
+    read_sys_i32_if(r, sver, 126, world, 23)?;
     read_sys_i32_if(r, sver, 128, world, 121)?;
     if sver >= 129 {
         world.systems.set_number(123, r.i32()?);
@@ -590,7 +607,7 @@ fn read_sec3_system_v137_plus(
         r.skip(4)?; // `CSystem+0xc24`: transient message-frame cache
         world.systems.set_number(26, r.i32()?);
         world.systems.set_number(27, r.i32()?);
-        r.skip(4)?; // `CSystem+0xc78`: native font-handle generation marker
+        world.systems.set_number(138, r.i32()?);
         // GamePro.exe `GetSysString` `0x9f7902`: `CSystem+0xc30` = `SysS[60]` (window title).
         let s60 = r.str_u32()?;
         if !s60.is_empty() {

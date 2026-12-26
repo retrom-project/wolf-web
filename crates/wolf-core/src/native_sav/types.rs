@@ -120,6 +120,11 @@ pub struct NativeChara {
     /// `[Chara+0xba]` `op=173` (`EraseEvent`) flag (`0xa052f2`, `0xa0550c`, `0xa06468`):
     /// `1` when erased on the active map (skips page selection, movement, triggers, and rendering).
     pub hidden_flag: u8,
+    /// `sver >= 158` `[CMapEvent+0x36c/+0x370]` erase-fade timer `[remaining, duration]`
+    /// (`GamePro.exe` `0x9f8a0d`, `0xa05322`, `0xa063b2`). Live `CMapEvent` instances use
+    /// `[-1, -1]` (writing `[0, 0]` erases every map event on frame 1 when
+    /// `behavior_version >= 356`); base `Chara` / `CHero` instances use `[0, 0]`.
+    pub erase_fade: Option<[i32; 2]>,
     /// Map tile graphic ID (`>= 0`) or `-1` when using `graphic` CharaChip.
     pub tile_id: i32,
     pub graphic: NativeSavPath,
@@ -175,14 +180,23 @@ pub struct NativeChara {
     pub offset_y: i32,
     /// `[Chara+0x148]` continuous walk animation override (`290 0x81`, `sver >= 139`).
     pub force_walk_anim: bool,
-    /// `[Chara+0x50]` resting/standing pattern frame (`op 50..52/56..57`, `sver >= 140`).
+    /// `[Chara+0x50]` resting/standing pattern frame (`i16`, `op 50..52/56..57`, `sver >= 140`).
     pub standing_frame: Option<i16>,
+    /// `[Chara+0x52]` page base direction (`i16`, paired with `[Chara+0x50]` in the 4-byte
+    /// `sver >= 140` block, `GamePro.exe` `0x9f94d6` / `0xa0595e`).
+    pub page_base_direction: Option<i16>,
     /// `[Chara+0x1a4..+0x1bc]` pictures attached to this actor (`290 0x341`, `sver >= 147`).
     pub attached_pictures: Vec<NativeAttachedPicture>,
     /// `[Chara+0x78]` route wait / cooldown ticks (`sver >= 148`).
     pub route_wait_frames: i32,
+    /// `[Chara+0x1ec..+0x208]` dynamically cloned map-event page override (`sver >= 150`,
+    /// `tag != 0` followed by 6 `i32`s, `GamePro.exe` `0x9f96bc` / `0x9fb090`).
+    pub dynamic_clone_override: Option<(i32, [i32; 6])>,
     /// `[Chara+0x11c][0]` shadow graphic index (`sver >= 152`, `GamePro.exe` `0x9fb159`, `0xa04e6e`).
     pub shadow_graphic: Option<u8>,
+    /// `[CMapEvent+0x30c]` Section 2 per-event trailing name override (`sver >= 156`,
+    /// `flag != 0` followed by `str_u16`, `GamePro.exe` `0xa080a1`).
+    pub event_name_override: Option<(u8, NativeSavPath)>,
     /// `[Chara+0xd8..+0xe0]` one-shot character flash (`290 0x01`, `sver >= 157`).
     pub flash: Option<NativeActorFlash>,
     /// `[Chara+0xe4..+0xf4]` active character shake (`290 0x11`, `sver >= 157`).
@@ -196,6 +210,7 @@ impl Default for NativeChara {
             half_pos: [0, 0],
             height_offset: 0,
             hidden_flag: 0,
+            erase_fade: None,
             tile_id: -1,
             graphic: NativeSavPath::default(),
             opacity: 255,
@@ -228,9 +243,12 @@ impl Default for NativeChara {
             offset_y: 0,
             force_walk_anim: false,
             standing_frame: Some(1),
+            page_base_direction: None,
             attached_pictures: Vec::new(),
             route_wait_frames: 0,
+            dynamic_clone_override: None,
             shadow_graphic: None,
+            event_name_override: None,
             flash: None,
             shake: None,
         }
@@ -285,6 +303,8 @@ pub struct NativeMapState {
     pub zoom: Option<([i32; 2], i32)>,
     /// Full in-flight scene zoom tween (`sver >= 114`, `Map+0x1eb0..+0x1ed8`).
     pub zoom_tween: Option<NativeZoomTween>,
+    /// Trailing `sver >= 114` map extra `i32` vector (`[CMap+0x1e98..+0x1e9c]`).
+    pub extra_words: Vec<i32>,
 }
 
 /// Decoded Section 3 active BGM/BGS track state (`sver >= 108`).
@@ -353,6 +373,24 @@ pub struct NativeScreenFilters {
 pub struct NativeSystemMedia {
     pub bgm: Option<NativeAudioTrack>,
     pub bgs: Vec<NativeAudioTrack>,
+    /// `[CSystem+0x8dc]` current BGM System DB Type 1 row index (`-1` = none, `-3` = direct file
+    /// path, `>= 0` = System DB Type 1 row; writing `0` triggers missing-BGM errors on reload).
+    pub bgm_sdb_index: i32,
+    /// `[CSystem+0x8e0]` BGS channel -> System DB Type 2 row index pairs (`sver >= 147`;
+    /// `< 147` serializes a single `i32` from slot 0, default `-1`).
+    pub bgs_sdb_indices: Vec<(i32, i32)>,
+    /// `[CSystem+0x0]` native float scale bits (default `1.0f32.to_bits() == 0x3F80_0000`).
+    pub game_speed_scale_bits: u32,
+    /// `[CSystem+0x938]` auxiliary system state word.
+    pub system_extra_word: i32,
+    /// `[CSystem+0x998]` camera scroll lock bitmask (`bit 0 = lock X, bit 1 = lock Y`).
+    pub scroll_lock_mask: i32,
+    /// `sver >= 100` `[CSystem+0x9a4/+0x9a8/+0x9ac]` system graphic override `(sdb_row, param, flag)`
+    /// (default `(-1, 10, 1)`; `sdb_row >= 0` overrides System DB Type 11).
+    pub system_graphic_override: (i32, i32, u8),
+    /// `sver >= 110` `[CSystem+0xafd]` map tile & shadow layer draw enable (`GamePro.exe`
+    /// `0xa04e40`, `0xa04e8e`, `0xa04f8b`, `0xa0ff28`; `false` hides all map tile layers).
+    pub map_draw_enabled: bool,
     /// Section 3 32-byte screen tone & flash block (`Game.exe` `0x8f4..0x914`, `0x4b0398..0x4b057d`).
     pub screen_tone: ScreenToneFlash,
     /// Section 3 `sver >= 101` 24-byte key-assignment table (`6 × i32`, default
@@ -370,6 +408,13 @@ impl Default for NativeSystemMedia {
         Self {
             bgm: None,
             bgs: Vec::new(),
+            bgm_sdb_index: -1,
+            bgs_sdb_indices: vec![(0, -1)],
+            game_speed_scale_bits: 1.0_f32.to_bits(),
+            system_extra_word: 0,
+            scroll_lock_mask: 0,
+            system_graphic_override: (-1, 10, 1),
+            map_draw_enabled: true,
             screen_tone: ScreenToneFlash::default(),
             key_assigns: DEFAULT_NATIVE_KEY_ASSIGNS,
             screen_filters: NativeScreenFilters::default(),

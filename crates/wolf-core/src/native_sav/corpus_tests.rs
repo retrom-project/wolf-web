@@ -364,6 +364,26 @@ fn assert_redecoded_matches(
             redecoded.media.bgs, decoded.media.bgs,
             "{tag} bgs {entry_name}"
         );
+        assert_eq!(
+            redecoded.media.map_draw_enabled, decoded.media.map_draw_enabled,
+            "{tag} map_draw_enabled {entry_name}"
+        );
+        assert_eq!(
+            redecoded.media.bgm_sdb_index, decoded.media.bgm_sdb_index,
+            "{tag} bgm_sdb_index {entry_name}"
+        );
+        assert_eq!(
+            redecoded.media.scroll_lock_mask, decoded.media.scroll_lock_mask,
+            "{tag} scroll_lock_mask {entry_name}"
+        );
+        assert_eq!(
+            redecoded.map.extra_words, decoded.map.extra_words,
+            "{tag} extra_words {entry_name}"
+        );
+        assert_eq!(
+            redecoded.map.events, decoded.map.events,
+            "{tag} map events {entry_name}"
+        );
         for slot in [26, 27, 30, 31, 60, 62, 63, 64, 65, 67] {
             assert_eq!(
                 redecoded.world.systems.string(slot),

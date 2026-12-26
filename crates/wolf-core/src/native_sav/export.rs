@@ -17,10 +17,9 @@ use super::export_sections::{
 use super::reader::NativeSavPath;
 use super::sections_pic::write_sec6_pictures;
 use super::types::{
-    DEFAULT_NATIVE_KEY_ASSIGNS, NativeActorAutoFlash, NativeActorFlash, NativeActorShake,
-    NativeAttachedPicture, NativeAudioTrack, NativeChara, NativeHeroState, NativeMapState,
-    NativeMoveRoute, NativeReplayStream, NativeRouteCommand, NativeScalarTween,
-    NativeScreenFilters, NativeSystemMedia, NativeZoomTween,
+    NativeActorAutoFlash, NativeActorFlash, NativeActorShake, NativeAttachedPicture,
+    NativeAudioTrack, NativeChara, NativeHeroState, NativeMapState, NativeMoveRoute,
+    NativeReplayStream, NativeRouteCommand, NativeScalarTween, NativeSystemMedia, NativeZoomTween,
 };
 use super::writer::{SavWriter, compile_picture_text_bytes, encode_text_bytes};
 use super::{DecodedNativeSav, SAV_MARKER};
@@ -155,6 +154,7 @@ fn active_route_to_native(route: &ActiveRoute) -> (NativeMoveRoute, i16) {
 fn actor_to_native_chara(
     actor: &ActorState,
     id: i32,
+    is_map_event: bool,
     attached_pictures: Vec<NativeAttachedPicture>,
     is_utf8: bool,
     text_encoding: TextEncoding,
@@ -193,11 +193,13 @@ fn actor_to_native_chara(
     // `[Chara+0xba]` is strictly the `op=173` EraseEvent flag (`0xa06468`), never set for
     // active graphicless logic/trigger events or party actors.
     let hidden_flag = u8::from(actor.erased);
+    let erase_fade = Some(if is_map_event { [-1, -1] } else { [0, 0] });
     NativeChara {
         id,
         half_pos: actor.position,
         height_offset: actor.height_offset,
         hidden_flag,
+        erase_fade,
         tile_id: actor.tile_id,
         graphic: NativeSavPath {
             raw: encode_text_bytes(&actor.graphic, is_utf8, text_encoding),
@@ -243,9 +245,12 @@ fn actor_to_native_chara(
         offset_y: actor.offset_y,
         force_walk_anim: actor.force_walk_anim,
         standing_frame: Some(actor.standing_frame),
+        page_base_direction: Some(actor.direction),
         attached_pictures,
         route_wait_frames,
+        dynamic_clone_override: None,
         shadow_graphic: Some(actor.shadow_graphic),
+        event_name_override: None,
         flash: actor.flash.map(|fl| NativeActorFlash {
             channels: fl.channels,
             duration: fl.duration,
@@ -315,13 +320,18 @@ fn export_audio_media(
             bgs.push(track);
         }
     }
+    let bgm_sdb_index = if bgm.is_some() { -3 } else { -1 };
+    let bgs_sdb_indices = if bgs.is_empty() {
+        vec![(0, -1)]
+    } else {
+        bgs.iter().map(|t| (t.channel, -3)).collect()
+    };
     NativeSystemMedia {
         bgm,
         bgs,
-        screen_tone: crate::picture::ScreenToneFlash::default(),
-        key_assigns: DEFAULT_NATIVE_KEY_ASSIGNS,
-        screen_filters: NativeScreenFilters::default(),
-        input_policy: None,
+        bgm_sdb_index,
+        bgs_sdb_indices,
+        ..NativeSystemMedia::default()
     }
 }
 
@@ -347,10 +357,12 @@ fn export_scene_and_hero(
                 events: Vec::new(),
                 zoom: None,
                 zoom_tween: None,
+                extra_words: Vec::new(),
             },
             NativeHeroState {
                 hero: NativeChara {
                     id: -2,
+                    erase_fade: Some([0, 0]),
                     ..NativeChara::default()
                 },
                 followers: Vec::new(),
@@ -383,7 +395,7 @@ fn export_scene_and_hero(
         .map(|(&ev_id, rt)| {
             let aid = ev_id as i32;
             let attached = attached_by_actor.remove(&aid).unwrap_or_default();
-            actor_to_native_chara(&rt.actor, aid, attached, is_utf8, text_encoding)
+            actor_to_native_chara(&rt.actor, aid, true, attached, is_utf8, text_encoding)
         })
         .collect();
     let zoom = zoom_tween.map(|zt| {
@@ -403,10 +415,12 @@ fn export_scene_and_hero(
         events,
         zoom,
         zoom_tween,
+        extra_words: Vec::new(),
     };
 
     let hero_attached = attached_by_actor.remove(&-2).unwrap_or_default();
-    let hero_chara = actor_to_native_chara(&sc.player, -2, hero_attached, is_utf8, text_encoding);
+    let hero_chara =
+        actor_to_native_chara(&sc.player, -2, false, hero_attached, is_utf8, text_encoding);
     let mut followers = Vec::new();
     for idx in 0..5i32 {
         let fid = -3 - idx;
@@ -415,6 +429,7 @@ fn export_scene_and_hero(
             followers.push(actor_to_native_chara(
                 f,
                 fid,
+                false,
                 fol_attached,
                 is_utf8,
                 text_encoding,
@@ -468,6 +483,10 @@ pub fn snapshot_to_decoded_native_sav(
     media.screen_filters = snapshot.pictures.export_native_screen_filters();
     media.key_assigns = key_assigns_from_world(&snapshot.world);
     media.input_policy = Some(snapshot.vm.input_policy);
+    media.scroll_lock_mask = snapshot
+        .scene
+        .as_ref()
+        .map_or(0, |sc| i32::from(sc.camera.lock_mask & 0x03));
 
     let mut world = snapshot.world.clone();
     if world.systems.number(29) == 0 && snapshot.header.tick_count > 0 {

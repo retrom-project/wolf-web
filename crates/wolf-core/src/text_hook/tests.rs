@@ -357,6 +357,46 @@ fn lookup_hierarchy_ruby_controls_speaker_multiline_rare_cjk_and_double_translat
 }
 
 #[test]
+fn multiline_with_inline_controls_prefers_per_line_before_cross_line_segmentation() {
+    let bytes = build_rthk(
+        0,
+        &[],
+        &[],
+        &[
+            ("普通の行", "普通的一行"),
+            ("二行目の会話", "第二行对话"),
+            (
+                r"もう行こう、\c[1]\cself[5]\c[0]！",
+                r"我们走吧，\c[1]\cself[5]\c[0]！",
+            ),
+            ("複数行A\n複数行B", "跨行译文A\n跨行译文B"),
+        ],
+    );
+    let hook = TextHook::parse(&bytes).unwrap();
+
+    // Multi-line message where one line is an exact inline-escape entry must translate ALL lines
+    // rather than short-circuiting via cross-line control segmentation.
+    assert_eq!(
+        hook.resolve_text("普通の行\n二行目の会話\nもう行こう、\\c[1]\\cself[5]\\c[0]！")
+            .as_deref(),
+        Some("普通的一行\n第二行对话\n我们走吧，\\c[1]\\cself[5]\\c[0]！")
+    );
+
+    // Leading display control on line 1 + exact inline-escape entry on line 2 both translate.
+    assert_eq!(
+        hook.resolve_text("\\sp[60]普通の行\nもう行こう、\\c[1]\\cself[5]\\c[0]！")
+            .as_deref(),
+        Some("\\sp[60]普通的一行\n我们走吧，\\c[1]\\cself[5]\\c[0]！")
+    );
+
+    // Cross-line fallback still works when only a whole multi-line entry exists under a leading control.
+    assert_eq!(
+        hook.resolve_text("\\sp[60]複数行A\n複数行B").as_deref(),
+        Some("\\sp[60]跨行译文A\n跨行译文B")
+    );
+}
+
+#[test]
 fn expand_text_for_display_protects_db_keys_and_asset_args_without_mutating_state() {
     let mut world = WorldState::new();
     let (cdb, cdb_proj) = make_single_string_db("KeyCfg", "決定", "キー", "Zキー");

@@ -213,8 +213,8 @@ impl TextHook {
     /// 2. Trimmed match (preserving leading/trailing whitespace)
     /// 3. Speaker prefix `【...】` (standalone or `【speaker】body`)
     /// 4. `\r[base,ruby]` ruby-stripped fallback
-    /// 5. WOLF display control-code segmented fallback (`\c[...]`, `\f[...]`, `\img[...]`, etc.)
-    /// 6. Multi-line per-line fallback
+    /// 5. Multi-line per-line fallback (when `text` contains `\n`)
+    /// 6. WOLF display control-code segmented fallback (`\c[...]`, `\f[...]`, `\img[...]`, etc.)
     pub fn resolve_text(&self, text: &str) -> Option<String> {
         if !self.active || text.is_empty() {
             return None;
@@ -244,10 +244,12 @@ impl TextHook {
         if let Some(mapped) = self.resolve_ruby_stripped(trimmed) {
             return Some(format!("{leading}{mapped}{trailing}"));
         }
-        if let Some(mapped) = self.resolve_control_segmented(text, depth) {
+        if text.contains('\n')
+            && let Some(mapped) = self.resolve_multiline(text, depth)
+        {
             return Some(mapped);
         }
-        self.resolve_multiline(text, depth)
+        self.resolve_control_segmented(text, depth)
     }
 
     fn lookup_direct(&self, text: &str) -> Option<String> {

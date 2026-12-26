@@ -333,11 +333,14 @@ impl Vm {
             let matched = match op {
                 0 => lhs == rhs,
                 1 => lhs != rhs,
-                2 => rhs.is_empty() || crate::world::wolf_find_substring(&lhs, &rhs).is_some(),
-                3 => lhs.starts_with(&rhs),
-                4 => !rhs.is_empty() && crate::world::wolf_find_substring(&lhs, &rhs).is_none(),
-                5 => lhs.ends_with(&rhs),
-                6 => crate::world::wolf_regex_search(&lhs, &rhs).is_some(),
+                // Native WOLF (`GamePro.exe 3.73`): empty needle never matches contains /
+                // starts_with / ends_with (and therefore not-contains is true); op==6 uses
+                // full-string `std::regex_match`.
+                2 => crate::world::wolf_find_substring(&lhs, &rhs).is_some(),
+                3 => !rhs.is_empty() && lhs.starts_with(&rhs),
+                4 => crate::world::wolf_find_substring(&lhs, &rhs).is_none(),
+                5 => !rhs.is_empty() && lhs.ends_with(&rhs),
+                6 => crate::world::wolf_regex_matches(&lhs, &rhs),
                 other => {
                     let msg = format!("unsupported 112 string branch operator {other}");
                     if self.config.execution_mode == ExecutionMode::Strict {

@@ -66,6 +66,14 @@ struct RegexCompiler {
 
 impl RegexCompiler {
     fn compile(pattern: &str) -> Option<CompiledRegex> {
+        Self::compile_with_mode(pattern, false)
+    }
+
+    fn compile_full_match(pattern: &str) -> Option<CompiledRegex> {
+        Self::compile_with_mode(pattern, true)
+    }
+
+    fn compile_with_mode(pattern: &str, full_match: bool) -> Option<CompiledRegex> {
         let (ast, num_groups) = RegexParser::parse(pattern)?;
         let mut compiler = Self {
             insts: Vec::new(),
@@ -73,6 +81,9 @@ impl RegexCompiler {
         };
         compiler.emit(RegexInst::SaveStart(0))?;
         compiler.compile_node(&ast)?;
+        if full_match {
+            compiler.emit(RegexInst::AnchorEnd)?;
+        }
         compiler.emit(RegexInst::SaveEnd(0))?;
         compiler.emit(RegexInst::Match)?;
         Some(CompiledRegex {
@@ -414,6 +425,17 @@ pub(crate) fn wolf_regex_search(haystack: &str, pattern: &str) -> Option<WolfReg
     let (chars, char_bytes) = prepare_haystack_chars(haystack);
     let mut steps = 0usize;
     search_compiled_from(&compiled, &chars, &char_bytes, 0, &mut steps)
+}
+
+/// Returns `true` iff ECMAScript-subset `pattern` matches the entire `haystack` (`std::regex_match`,
+/// matching native `GamePro.exe 3.73` `op=112 op==6`), bounded by [`MAX_REGEX_STEPS`].
+pub(crate) fn wolf_regex_matches(haystack: &str, pattern: &str) -> bool {
+    let Some(compiled) = RegexCompiler::compile_full_match(pattern) else {
+        return false;
+    };
+    let (chars, char_bytes) = prepare_haystack_chars(haystack);
+    let mut steps = 0usize;
+    exec_regex_at(&compiled, &chars, &char_bytes, 0, &mut steps).is_some()
 }
 
 /// Runs up to `max_searches` non-overlapping ECMAScript regex searches inside `haystack` and

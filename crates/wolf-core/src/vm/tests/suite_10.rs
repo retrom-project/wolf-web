@@ -226,3 +226,137 @@ fn pro_op1000_typed_screenshots_overflow_diag_virtual_mkdir_and_haptic_operands(
         ]
     );
 }
+
+#[test]
+fn issue_105_op125_mode2_mouse_pos_native_draw_scale_matrix() {
+    use crate::picture::PictureManager;
+
+    // Matrix verified directly against unmodified Windows GamePro.exe 3.73:
+    // (vw, vh, base_screen_scale, input_xy, expected_xy)
+    type MouseScaleCase = (u32, u32, u32, [i32; 2], [i32; 2]);
+    let cases: &[MouseScaleCase] = &[
+        (320, 240, 1, [240, 60], [120, 30]),
+        (320, 240, 1, [241, 61], [120, 30]),
+        (320, 240, 1, [-10, -20], [0, 0]),
+        (320, 240, 1, [999, 999], [320, 240]),
+        (480, 360, 1, [241, 61], [241, 61]),
+        (480, 360, 1, [999, 999], [480, 360]),
+        (640, 360, 1, [241, 61], [241, 61]),
+        (640, 360, 2, [241, 61], [120, 30]),
+        (640, 360, 2, [999, 999], [499, 360]),
+        (640, 480, 1, [241, 61], [241, 61]),
+        (640, 480, 2, [241, 61], [120, 30]),
+        (640, 480, 2, [999, 999], [499, 480]),
+        (800, 600, 1, [241, 61], [241, 61]),
+        (800, 600, 1, [999, 999], [800, 600]),
+        (1280, 720, 1, [240, 60], [240, 60]),
+        (1280, 720, 1, [640, 480], [640, 480]),
+    ];
+
+    for &(vw, vh, base_scale, [ix, iy], [ex, ey]) in cases {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("op125_scale".into());
+        lib.register_program(
+            prog.clone(),
+            "op125_scale",
+            vec![
+                cmd(125, vec![0x2000_0008, ix, iy], 0, vec![]),
+                cmd(180, vec![1], 0, vec![]),
+                cmd(123, vec![2_000_000, 0x301], 0, vec![]),
+                cmd(123, vec![2_000_001, 0x302], 0, vec![]),
+                cmd(124, vec![2_000_002, 0x3000, 20], 0, vec![]),
+                cmd(124, vec![2_000_003, 0x3000, 21], 0, vec![]),
+            ],
+        );
+        let mut world = WorldState::new();
+        let mut pictures = PictureManager::new(vw, vh).unwrap();
+        pictures.set_base_screen_scale(base_scale);
+        let mut vm = Vm::default();
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        for _ in 0..2 {
+            let mut subs = VmSubsystems {
+                pictures: Some(&mut pictures),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+                .unwrap();
+        }
+        assert_eq!(
+            [world.globals.number(0), world.globals.number(1)],
+            [ex, ey],
+            "op=123 mouse pos mismatch for {vw}x{vh} sc={base_scale} input=({ix},{iy})"
+        );
+        assert_eq!(
+            [world.globals.number(2), world.globals.number(3)],
+            [ex, ey],
+            "op=124 mouse pos mismatch for {vw}x{vh} sc={base_scale} input=({ix},{iy})"
+        );
+        assert_eq!(
+            [world.systems.number(71), world.systems.number(72)],
+            [ex, ey],
+            "Sys[71/72] mismatch for {vw}x{vh} sc={base_scale} input=({ix},{iy})"
+        );
+    }
+}
+
+#[test]
+fn issue_123_op112_empty_string_and_full_string_regex_match_parity() {
+    // Verified directly against unmodified Windows GamePro.exe 3.73:
+    // (lhs, rhs, expected [op0..=op6])
+    let matrix: &[(&str, &str, [i32; 7])] = &[
+        ("hello", "", [0, 1, 0, 0, 1, 0, 0]),
+        ("", "", [1, 0, 0, 0, 1, 0, 1]),
+        ("hello", "hello", [1, 0, 1, 1, 0, 1, 1]),
+        ("hello", "he", [0, 1, 1, 1, 0, 0, 0]),
+        ("hello", "lo", [0, 1, 1, 0, 0, 1, 0]),
+        ("hello", "ell", [0, 1, 1, 0, 0, 0, 0]),
+        ("hello", "^h.*o$", [0, 1, 0, 0, 1, 0, 1]),
+        ("ab", "a|ab", [0, 1, 0, 0, 1, 0, 1]),
+    ];
+
+    assert_eq!(crate::world::wolf_find_substring("hello", ""), None);
+    assert_eq!(crate::world::wolf_find_substring("", ""), None);
+
+    for &(lhs, rhs, expected) in matrix {
+        for rhs_mode in [0u32, 1u32] {
+            let mut cmds = Vec::new();
+            for op in 0u32..7 {
+                let packed = ((op << 28) | (rhs_mode << 24) | 3_000_000) as i32;
+                let (args, strs) = if rhs_mode == 0 {
+                    (vec![1, packed], vec![rhs])
+                } else {
+                    (vec![1, packed, 3_000_001], vec![])
+                };
+                cmds.push(cmd(121, vec![2_000_000 + op as i32, 0, 0, 0x04], 0, vec![]));
+                cmds.push(cmd(112, args, 0, strs));
+                cmds.push(cmd(401, vec![1], 0, vec![]));
+                cmds.push(cmd(121, vec![2_000_000 + op as i32, 1, 0, 0x04], 1, vec![]));
+                cmds.push(cmd(499, vec![], 0, vec![]));
+            }
+            let mut lib = ProgramLibrary::new();
+            let prog = ProgramId::Named("op112_matrix".into());
+            lib.register_program(prog.clone(), "op112_matrix", cmds);
+
+            let mut world = WorldState::new();
+            world.globals.set_string(0, lhs.to_owned()).unwrap();
+            world.globals.set_string(1, rhs.to_owned()).unwrap();
+            let mut vm = Vm::default();
+            vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+                .unwrap();
+            vm.tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
+            .unwrap();
+
+            let actual: [i32; 7] = std::array::from_fn(|i| world.globals.number(i as i32));
+            assert_eq!(
+                actual, expected,
+                "op=112 mismatch for lhs={lhs:?} rhs={rhs:?} rhs_mode={rhs_mode}"
+            );
+        }
+    }
+}

@@ -196,9 +196,14 @@ pub(super) fn write_sec2_map(
         .map_err(|_| SaveError::CorruptSnapshot("map event count exceeds i32::MAX".into()))?;
     w.i32(n_ev);
     for ev in &map.events {
-        write_chara(w, sver, ev)?;
+        write_chara(w, sver, ev, true)?;
         if sver >= 156 {
-            w.u8(0);
+            if let Some((flag, ref name)) = ev.event_name_override {
+                w.u8(flag);
+                w.path_u16(name)?;
+            } else {
+                w.u8(0);
+            }
         }
     }
     if sver >= 114 {
@@ -232,7 +237,12 @@ pub(super) fn write_sec2_map(
         for val in z_words {
             w.i32(val);
         }
-        w.i32(0); // n_extra
+        let n_extra = i32::try_from(map.extra_words.len())
+            .map_err(|_| SaveError::CorruptSnapshot("map extra_words exceeds i32::MAX".into()))?;
+        w.i32(n_extra);
+        for &val in &map.extra_words {
+            w.i32(val);
+        }
     }
     Ok(())
 }
@@ -294,15 +304,25 @@ pub(super) fn write_sec3_system(
     media: &NativeSystemMedia,
 ) -> Result<(), SaveError> {
     let sys = |slot: i32| world.systems.number(slot);
+    let sys_or =
+        |slot: i32, default: i32| world.systems.numbers.get(&slot).copied().unwrap_or(default);
     w.zeros(2);
     w.i32(sys(29));
-    w.zeros(8);
+    w.zeros(4);
+    w.i32(media.bgm_sdb_index);
     if sver < 147 {
-        w.zeros(4);
+        w.i32(media.bgs_sdb_indices.first().map_or(-1, |&(_, v)| v));
     } else {
-        w.i32(0); // cnt
+        let cnt = i32::try_from(media.bgs_sdb_indices.len())
+            .map_err(|_| SaveError::CorruptSnapshot("BGS SDB count exceeds i32::MAX".into()))?;
+        w.i32(cnt);
+        for &(ch, idx) in &media.bgs_sdb_indices {
+            w.i32(ch);
+            w.i32(idx);
+        }
     }
-    w.zeros(8);
+    w.u32(media.game_speed_scale_bits);
+    w.i32(media.system_extra_word);
     for idx in [0, 1, 2, 3, 4, 17, 18, 19, 7] {
         w.i32(sys(idx));
     }
@@ -359,19 +379,22 @@ pub(super) fn write_sec3_system(
     if sver <= 96 {
         w.zeros(4);
     }
-    w.zeros(4);
+    w.i32(media.scroll_lock_mask);
     if sver >= 98 {
-        w.zeros(4);
+        w.i32(sys_or(21, 1));
         w.i32(sys(73));
     }
     if sver >= 100 {
-        w.zeros(9);
+        w.i32(media.system_graphic_override.0);
+        w.i32(media.system_graphic_override.1);
+        w.u8(media.system_graphic_override.2);
         w.i32(0); // n_s
         w.i32(5); // n_i = Sys[87..=91]
         for slot in 87..=91 {
             w.i32(sys(slot));
         }
-        w.zeros(12);
+        w.i32(sys_or(22, 0));
+        w.zeros(8);
         w.i32(sys(59));
         w.i32(sys(60));
     }
@@ -410,7 +433,7 @@ pub(super) fn write_sec3_system(
         w.u8(u8::from(sys(74) != 0));
     }
     if sver >= 110 {
-        w.u8(0);
+        w.u8(u8::from(media.map_draw_enabled));
     }
     if sver >= 119 {
         for _ in 0..3 {
@@ -477,6 +500,8 @@ fn write_sec3_system_tail(
     media: &NativeSystemMedia,
 ) -> Result<(), SaveError> {
     let sys = |slot: i32| world.systems.number(slot);
+    let sys_or =
+        |slot: i32, default: i32| world.systems.numbers.get(&slot).copied().unwrap_or(default);
     if sver >= 121 {
         w.i32(sys(34));
     }
@@ -487,7 +512,7 @@ fn write_sec3_system_tail(
         w.i32(sys(49));
     }
     if sver >= 126 {
-        w.i32(0);
+        w.i32(sys_or(23, 5));
     }
     if sver >= 128 {
         w.i32(sys(121));
@@ -520,7 +545,7 @@ fn write_sec3_system_tail(
         w.i32(0);
         w.i32(sys(26));
         w.i32(sys(27));
-        w.i32(0);
+        w.i32(sys_or(138, -1));
         w.str_u32(world.systems.string(60))?;
         w.i32(FONT_SYS_STRING_SLOTS.len() as i32);
         for slot in FONT_SYS_STRING_SLOTS {
@@ -780,12 +805,12 @@ pub(super) fn write_sec5_hero(
     sver: u16,
     hero: &NativeHeroState,
 ) -> Result<(), SaveError> {
-    write_chara(w, sver, &hero.hero)?;
+    write_chara(w, sver, &hero.hero, false)?;
     let n_fol = i32::try_from(hero.followers.len())
         .map_err(|_| SaveError::CorruptSnapshot("follower count exceeds i32::MAX".into()))?;
     w.i32(n_fol);
     for fol in &hero.followers {
-        write_chara(w, sver, fol)?;
+        write_chara(w, sver, fol, false)?;
     }
     w.u8(u8::from(hero.caterpillar_enabled));
     w.u8(u8::from(hero.party_flag));

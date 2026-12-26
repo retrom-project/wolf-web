@@ -4962,3 +4962,53 @@ test("v0.7 line-budget guard: wolf-worker.mjs <= 398 lines and host/*.mjs <= 600
     assert.ok(lines <= 600, `platform/web/host/${name} must stay <= 600 lines (got ${lines})`);
   }
 });
+
+test("issue #119: host command dispatch + session.exportNativeSave wire options and decode bytes", async () => {
+  const {createHostCommandDispatcher} = await import(
+    new URL("../platform/web/worker/host-command-dispatch.mjs", import.meta.url)
+  );
+  const posted = [];
+  const dispatch = createHostCommandDispatcher({post: msg => posted.push(msg)});
+
+  const seenCalls = [];
+  const fakeBytes = new Uint8Array([0x12, 0x34, 0x00, 0x09, 0xaa, 0x56, 0x55, 0xbb, 0x03]);
+  const fakeB64 = Buffer.from(fakeBytes).toString("base64");
+  const fakeSession = {
+    export_native_sav_with_options_json(optsJson) {
+      seenCalls.push({fn: "with_options", optsJson});
+      return JSON.stringify({
+        data: fakeB64,
+        byteLength: fakeBytes.length,
+        midEventLossyWarning: false,
+        filename: "SaveData02.sav",
+      });
+    },
+  };
+  const res = dispatch.exportNativeSave(fakeSession, {slot: 2});
+  assert.deepEqual(seenCalls, [{fn: "with_options", optsJson: JSON.stringify({slot: 2})}]);
+  assert.equal(res.filename, "SaveData02.sav");
+  assert.equal(res.byteLength, fakeBytes.length);
+  assert.equal(res.midEventLossyWarning, false);
+
+  // Fallback to legacy export_native_sav_json() when options omitted.
+  const legacySession = {
+    export_native_sav_json() {
+      return JSON.stringify({
+        data: fakeB64,
+        byteLength: fakeBytes.length,
+        midEventLossyWarning: true,
+        filename: "SaveData01.sav",
+      });
+    },
+  };
+  const legacyRes = dispatch.exportNativeSave(legacySession);
+  assert.equal(legacyRes.midEventLossyWarning, true);
+  assert.throws(() => dispatch.exportNativeSave(null), /WOLF_STOPPED/);
+
+  // Verify wolf.mjs exposes session.exportNativeSave and decodes base64 to Uint8Array.
+  const wolfSrc = await readFile(new URL("../platform/web/wolf.mjs", import.meta.url), "utf8");
+  assert.match(wolfSrc, /exportNativeSave:\s*async\s*\(options\s*=\s*null\)/);
+  assert.match(wolfSrc, /command\(\s*"export-native-save"/);
+  const workerSrc = await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8");
+  assert.match(workerSrc, /case\s*"export-native-save":/);
+});

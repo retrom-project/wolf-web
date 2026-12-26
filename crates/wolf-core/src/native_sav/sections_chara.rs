@@ -80,8 +80,10 @@ struct CharaTail {
     offset_y: i32,
     force_walk_anim: bool,
     standing_frame: Option<i16>,
+    page_base_direction: Option<i16>,
     attached_pictures: Vec<NativeAttachedPicture>,
     route_wait_frames: i32,
+    dynamic_clone_override: Option<(i32, [i32; 6])>,
     shadow_graphic: Option<u8>,
     flash: Option<NativeActorFlash>,
     shake: Option<NativeActorShake>,
@@ -175,11 +177,14 @@ fn read_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<CharaTail> {
     }
     // GamePro.exe `0xa3f2eb`: `[Chara+0x148]` = `290 0x81` continuous walk animation override.
     let force_walk_anim = if sver >= 139 { r.i32()? != 0 } else { false };
-    let standing_frame = if sver >= 140 {
-        let raw = r.i32()?;
-        (0..=4).contains(&raw).then_some(raw as i16)
+    // GamePro.exe `0x9f94d6` / `0x9fabee` / `0xa05915..0xa0598d`: 4 bytes at `[Chara+0x50]`
+    // encode two `i16` values: `standing_frame` (`+0x50`) and `page_base_direction` (`+0x52`).
+    let (standing_frame, page_base_direction) = if sver >= 140 {
+        let sf = r.i16()?;
+        let base_dir = r.i16()?;
+        (Some(sf), Some(base_dir))
     } else {
-        None
+        (None, None)
     };
     let attached_pictures = if sver >= 147 {
         read_chara_v147_attached(r)?
@@ -187,10 +192,20 @@ fn read_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<CharaTail> {
         Vec::new()
     };
     let route_wait_frames = if sver >= 148 { r.i32()? } else { 0 };
-    if sver >= 150 && r.i32()? != 0 {
-        // `Chara+0x1ec..+0x208`: dynamically cloned map-event page override record (`0x9fb0a0`).
-        r.skip(24)?;
-    }
+    let dynamic_clone_override = if sver >= 150 {
+        // `Chara+0x1ec..+0x208`: dynamically cloned map-event page override record (`0x9fb090`).
+        let tag = r.i32()?;
+        if tag != 0 {
+            Some((
+                tag,
+                [r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?],
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // GamePro.exe `0x9fb159` / `0xa04e6e`: `[Chara+0x11c][0]` shadow graphic index (`0..=255`).
     let shadow_graphic = if sver >= 152 {
         Some((r.i32()? & 0xFF) as u8)
@@ -210,8 +225,10 @@ fn read_chara_tail(r: &mut SavReader<'_>, sver: u16) -> Option<CharaTail> {
         offset_y,
         force_walk_anim,
         standing_frame,
+        page_base_direction,
         attached_pictures,
         route_wait_frames,
+        dynamic_clone_override,
         shadow_graphic,
         flash,
         shake,
@@ -224,8 +241,12 @@ pub(super) fn read_chara(r: &mut SavReader<'_>, sver: u16) -> Option<NativeChara
     let half_y = r.i32()?;
     let height_offset = r.i32()?;
     let hidden_flag = r.u8()?;
-    // `CMapEvent+0x36c/+0x370` (`0x960e00..0x960e3a`): subclass page-override virtual slots (0 on base/hero).
-    r.skip_if(sver >= 158, 8)?;
+    // `CMapEvent+0x36c/+0x370` (`0x9f8a0d`, `0xa05322`, `0xa063b2`): erase-fade `[rem, dur]`.
+    let erase_fade = if sver >= 158 {
+        Some([r.i32()?, r.i32()?])
+    } else {
+        None
+    };
     let tile_id = r.i32()?;
     let graphic = r.path_u16()?;
     let opacity = r.i16()?;
@@ -298,6 +319,7 @@ pub(super) fn read_chara(r: &mut SavReader<'_>, sver: u16) -> Option<NativeChara
         half_pos: [half_x, half_y],
         height_offset,
         hidden_flag,
+        erase_fade,
         tile_id,
         graphic,
         opacity,
@@ -330,9 +352,12 @@ pub(super) fn read_chara(r: &mut SavReader<'_>, sver: u16) -> Option<NativeChara
         offset_y: tail.offset_y,
         force_walk_anim: tail.force_walk_anim,
         standing_frame: tail.standing_frame,
+        page_base_direction: tail.page_base_direction,
         attached_pictures: tail.attached_pictures,
         route_wait_frames: tail.route_wait_frames,
+        dynamic_clone_override: tail.dynamic_clone_override,
         shadow_graphic: tail.shadow_graphic,
+        event_name_override: None,
         flash: tail.flash,
         shake: tail.shake,
     })
@@ -384,7 +409,8 @@ fn write_chara_tail(w: &mut SavWriter, sver: u16, ch: &NativeChara) -> Result<()
         w.i32(i32::from(ch.force_walk_anim));
     }
     if sver >= 140 {
-        w.i32(i32::from(ch.standing_frame.unwrap_or(1)));
+        w.i16(ch.standing_frame.unwrap_or(1));
+        w.i16(ch.page_base_direction.unwrap_or(ch.direction));
     }
     if sver >= 147 {
         let mut buckets: [Vec<(i32, bool)>; 4] = Default::default();
@@ -405,7 +431,14 @@ fn write_chara_tail(w: &mut SavWriter, sver: u16, ch: &NativeChara) -> Result<()
         w.i32(ch.route_wait_frames);
     }
     if sver >= 150 {
-        w.i32(0);
+        if let Some((tag, vals)) = ch.dynamic_clone_override {
+            w.i32(tag);
+            for v in vals {
+                w.i32(v);
+            }
+        } else {
+            w.i32(0);
+        }
     }
     if sver >= 152 {
         w.i32(i32::from(ch.shadow_graphic.unwrap_or(0)));
@@ -436,14 +469,23 @@ fn write_chara_tail(w: &mut SavWriter, sver: u16, ch: &NativeChara) -> Result<()
     Ok(())
 }
 
-pub(super) fn write_chara(w: &mut SavWriter, sver: u16, ch: &NativeChara) -> Result<(), SaveError> {
+pub(super) fn write_chara(
+    w: &mut SavWriter,
+    sver: u16,
+    ch: &NativeChara,
+    is_map_event: bool,
+) -> Result<(), SaveError> {
     w.i32(ch.id);
     w.i32(ch.half_pos[0]);
     w.i32(ch.half_pos[1]);
     w.i32(ch.height_offset);
     w.u8(ch.hidden_flag);
     if sver >= 158 {
-        w.zeros(8);
+        let [rem, dur] = ch
+            .erase_fade
+            .unwrap_or(if is_map_event { [-1, -1] } else { [0, 0] });
+        w.i32(rem);
+        w.i32(dur);
     }
     w.i32(ch.tile_id);
     w.path_u16(&ch.graphic)?;

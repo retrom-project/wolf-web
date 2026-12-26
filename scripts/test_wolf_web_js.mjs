@@ -3436,7 +3436,7 @@ test("Batch C (1): asset-loader.mjs streaming WASM MIME fallback, Cache API auto
     {phase: "font", asset: "font.ttf", onLoadProgress: ev => noBodyProgress.push(ev)},
   );
   assert.equal(buf.byteLength, 3);
-  assert.deepEqual(noBodyProgress, [{phase: "font", asset: "font.ttf", loadedBytes: 3, totalBytes: 3}]);
+  assert.deepEqual(noBodyProgress, [{phase: "font", asset: "font.ttf", loadedBytes: 3, totalBytes: 3, fromCache: false}]);
 });
 
 test("Batch C (2): viewport-manager.mjs handles integer/fit/stretch geometry, pointer mapping, maxDevicePixelRatio, fullscreen fallback, and orientation lock", async () => {
@@ -3737,7 +3737,7 @@ test("Batch C (3 & 4): safe-area-inset avoidance on virtual keys & dialogs, sess
         await session.exitFullscreen();
         assert.equal(session.isFullscreen(), false);
         assert.deepEqual(progressEvents, [
-          {phase: "wasm", asset: "wolf_bg.wasm", loadedBytes: 512, totalBytes: 1024},
+          {phase: "wasm", asset: "wolf_bg.wasm", loadedBytes: 512, totalBytes: 1024, fromCache: false},
         ]);
         assert.ok(diagEvents.some(d => d.code === "WOLF_WASM_STREAMING_FALLBACK" && d.severity === "cosmetic"));
         assert.ok(workerRef !== null);
@@ -5305,4 +5305,371 @@ test("v0.8 Batch A.4: viewport-manager restores initial aspectRatio on dispose a
     [4, 8],
     "0-byte chunks must be skipped without stalling or emitting duplicate progress events",
   );
+});
+
+test("v0.8 Batch C: asset-loader fromCache progress, monotonic video.peakResidentBytes, and browser_smoke parsers", async () => {
+  const {createAssetLoader} = await import("../platform/web/host/asset-loader.mjs");
+  const {sanitizeDiagnosticReport} = await import("../platform/web/host/diagnostic-report.mjs");
+  const {parseArgs, parseBrowserInputScript} = await import("./browser_smoke.mjs");
+
+  // 1. asset-loader fromCache propagation on cache miss vs cache hit (versioned + ETag 304)
+  const store = new Map();
+  const mockCache = {
+    async match(url) {
+      const entry = store.get(url);
+      return entry ? entry.clone() : undefined;
+    },
+    async put(url, resp) {
+      const buf = await resp.arrayBuffer();
+      store.set(
+        url,
+        new Response(buf, {status: resp.status, headers: resp.headers}),
+      );
+    },
+  };
+  const mockCaches = {
+    async open() {
+      return mockCache;
+    },
+  };
+  const minimalWasm = Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00);
+  let networkCalls = 0;
+  const progressA = [];
+  const loaderVersioned = createAssetLoader({
+    assetCache: "auto",
+    assetCacheVersion: "v0.8.0-test",
+    cachesImpl: mockCaches,
+    onLoadProgress: ev => progressA.push(ev),
+    fetchImpl: async () => {
+      networkCalls += 1;
+      return new Response(minimalWasm, {
+        status: 200,
+        headers: {
+          "content-type": "application/wasm",
+          "content-length": String(minimalWasm.byteLength),
+          etag: '"v1"',
+        },
+      });
+    },
+    wasmImpl: {
+      async compileStreaming(respPromise) {
+        const r = await respPromise;
+        await r.arrayBuffer();
+        return {ok: true};
+      },
+      async compile(buf) {
+        return {len: buf.byteLength};
+      },
+    },
+  });
+
+  // First load: network miss -> fromCache === false
+  await loaderVersioned.compileWasm("https://example.test/wolf_bg.wasm", {asset: "wolf_bg.wasm"});
+  assert.equal(networkCalls, 1);
+  assert.ok(progressA.length > 0);
+  assert.equal(progressA.every(ev => ev.fromCache === false), true);
+
+  // Second load: Cache API hit -> fromCache === true, zero extra network calls
+  const progressB = [];
+  const loaderHit = createAssetLoader({
+    assetCache: "auto",
+    assetCacheVersion: "v0.8.0-test",
+    cachesImpl: mockCaches,
+    onLoadProgress: ev => progressB.push(ev),
+    fetchImpl: async () => {
+      networkCalls += 1;
+      throw new Error("should not hit network on versioned cache hit");
+    },
+    wasmImpl: {
+      async compileStreaming(respPromise) {
+        const r = await respPromise;
+        await r.arrayBuffer();
+        return {ok: true};
+      },
+    },
+  });
+  await loaderHit.compileWasm("https://example.test/wolf_bg.wasm", {asset: "wolf_bg.wasm"});
+  assert.equal(networkCalls, 1);
+  assert.ok(progressB.length > 0);
+  assert.equal(progressB.every(ev => ev.fromCache === true), true);
+
+  // ETag 304 revalidation -> fromCache === true on fetchArrayBuffer
+  const progress304 = [];
+  const loaderEtag = createAssetLoader({
+    assetCache: "auto",
+    cachesImpl: mockCaches,
+    onLoadProgress: ev => progress304.push(ev),
+    fetchImpl: async (_url, init) => {
+      if (init?.headers?.["If-None-Match"] === '"v1"') {
+        return new Response(null, {status: 304});
+      }
+      return new Response(minimalWasm, {
+        status: 200,
+        headers: {"content-length": String(minimalWasm.byteLength), etag: '"v1"'},
+      });
+    },
+  });
+  await loaderEtag.fetchArrayBuffer("https://example.test/wolf_bg.wasm", {asset: "wolf_bg.wasm"});
+  assert.ok(progress304.length > 0);
+  assert.equal(progress304.every(ev => ev.fromCache === true), true);
+
+  // 2. diagnostic-report video.peakResidentBytes allowlist & monotonic tracking in wolf.mjs
+  const sanitizedPeak = sanitizeDiagnosticReport({
+    video: {
+      activeStreams: 0,
+      residentBytes: 0,
+      peakResidentBytes: 1_048_576,
+      secretPath: "/tmp/do-not-leak.ogv",
+    },
+  });
+  assert.deepEqual(sanitizedPeak.video, {
+    activeStreams: 0,
+    residentBytes: 0,
+    peakResidentBytes: 1_048_576,
+  });
+  // If peakResidentBytes < residentBytes or missing, sanitizeDiagnosticReport promotes >= residentBytes.
+  const sanitizedFloor = sanitizeDiagnosticReport({
+    video: {activeStreams: 1, residentBytes: 524_288, peakResidentBytes: -5},
+  });
+  assert.equal(sanitizedFloor.video.peakResidentBytes, 524_288);
+
+  // Live host session test: OGV stream peaks at 2 MiB then closes to 0 -> peakResidentBytes stays 2 MiB,
+  // and load-progress message forwards `fromCache` cleanly.
+  const hostProgressEvents = [];
+  let ogvWorkerMock = null;
+  let mainWorkerMock = null;
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (worker.opts?.name === "Retrom WOLF OGV") {
+        ogvWorkerMock = worker;
+        if (msg.type === "init") {
+          worker.emit({type: "ready"});
+        } else if (msg.type === "open") {
+          worker.emit({
+            type: "opened",
+            pictureId: msg.pictureId,
+            width: 32,
+            height: 24,
+            fps: 30,
+            durationMs: 1000,
+            hasAudio: false,
+            audioSampleRate: 0,
+            generation: 1,
+            residentBytes: 2_097_152,
+            ogvStats: {activeStreams: 1, residentBytes: 2_097_152},
+          });
+        } else if (msg.type === "close") {
+          worker.emit({
+            type: "closed",
+            pictureId: msg.pictureId,
+            ogvStats: {activeStreams: 0, residentBytes: 0},
+          });
+        }
+        return;
+      }
+      mainWorkerMock = worker;
+      if (msg.type === "start") {
+        worker.emit({
+          type: "load-progress",
+          phase: "wasm",
+          asset: "wolf_bg.wasm",
+          loadedBytes: 1024,
+          totalBytes: 1024,
+          fromCache: true,
+        });
+        worker.emit({
+          type: "started",
+          backend: "webgl2",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 10,
+        });
+      } else if (msg.type === "export-diagnostic-report") {
+        worker.emit({
+          type: "result",
+          id: msg.id,
+          value: {
+            wolfWebVersion: "0.7.0",
+            abi: "wolf-host-v1",
+            backend: "WebGL2",
+            frames: 10,
+            viewport: [320, 240],
+          },
+        });
+      }
+    },
+    async ({makeCanvas}) => {
+      const session = await create({
+        canvas: makeCanvas(),
+        files: [{path: "Data/Picture/intro.ogv", size: 4096}],
+        readFile: async () => new Uint8Array(64),
+        loadOgvDecoder: async () => minimalWasm.slice().buffer,
+        onLoadProgress: ev => hostProgressEvents.push(ev),
+      });
+      try {
+        assert.equal(hostProgressEvents.length, 1);
+        assert.equal(hostProgressEvents[0].fromCache, true);
+        assert.equal(hostProgressEvents[0].asset, "wolf_bg.wasm");
+
+        // Open OGV stream -> peaks at 2 MiB
+        const oggTheora = new Uint8Array(48);
+        oggTheora.set([0x4f, 0x67, 0x67, 0x53], 0);
+        oggTheora.set([0x80, 0x74, 0x68, 0x65, 0x6f, 0x72, 0x61], 28);
+        mainWorkerMock.emit({
+          type: "video-open",
+          pictureId: 7,
+          path: "Data/Picture/intro.ogv",
+          looping: false,
+          vmTimeMs: 0,
+          buffer: oggTheora.buffer,
+        });
+        await new Promise(r => setTimeout(r, 20));
+        assert.ok(ogvWorkerMock !== null);
+        const midReport = await session.exportDiagnosticReport();
+        assert.equal(midReport.video.activeStreams, 1);
+        assert.equal(midReport.video.residentBytes, 2_097_152);
+        assert.equal(midReport.video.peakResidentBytes, 2_097_152);
+
+        // Close OGV stream -> activeStreams & residentBytes return to 0, peakResidentBytes stays 2 MiB!
+        mainWorkerMock.emit({type: "video-close", pictureId: 7});
+        await new Promise(r => setTimeout(r, 20));
+        const postReport = await session.exportDiagnosticReport();
+        assert.equal(postReport.video.activeStreams, 0);
+        assert.equal(postReport.video.residentBytes, 0);
+        assert.equal(postReport.video.peakResidentBytes, 2_097_152);
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
+  // 3. browser_smoke.mjs parseBrowserInputScript & parseArgs unit tests
+  assert.deepEqual(parseBrowserInputScript(""), {events: [], scriptEndMs: 0});
+  const parsed = parseBrowserInputScript(
+    "15:confirm:4, 250ms:enter:100ms, 30:key:0xD3:2, 40:mouse:160:120:6, 50:click:100:80, 60:rclick:200:90:120ms, 70:mouse:12:34:middle:3",
+  );
+  assert.equal(parsed.events.length, 7);
+  assert.deepEqual(parsed.events[0], {
+    kind: "key",
+    startMs: 250,
+    holdMs: 67,
+    code: "KeyZ",
+    key: "z",
+  });
+  assert.deepEqual(parsed.events[1], {
+    kind: "key",
+    startMs: 250,
+    holdMs: 100,
+    code: "Enter",
+    key: "Enter",
+  });
+  assert.deepEqual(parsed.events[2], {
+    kind: "key",
+    startMs: 500,
+    holdMs: 33,
+    code: "Delete",
+    key: "Delete",
+    dik: 0xd3,
+  });
+  assert.deepEqual(parsed.events[3], {
+    kind: "pointer",
+    startMs: 667,
+    holdMs: 100,
+    x: 160,
+    y: 120,
+    button: "move",
+  });
+  assert.deepEqual(parsed.events[4], {
+    kind: "pointer",
+    startMs: 833,
+    holdMs: 33,
+    x: 100,
+    y: 80,
+    button: "left",
+  });
+  assert.deepEqual(parsed.events[5], {
+    kind: "pointer",
+    startMs: 1000,
+    holdMs: 120,
+    x: 200,
+    y: 90,
+    button: "right",
+  });
+  assert.deepEqual(parsed.events[6], {
+    kind: "pointer",
+    startMs: 1167,
+    holdMs: 50,
+    x: 12,
+    y: 34,
+    button: "middle",
+  });
+  assert.equal(parsed.scriptEndMs, 1217);
+
+  for (const badSpec of [
+    "10:confirm:0",
+    "10:confirm:0ms",
+    "10:bogus:2",
+    "10:confirm",
+    "10:confirm:2,",
+    "-5:confirm:2",
+    "10:key:999:2",
+    "10:key:0x77:2",
+    "10:click:NaN:10",
+    "10:mouse:10:20:bogus:2",
+  ]) {
+    assert.throws(() => parseBrowserInputScript(badSpec), `expected syntax error for ${badSpec}`);
+  }
+
+  const parsedShort = parseArgs([
+    "--candidate",
+    "/tmp/cand",
+    "--input-script",
+    "15:confirm:4",
+    "--scaling-mode",
+    "integer",
+    "--max-dpr",
+    "2",
+    "--allow-compat-warnings",
+    "--http-wasm",
+    "--dump-diag-report",
+    "/tmp/diag.json",
+    "--game-path",
+    "/tmp/game.zip",
+  ]);
+  assert.equal(parsedShort.candidate, "/tmp/cand");
+  assert.equal(parsedShort.gamePath, "/tmp/game.zip");
+  assert.equal(parsedShort.gameZip, "/tmp/game.zip");
+  assert.equal(parsedShort.dumpDiagReport, "/tmp/diag.json");
+  assert.equal(parsedShort.scalingMode, "integer");
+  assert.equal(parsedShort.maxDpr, 2);
+  assert.equal(parsedShort.allowCompatWarnings, true);
+  assert.equal(parsedShort.httpWasm, true);
+  assert.equal(parsedShort.ticksWaitMs, 900);
+
+  const parsedLong = parseArgs(["--candidate", "/tmp/cand", "--input-script", "60:confirm:30"]);
+  assert.equal(parsedLong.ticksWaitMs, 2000);
+
+  const parsedExplicitWait = parseArgs([
+    "--candidate",
+    "/tmp/cand",
+    "--input-script",
+    "60:confirm:30",
+    "--wait-ms",
+    "1200",
+  ]);
+  assert.equal(parsedExplicitWait.ticksWaitMs, 1200);
+
+  for (const badArgs of [
+    [],
+    ["--candidate", "/tmp/cand", "--scaling-mode", "bogus"],
+    ["--candidate", "/tmp/cand", "--max-dpr", "0"],
+    ["--candidate", "/tmp/cand", "--wait-ms", "-1"],
+    ["--candidate", "/tmp/cand", "--unknown-flag"],
+    ["--candidate"],
+  ]) {
+    assert.throws(() => parseArgs(badArgs), `expected parseArgs error for ${JSON.stringify(badArgs)}`);
+  }
 });

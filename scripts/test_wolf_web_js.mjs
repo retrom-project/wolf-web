@@ -5310,7 +5310,12 @@ test("v0.8 Batch A.4: viewport-manager restores initial aspectRatio on dispose a
 test("v0.8 Batch C: asset-loader fromCache progress, monotonic video.peakResidentBytes, and browser_smoke parsers", async () => {
   const {createAssetLoader} = await import("../platform/web/host/asset-loader.mjs");
   const {sanitizeDiagnosticReport} = await import("../platform/web/host/diagnostic-report.mjs");
-  const {parseArgs, parseBrowserInputScript} = await import("./browser_smoke.mjs");
+  const {
+    assertValidSaveThumbnail,
+    expectedRenderScale,
+    parseArgs,
+    parseBrowserInputScript,
+  } = await import("./browser_smoke.mjs");
 
   // 1. asset-loader fromCache propagation on cache miss vs cache hit (versioned + ETag 304)
   const store = new Map();
@@ -5733,4 +5738,45 @@ test("v0.8 Batch C: asset-loader fromCache progress, monotonic video.peakResiden
   assert.equal(startMessages.length, 2);
   assert.equal(startMessages[0].textEncoding, "gbk");
   assert.equal(startMessages[1].textEncoding, "auto");
+
+  // Save thumbnail render-scale validation honors runtime `diagReport.runtime.renderScale`
+  // (e.g. WOLF Pro `854x480` with `cfg[14]=2` 2x supersampling -> `1708x960`) while rejecting mismatches.
+  assert.equal(expectedRenderScale({width: 854, height: 480}, {runtime: {renderScale: 2}}), 2);
+  assert.equal(expectedRenderScale({width: 854, height: 480}, null), 1);
+  assert.equal(expectedRenderScale({width: 320, height: 240}, null), 2);
+  assertValidSaveThumbnail({
+    shotIsPng: true,
+    size: {width: 854, height: 480},
+    shotWidth: 1708,
+    shotHeight: 960,
+    nonBlackPixels: 500_000,
+    brightPixels: 250_000,
+    diagReport: {runtime: {renderScale: 2}},
+  });
+  assert.throws(
+    () =>
+      assertValidSaveThumbnail({
+        shotIsPng: true,
+        size: {width: 854, height: 480},
+        shotWidth: 854,
+        shotHeight: 480,
+        nonBlackPixels: 100_000,
+        brightPixels: 50_000,
+        diagReport: {runtime: {renderScale: 2}},
+      }),
+    /expected screenshot width 1708/,
+  );
+  assert.throws(
+    () =>
+      assertValidSaveThumbnail({
+        shotIsPng: true,
+        size: {width: 854, height: 480},
+        shotWidth: 1708,
+        shotHeight: 960,
+        nonBlackPixels: 500_000,
+        brightPixels: 250_000,
+        diagReport: {runtime: {renderScale: 1}},
+      }),
+    /expected screenshot width 854/,
+  );
 });

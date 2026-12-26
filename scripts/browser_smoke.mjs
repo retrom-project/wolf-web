@@ -978,11 +978,15 @@ function buildDiagSummary(diagReport) {
   };
 }
 
-function expectedRenderScale(size) {
+export function expectedRenderScale(size, diagReport = null) {
+  const reported = Number(diagReport?.runtime?.renderScale);
+  if (Number.isInteger(reported) && reported >= 1 && reported <= 4) {
+    return reported;
+  }
   return size.width <= 480 && size.height <= 360 ? 2 : 1;
 }
 
-function assertValidSaveThumbnail(result, opts = {}) {
+export function assertValidSaveThumbnail(result, opts = {}) {
   assert.equal(result.shotIsPng, true, "expected PNG magic header from session.screenshot()");
   if (opts.scalingMode || opts.maxDpr != null) {
     assert.ok(
@@ -990,7 +994,7 @@ function assertValidSaveThumbnail(result, opts = {}) {
       `expected positive screenshot dimensions under custom viewport scaling/DPR, got ${result.shotWidth}x${result.shotHeight}`,
     );
   } else {
-    const scale = expectedRenderScale(result.size);
+    const scale = expectedRenderScale(result.size, result.diagReport);
     const expectedWidth = result.size.width * scale;
     const expectedHeight = result.size.height * scale;
     assert.equal(

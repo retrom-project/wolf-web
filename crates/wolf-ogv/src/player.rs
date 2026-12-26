@@ -23,8 +23,6 @@ pub enum DecodeVideoResult {
     DecodedFrame = 1,
     /// A 0-byte duplicate/dropped frame advanced PTS while keeping previous RGBA pixels unchanged.
     DuplicateFrame = 2,
-    /// Streaming decoder requires additional input chunks before the next frame can be decoded.
-    NeedMoreData = 3,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -429,7 +427,7 @@ impl OgvPlayer {
             // converts that held frame!
             let is_exact_target = self.next_frame_index == target_frame;
             match self.decode_video_frame(!is_exact_target)? {
-                DecodeVideoResult::Eof | DecodeVideoResult::NeedMoreData => break,
+                DecodeVideoResult::Eof => break,
                 DecodeVideoResult::DecodedFrame => {
                     decoded_any = true;
                     if is_exact_target {
@@ -465,7 +463,9 @@ impl OgvPlayer {
         self.last_audio_pts_ms =
             track.next_sample_index as f64 * 1000.0 / f64::from(track.sample_rate);
         let max_samples = max_frames.saturating_mul(2);
-        self.audio_out_buf.reserve(max_samples);
+        self.audio_out_buf
+            .try_reserve(max_samples)
+            .map_err(|_| format!("failed to reserve {max_samples} OGV audio output samples"))?;
 
         while self.audio_out_buf.len() < max_samples {
             if track.pending_offset < track.pending_stereo.len() {

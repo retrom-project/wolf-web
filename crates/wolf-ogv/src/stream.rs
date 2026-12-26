@@ -58,6 +58,30 @@ pub enum StreamPushOutcome {
     SeekEof = 2,
 }
 
+/// Result of calling [`StreamingOgvPlayer::decode_video_frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum StreamDecodeVideoResult {
+    /// End of video stream reached.
+    Eof = 0,
+    /// A new video frame was decoded (and converted to RGBA unless `skip_rgba` was true).
+    DecodedFrame = 1,
+    /// A 0-byte duplicate/dropped frame advanced PTS while keeping previous RGBA pixels unchanged.
+    DuplicateFrame = 2,
+    /// Streaming decoder requires additional input chunks before the next frame can be decoded.
+    NeedMoreData = 3,
+}
+
+impl From<DecodeVideoResult> for StreamDecodeVideoResult {
+    fn from(res: DecodeVideoResult) -> Self {
+        match res {
+            DecodeVideoResult::Eof => Self::Eof,
+            DecodeVideoResult::DecodedFrame => Self::DecodedFrame,
+            DecodeVideoResult::DuplicateFrame => Self::DuplicateFrame,
+        }
+    }
+}
+
 /// Result of calling [`StreamingOgvPlayer::decode_audio`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamDecodeAudioResult {
@@ -401,6 +425,9 @@ impl StreamingOgvPlayer {
         while let Some(page) = self.parser.next_page()? {
             if !page.is_bos() {
                 self.bos_phase_done = true;
+                if self.parser.theora_serial().is_none() {
+                    return Err("no Ogg Theora logical bitstream found".to_string());
+                }
             }
             self.route_page(page, base_resident, quota_headroom)?;
             if !self.headers_ready {
@@ -747,9 +774,12 @@ impl StreamingOgvPlayer {
 
     /// Decodes the next video presentation frame from the streaming queue, freeing consumed pages
     /// immediately and refreshing backpressure state.
-    pub fn decode_video_frame(&mut self, skip_rgba: bool) -> Result<DecodeVideoResult, String> {
+    pub fn decode_video_frame(
+        &mut self,
+        skip_rgba: bool,
+    ) -> Result<StreamDecodeVideoResult, String> {
         if !self.headers_ready || self.seek_reload.is_some() {
-            return Ok(DecodeVideoResult::NeedMoreData);
+            return Ok(StreamDecodeVideoResult::NeedMoreData);
         }
         while let Some(pkt) = self.theora_queue.next_packet() {
             if !pkt.data.is_empty() && (pkt.data[0] & 0x80) != 0 {
@@ -757,13 +787,13 @@ impl StreamingOgvPlayer {
             }
             let res = self.decode_one_video_packet(pkt, skip_rgba)?;
             self.refresh_backpressure();
-            return Ok(res);
+            return Ok(StreamDecodeVideoResult::from(res));
         }
         self.refresh_backpressure();
         if self.eof_reached {
-            Ok(DecodeVideoResult::Eof)
+            Ok(StreamDecodeVideoResult::Eof)
         } else {
-            Ok(DecodeVideoResult::NeedMoreData)
+            Ok(StreamDecodeVideoResult::NeedMoreData)
         }
     }
 
@@ -784,7 +814,9 @@ impl StreamingOgvPlayer {
         self.last_audio_pts_ms =
             track.next_sample_index as f64 * 1000.0 / f64::from(track.sample_rate);
         let max_samples = max_frames.saturating_mul(2);
-        self.audio_out_buf.reserve(max_samples);
+        self.audio_out_buf
+            .try_reserve(max_samples)
+            .map_err(|_| format!("failed to reserve {max_samples} OGV audio output samples"))?;
 
         while self.audio_out_buf.len() < max_samples {
             if track.pending_offset < track.pending_stereo.len() {

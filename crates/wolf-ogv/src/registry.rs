@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use theora_rs::PixelFmt;
 
 use crate::player::{OgvPlayer, VideoMetadata};
-use crate::stream::{StreamDecodeAudioResult, StreamingOgvPlayer};
+use crate::stream::{StreamDecodeAudioResult, StreamDecodeVideoResult, StreamingOgvPlayer};
 
 /// Hard ceiling for a single `.ogv` staging allocation (`256 MiB`).
 pub const MAX_OGV_BUFFER_BYTES: usize = 256 * 1024 * 1024;
@@ -406,7 +406,9 @@ impl Registry {
             return -1;
         };
         let res = match &mut slot.player {
-            PlayerInstance::Buffered(p) => p.decode_video_frame(skip_rgba),
+            PlayerInstance::Buffered(p) => p
+                .decode_video_frame(skip_rgba)
+                .map(StreamDecodeVideoResult::from),
             PlayerInstance::Streaming(p) => p.decode_video_frame(skip_rgba),
         };
         self.sync_player_memory(handle);

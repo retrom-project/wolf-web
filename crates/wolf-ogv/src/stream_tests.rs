@@ -6,7 +6,7 @@ use crate::registry::{
 use crate::stream::{
     KeyframeAnchor, MAX_KEYFRAME_ANCHORS, STREAM_BUFFER_HIGH_WATER_BYTES,
     STREAM_BUFFER_LOW_WATER_BYTES, SparseKeyframeTable, StreamBufferState, StreamDecodeAudioResult,
-    StreamPushOutcome, StreamingOgvPlayer,
+    StreamDecodeVideoResult, StreamPushOutcome, StreamingOgvPlayer,
 };
 use crate::test_fixtures::{TINY_420_VORBIS_OGV, TINY_422_OGV, TINY_444_OGV};
 
@@ -146,7 +146,7 @@ fn decode_all_buffered_video(player: &mut OgvPlayer) -> Vec<(f64, Vec<u8>)> {
     let mut out = Vec::new();
     loop {
         match player.decode_video_frame(false).expect("buffered decode") {
-            DecodeVideoResult::Eof | DecodeVideoResult::NeedMoreData => break,
+            DecodeVideoResult::Eof => break,
             DecodeVideoResult::DecodedFrame | DecodeVideoResult::DuplicateFrame => {
                 out.push((player.last_video_pts_ms(), player.rgba_frame().to_vec()));
             }
@@ -207,14 +207,14 @@ fn stream_decode_video_and_audio_interleaved(data: &[u8], chunk_size: usize) -> 
 
         if !video_done {
             match player.decode_video_frame(false).expect("stream video") {
-                DecodeVideoResult::DecodedFrame | DecodeVideoResult::DuplicateFrame => {
+                StreamDecodeVideoResult::DecodedFrame | StreamDecodeVideoResult::DuplicateFrame => {
                     if !eof_sent {
                         saw_early_frame_before_eof = true;
                     }
                     video_frames.push((player.last_video_pts_ms(), player.rgba_frame().to_vec()));
                 }
-                DecodeVideoResult::Eof => video_done = true,
-                DecodeVideoResult::NeedMoreData => {
+                StreamDecodeVideoResult::Eof => video_done = true,
+                StreamDecodeVideoResult::NeedMoreData => {
                     if pos < data.len() {
                         let end = (pos + chunk_size).min(data.len());
                         player
@@ -347,7 +347,8 @@ fn streaming_matches_buffered_bit_exact_across_chunk_sizes_loop_and_seek() {
             assert_eq!(stream.last_video_pts_ms(), ref_video[0].0);
 
             let mut looped_video = vec![(stream.last_video_pts_ms(), stream.rgba_frame().to_vec())];
-            while let DecodeVideoResult::DecodedFrame | DecodeVideoResult::DuplicateFrame =
+            while let StreamDecodeVideoResult::DecodedFrame
+            | StreamDecodeVideoResult::DuplicateFrame =
                 stream.decode_video_frame(false).expect("loop decode")
             {
                 looped_video.push((stream.last_video_pts_ms(), stream.rgba_frame().to_vec()));
@@ -420,7 +421,8 @@ fn streaming_mid_stream_seek_uses_sparse_anchors_and_matches_buffered_bit_exact(
             let r_ref = ref_player.decode_video_frame(false).expect("ref post-seek");
             let r_str = stream.decode_video_frame(false).expect("stream post-seek");
             assert_eq!(
-                r_str, r_ref,
+                r_str,
+                StreamDecodeVideoResult::from(r_ref),
                 "post-seek video result mismatch at target_ms={target_ms} step={step}"
             );
             assert_eq!(stream.rgba_frame(), ref_player.rgba_frame());
@@ -543,10 +545,10 @@ fn streaming_backpressure_and_sliding_window_stay_bounded_under_continuous_feed(
         peak_resident = peak_resident.max(reg.active_players_resident_bytes());
 
         let r = reg.decode_video_frame(handle, true);
-        if r == DecodeVideoResult::Eof as i32 {
+        if r == StreamDecodeVideoResult::Eof as i32 {
             break;
         }
-        if r == DecodeVideoResult::NeedMoreData as i32 {
+        if r == StreamDecodeVideoResult::NeedMoreData as i32 {
             if pos < big_ogv.len() {
                 let end = (pos + chunk_size).min(big_ogv.len());
                 let slice = &big_ogv[pos..end];
@@ -662,7 +664,7 @@ fn registry_streaming_abi_handles_need_more_data_and_seek_reload_codes() {
     );
     assert_eq!(
         reg.decode_video_frame(h, false),
-        DecodeVideoResult::NeedMoreData as i32
+        StreamDecodeVideoResult::NeedMoreData as i32
     );
     assert_eq!(reg.decode_audio(h, 512), AUDIO_DECODE_NEED_MORE_DATA);
 
@@ -702,4 +704,32 @@ fn registry_streaming_abi_handles_need_more_data_and_seek_reload_codes() {
     assert!((p.last_audio_pts_ms() - 205.0).abs() <= 1.0);
     assert!(reg.close_player(h));
     assert_eq!(reg.total_memory_bytes(), 0);
+}
+
+#[test]
+fn streaming_rejects_non_theora_ogg_fail_fast_after_bos_phase() {
+    let mut non_theora = Vec::new();
+    // BOS page for an unrelated logical stream (not Theora) followed by a non-BOS data page.
+    let make_page = |header_type: u8, seqno: u32, payload: &[u8]| -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(b"OggS");
+        p.push(0);
+        p.push(header_type);
+        p.extend_from_slice(&0i64.to_le_bytes());
+        p.extend_from_slice(&42u32.to_le_bytes());
+        p.extend_from_slice(&seqno.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.push(1);
+        p.push(payload.len() as u8);
+        p.extend_from_slice(payload);
+        p
+    };
+    non_theora.extend_from_slice(&make_page(0x02, 0, b"\x01vorbis_dummy_bos"));
+    non_theora.extend_from_slice(&make_page(0x00, 1, b"data_page"));
+
+    let mut player = StreamingOgvPlayer::new(non_theora.len() as u64);
+    let err = player
+        .push_chunk(&non_theora, usize::MAX)
+        .expect_err("non-Theora Ogg must fail fast");
+    assert!(err.contains("no Ogg Theora"));
 }

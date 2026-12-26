@@ -94,7 +94,7 @@ fn decodes_and_seeks_420_422_and_444_theora_streams() {
         let mut frames_pts = Vec::new();
         loop {
             match player.decode_video_frame(false).expect("decode frame") {
-                DecodeVideoResult::Eof | DecodeVideoResult::NeedMoreData => break,
+                DecodeVideoResult::Eof => break,
                 DecodeVideoResult::DecodedFrame | DecodeVideoResult::DuplicateFrame => {
                     let rgba = player.rgba_frame();
                     assert_eq!(rgba.len(), 32 * 32 * 4);

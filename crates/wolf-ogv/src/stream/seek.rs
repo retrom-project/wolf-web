@@ -49,7 +49,7 @@ impl StreamingOgvPlayer {
             return true;
         };
         let Some(video) = reload.video.as_mut() else {
-            return true;
+            return reload.was_video_seek;
         };
         if page.byte_offset < video.min_byte_offset {
             return false;
@@ -261,7 +261,7 @@ impl StreamingOgvPlayer {
                 DecodeVideoResult::DuplicateFrame => {
                     video.decoded_any = true;
                 }
-                DecodeVideoResult::Eof | DecodeVideoResult::NeedMoreData => break,
+                DecodeVideoResult::Eof => break,
             }
         }
 

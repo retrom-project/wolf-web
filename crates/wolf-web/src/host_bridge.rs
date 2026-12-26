@@ -6,6 +6,7 @@ mod audio;
 mod fonts;
 mod input;
 mod lifecycle;
+mod native_sav;
 mod scene_render;
 mod telemetry;
 mod text_raster;
@@ -17,24 +18,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use wolf_core::engine::{EngineError, WolfEngine};
+use wolf_core::engine::WolfEngine;
 use wolf_core::host::{
     AssetHost, Diagnostic, DiagnosticSeverity, HapticCommand, HostError, InputState, PointerState,
     VideoCommand, push_diagnostic_dedup_deque,
 };
-use wolf_core::native_sav::{
-    DEFAULT_EXPORT_ENCRYPTION_MODE, DEFAULT_EXPORT_SAVE_VERSION, NativeSavExportOptions,
-    NativeSavExportResult, decode_native_sav_with_encoding, decrypt_native_sav, encode_native_sav,
-    export_snapshot_to_native_sav_with_metadata,
-};
 use wolf_core::render_scene::{RenderScene, TextureRef};
-use wolf_core::save::EngineSnapshot;
-use wolf_core::world::DatabaseBank;
 use wolf_media::{AudioClip, FontBank, RustySynthMidi, SoftwareMixer, VoiceId};
 use wolf_render::software::SoftwareTexture;
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
 pub use assets::VfsAssetStore;
+pub use native_sav::{NativeSavHostExport, NativeSavHostExportRequest};
 pub use telemetry::{
     BakedFilterCacheTelemetry, CompatTelemetry, GameMetadataTelemetry, RuntimeTelemetrySnapshot,
     SanitizedDiagnosticEntry, TextureAtlasTelemetry, TextureCacheTelemetry,
@@ -44,9 +39,7 @@ pub use video::{MAX_VIDEO_CHUNK_BYTES, OGV_STREAMING_THRESHOLD_BYTES};
 use crate::error::WebHostError;
 use crate::renderer::{RenderBackendKind, WebRenderer};
 use crate::sab_source::SharedBlockCache;
-use crate::save_store::{
-    SaveExport, SaveStatus, WebSaveStore, base64_encode, normalize_save_path, slot_save_path,
-};
+use crate::save_store::{SaveExport, SaveStatus, WebSaveStore};
 use audio::{BoundedByteLru, PendingMidiPlayback};
 
 /// Retrom browser host ABI string exported by `platform/web/wolf.mjs` and `wolf-web`.
@@ -130,49 +123,6 @@ pub struct TextInputRequest {
 pub struct TextInputAnswer {
     pub id: u32,
     pub text: Option<String>,
-}
-
-/// Request parameters for exporting a PC native WOLF `.sav` binary from [`WebHostBridge`].
-///
-/// When both `slot` and `path` are `None`, exports the live booted engine state. When `slot` or
-/// `path` is set, reads that entry from [`WebSaveStore`] and converts `WLFWEB01` snapshots (or
-/// returns/re-encodes existing native `.sav` files) into a PC native `.sav` binary.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeSavHostExportRequest {
-    /// Optional numbered save slot (`0..=99`) inside `WebSaveStore` (`Save/SaveDataNN.sav`).
-    #[serde(default)]
-    pub slot: Option<u32>,
-    /// Optional virtual save path inside `WebSaveStore` (e.g. `"save/savedata01.sav"`).
-    #[serde(default)]
-    pub path: Option<String>,
-    /// Optional WOLF `.sav` schema version override (inferred from booted game when omitted).
-    #[serde(default)]
-    pub save_version: Option<u16>,
-    /// Optional encryption mode override (`0..=3`; inferred from booted game when omitted).
-    #[serde(default)]
-    pub encryption_mode: Option<u8>,
-    /// Optional UTF-8 flag override (inferred from booted game when omitted).
-    #[serde(default)]
-    pub is_utf8: Option<bool>,
-    /// Optional `.sav` header title override.
-    #[serde(default)]
-    pub title: Option<String>,
-}
-
-/// Host payload for exporting a PC native WOLF `.sav` binary, carrying `midEventLossyWarning`
-/// so frontends can advise using the in-game save menu (`op=220`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeSavHostExport {
-    /// Canonical RFC 4648 base64-encoded encrypted PC native `.sav` binary.
-    pub data: String,
-    /// Unencoded byte length of the encrypted `.sav` binary.
-    pub byte_length: usize,
-    /// `true` when exported mid-event with an active VM call stack or blocking event wait.
-    pub mid_event_lossy_warning: bool,
-    /// Suggested PC `.sav` filename (e.g. `"SaveData01.sav"`).
-    pub filename: String,
 }
 
 /// Combined Retrom browser/headless host bridge driving [`WolfEngine`] over
@@ -723,192 +673,6 @@ impl WebHostBridge {
     /// Export an uncompressed `GAME_SAVE` snapshot (`wolf-save-files` v1).
     pub fn export_save(&mut self) -> Result<SaveExport, WebHostError> {
         self.save_store.export()
-    }
-
-    /// Return `true` when the booted engine currently has an active mid-event VM call stack or
-    /// blocking event wait that PC native `.sav` export cannot serialize losslessly.
-    pub fn has_active_mid_event_stack(&self) -> bool {
-        self.engine
-            .as_ref()
-            .is_some_and(|engine| engine.create_snapshot().has_active_mid_event_stack())
-    }
-
-    /// Infer target PC native `.sav` export defaults from the booted game's encoding and version
-    /// (`WOLF 2.x` -> `sver=128, mode=0x00, legacy MBCS`; `WOLF 3.x` -> `sver=140/147/158/160`).
-    pub fn default_native_sav_export_options(&self) -> NativeSavExportOptions {
-        let mut opts = NativeSavExportOptions::default();
-        let Some(engine) = self.engine.as_ref() else {
-            return opts;
-        };
-        opts.is_utf8 = engine.world.is_utf8;
-        opts.text_encoding = engine.world.text_encoding;
-        let ver = engine.game_config.native_version_word().unwrap_or(0);
-        let (save_version, encryption_mode) = if !opts.is_utf8 && ver < 300 {
-            (128, 0x00)
-        } else if ver >= 370 {
-            (160, 0x03)
-        } else if (300..331).contains(&ver) {
-            (140, 0x01)
-        } else if (331..350).contains(&ver) {
-            (147, 0x02)
-        } else {
-            (DEFAULT_EXPORT_SAVE_VERSION, DEFAULT_EXPORT_ENCRYPTION_MODE)
-        };
-        opts.save_version = save_version;
-        opts.encryption_mode = encryption_mode;
-        opts
-    }
-
-    /// Export the live booted engine snapshot as an encrypted PC native WOLF `.sav` binary with
-    /// fidelity metadata (`mid_event_lossy_warning`).
-    pub fn export_native_sav(
-        &self,
-        opts: &NativeSavExportOptions,
-    ) -> Result<NativeSavExportResult, WebHostError> {
-        let Some(engine) = self.engine.as_ref() else {
-            return Err(WebHostError::InvalidConfig(
-                "wolf engine is not booted".into(),
-            ));
-        };
-        let snapshot = engine.create_snapshot();
-        export_snapshot_to_native_sav_with_metadata(&snapshot, opts)
-            .map_err(|err| WebHostError::Engine(EngineError::Save(err)))
-    }
-
-    /// Export the live booted engine snapshot as a JSON-friendly base64 PC native `.sav` payload
-    /// carrying `midEventLossyWarning` metadata for frontend UI banners.
-    pub fn export_native_sav_payload(
-        &self,
-        opts: &NativeSavExportOptions,
-    ) -> Result<NativeSavHostExport, WebHostError> {
-        let exported = self.export_native_sav(opts)?;
-        Ok(NativeSavHostExport {
-            byte_length: exported.bytes.len(),
-            data: base64_encode(&exported.bytes),
-            mid_event_lossy_warning: exported.mid_event_lossy_warning,
-            filename: "SaveData01.sav".to_owned(),
-        })
-    }
-
-    fn resolve_native_export_options(
-        &self,
-        req: &NativeSavHostExportRequest,
-    ) -> Result<(NativeSavExportOptions, bool), WebHostError> {
-        let mut opts = self.default_native_sav_export_options();
-        let has_override = req.save_version.is_some()
-            || req.encryption_mode.is_some()
-            || req.is_utf8.is_some()
-            || req.title.is_some();
-        if let Some(ver) = req.save_version {
-            if ver == 0 {
-                return Err(WebHostError::InvalidConfig(
-                    "saveVersion must be non-zero".into(),
-                ));
-            }
-            opts.save_version = ver;
-        }
-        if let Some(mode) = req.encryption_mode {
-            if mode > 0x03 {
-                return Err(WebHostError::InvalidConfig(format!(
-                    "unsupported native sav encryptionMode {mode} (expected 0..=3)"
-                )));
-            }
-            opts.encryption_mode = mode;
-        }
-        if let Some(is_utf8) = req.is_utf8 {
-            opts.is_utf8 = is_utf8;
-        }
-        if let Some(ref title) = req.title {
-            opts.title = Some(title.clone());
-        }
-        Ok((opts, has_override))
-    }
-
-    fn resolve_native_export_target(
-        req: &NativeSavHostExportRequest,
-    ) -> Result<Option<(String, String)>, WebHostError> {
-        if req.slot.is_some() && req.path.is_some() {
-            return Err(WebHostError::InvalidConfig(
-                "exportNativeSave accepts either slot or path, not both".into(),
-            ));
-        }
-        if let Some(slot) = req.slot {
-            let filename = if slot == 0 {
-                "SaveData.sav".to_owned()
-            } else {
-                format!("SaveData{slot:02}.sav")
-            };
-            return Ok(Some((slot_save_path(slot), filename)));
-        }
-        let Some(ref raw_path) = req.path else {
-            return Ok(None);
-        };
-        let norm = normalize_save_path(raw_path)?;
-        let base = raw_path
-            .trim()
-            .replace('\\', "/")
-            .rsplit('/')
-            .next()
-            .unwrap_or("SaveData01.sav")
-            .to_owned();
-        let filename = if base.to_ascii_lowercase().ends_with(".sav") {
-            base
-        } else {
-            format!("{base}.sav")
-        };
-        Ok(Some((norm, filename)))
-    }
-
-    /// Export either the live booted engine state or a specific [`WebSaveStore`] slot/path as a
-    /// PC native WOLF `.sav` binary using engine-inferred defaults and optional request overrides.
-    pub fn export_native_sav_with_request(
-        &self,
-        req: &NativeSavHostExportRequest,
-    ) -> Result<NativeSavHostExport, WebHostError> {
-        let target = Self::resolve_native_export_target(req)?;
-        let (opts, has_override) = self.resolve_native_export_options(req)?;
-        let Some((norm_path, filename)) = target else {
-            return self.export_native_sav_payload(&opts);
-        };
-        let Some(raw) = self.save_store.read_file(&norm_path)? else {
-            return Err(WebHostError::InvalidConfig(format!(
-                "save entry not found: {norm_path}"
-            )));
-        };
-        if decrypt_native_sav(raw).is_some() {
-            let bytes = if has_override {
-                let template = self
-                    .engine
-                    .as_ref()
-                    .map_or_else(DatabaseBank::default, |e| e.world.databases.clone());
-                let decoded = decode_native_sav_with_encoding(raw, &template, opts.text_encoding)
-                    .ok_or_else(|| {
-                    WebHostError::InvalidConfig(format!(
-                        "failed to decode native sav entry: {norm_path}"
-                    ))
-                })?;
-                encode_native_sav(&decoded, &opts)
-                    .map_err(|err| WebHostError::Engine(EngineError::Save(err)))?
-            } else {
-                raw.to_vec()
-            };
-            return Ok(NativeSavHostExport {
-                byte_length: bytes.len(),
-                data: base64_encode(&bytes),
-                mid_event_lossy_warning: false,
-                filename,
-            });
-        }
-        let snapshot = EngineSnapshot::decode(raw)
-            .map_err(|err| WebHostError::Engine(EngineError::Save(err)))?;
-        let exported = export_snapshot_to_native_sav_with_metadata(&snapshot, &opts)
-            .map_err(|err| WebHostError::Engine(EngineError::Save(err)))?;
-        Ok(NativeSavHostExport {
-            byte_length: exported.bytes.len(),
-            data: base64_encode(&exported.bytes),
-            mid_event_lossy_warning: exported.mid_event_lossy_warning,
-            filename,
-        })
     }
 
     /// Acknowledge a persisted `GAME_SAVE` revision.

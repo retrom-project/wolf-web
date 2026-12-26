@@ -1185,3 +1185,162 @@ fn host_bridge_software_render_reuses_framebuffer_allocation_across_frames() {
         "WebHostBridge software frame loop must reuse SoftwareSurface RGBA allocation in place"
     );
 }
+
+#[test]
+fn tick1_map_screenshot_populates_unuploaded_image_without_missing_texture() {
+    let mut bridge = WebHostBridge::new("scope:bridge-tick1-mapcap", 44_100).unwrap();
+    let green_pixels: Vec<u8> = [25u8, 210, 45, 255].repeat(8 * 8);
+    let green_png = encode_png(&RgbaImage::new(8, 8, green_pixels).unwrap()).unwrap();
+    let sources: Vec<(String, Arc<dyn RandomAccessSource>)> = vec![(
+        "Data/MapChip/grass.png".to_owned(),
+        Arc::new(MemorySource::new(green_png)),
+    )];
+    bridge.mount_sources(sources, &[]).unwrap();
+
+    // Tick 1 (no prior frame rendered yet!): map tile references unuploaded `MapChip/grass.png`
+    // while UI picture displays `<MAP_SCREENSHOT>` (`capture_id: 1`) over a full-screen blue UI.
+    let mut scene = RenderScene::new(16, 16);
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::MapTilePriority0,
+        texture: TextureRef::ImagePath("MapChip/grass.png".into()),
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(100_001),
+        texture: TextureRef::SolidWhite,
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [-255, -255, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(100_002),
+        texture: TextureRef::MapCapture { capture_id: 1 },
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 4.0,
+            y: 4.0,
+            width: 8.0,
+            height: 8.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    bridge.render_scene(scene).unwrap();
+
+    // Center (8, 8) shows captured green map tile (NOT black, NOT MissingTexture, NOT blue UI!).
+    assert_eq!(bridge.screen_pixel_rgb(8, 8), Some([25, 210, 45]));
+    // Corner (1, 1) outside MapCapture shows blue UI picture.
+    assert_eq!(bridge.screen_pixel_rgb(1, 1), Some([0, 0, 255]));
+}
+
+#[test]
+fn opacity_zero_screen_capture_freezes_creation_tick_via_capture_requests() {
+    let mut bridge = WebHostBridge::new("scope:bridge-op0-cap", 44_100).unwrap();
+
+    // Frame 1: full-screen bright red.
+    let mut f1 = RenderScene::new(16, 16);
+    f1.quads.push(DrawQuad {
+        layer: RenderLayer::MapTilePriority0,
+        texture: TextureRef::SolidWhite,
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, -255, -255],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    bridge.render_scene(f1).unwrap();
+
+    // Frame 2: `<SCREENSHOT>` (capture_id=5) created with `opacity == 0` -> only appears in
+    // `capture_requests`, NOT in `quads`, while the scene switches to bright blue!
+    let mut f2 = RenderScene::new(16, 16);
+    f2.capture_requests
+        .push(wolf_core::render_scene::CaptureRequest {
+            capture_id: 5,
+            viewport: [16, 16],
+            map_only: false,
+        });
+    f2.quads.push(DrawQuad {
+        layer: RenderLayer::MapTilePriority0,
+        texture: TextureRef::SolidWhite,
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [-255, -255, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    bridge.render_scene(f2).unwrap();
+    assert_eq!(bridge.screen_pixel_rgb(8, 8), Some([0, 0, 255]));
+
+    // Frame 3: picture 5 becomes visible (moved & scaled on right half) -> MUST show Frame 1 RED!
+    let mut f3 = RenderScene::new(16, 16);
+    f3.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(100_005),
+        texture: TextureRef::ScreenCapture { capture_id: 5 },
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 8.0,
+            y: 0.0,
+            width: 8.0,
+            height: 16.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [-55, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    bridge.render_scene(f3).unwrap();
+    // Red [255,0,0] + rgb_tint [-55,0,0] => [200,0,0] (proves Frame 1 red captured & tinted, NOT Frame 2 blue!).
+    let px = bridge
+        .screen_pixel_rgb(12, 8)
+        .expect("revealed capture pixel");
+    assert!(
+        (195..=205).contains(&px[0]) && px[1] <= 5 && px[2] <= 5,
+        "opacity-0 capture must freeze Frame 1 red (not Frame 2 blue), got {px:?}"
+    );
+    // Software screenshot replay (`render_scene_software_copy`) must reconstruct identical pixels.
+    let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    let idx = (8 * 16 + 12) * 4;
+    assert_eq!(
+        &shot.pixels[idx..idx + 3],
+        &px[..],
+        "screenshot_png replay must match rendered opacity-0 capture pixel"
+    );
+}

@@ -219,6 +219,38 @@ pub(super) fn read_sec2_map(r: &mut SavReader<'_>, sver: u16) -> Option<NativeMa
     })
 }
 
+fn read_sec3_screen_tone(r: &mut SavReader<'_>) -> Option<ScreenToneFlash> {
+    // 32-byte screen tone & flash block (`Game.exe` `0x8f4..0x914`, `0x4b0398..0x4b057d`).
+    let current_tone = [r.i16()?, r.i16()?, r.i16()?];
+    let target_tone = [r.i16()?, r.i16()?, r.i16()?];
+    let start_tone = [r.i16()?, r.i16()?, r.i16()?];
+    let raw_tone_rem = r.i16()?;
+    let raw_tone_dur = r.i16()?;
+    let flash_rgb = [r.i16()?, r.i16()?, r.i16()?];
+    let raw_flash_rem = r.i16()?;
+    let raw_flash_dur = r.i16()?;
+    let (tone_remaining, tone_duration) = if raw_tone_rem < 0 || raw_tone_dur <= 0 {
+        (-1, if raw_tone_dur > 0 { raw_tone_dur } else { 1 })
+    } else {
+        (raw_tone_rem, raw_tone_dur)
+    };
+    let (flash_remaining, flash_duration) = if raw_flash_rem <= 0 || raw_flash_dur <= 0 {
+        (0, 1)
+    } else {
+        (raw_flash_rem, raw_flash_dur)
+    };
+    Some(ScreenToneFlash {
+        current_tone,
+        target_tone,
+        start_tone,
+        tone_remaining,
+        tone_duration,
+        flash_rgb,
+        flash_remaining,
+        flash_duration,
+    })
+}
+
 fn read_sec3_system_base(
     r: &mut SavReader<'_>,
     sver: u16,
@@ -244,35 +276,7 @@ fn read_sec3_system_base(
     for idx in [0, 1, 2, 3, 4, 17, 18, 19, 7] {
         world.systems.set_number(idx, r.i32()?);
     }
-    // 32-byte screen tone & flash block (`Game.exe` `0x8f4..0x914`, `0x4b0398..0x4b057d`).
-    let current_tone = [r.i16()?, r.i16()?, r.i16()?];
-    let target_tone = [r.i16()?, r.i16()?, r.i16()?];
-    let start_tone = [r.i16()?, r.i16()?, r.i16()?];
-    let raw_tone_rem = r.i16()?;
-    let raw_tone_dur = r.i16()?;
-    let flash_rgb = [r.i16()?, r.i16()?, r.i16()?];
-    let raw_flash_rem = r.i16()?;
-    let raw_flash_dur = r.i16()?;
-    let (tone_remaining, tone_duration) = if raw_tone_rem < 0 || raw_tone_dur <= 0 {
-        (-1, if raw_tone_dur > 0 { raw_tone_dur } else { 1 })
-    } else {
-        (raw_tone_rem, raw_tone_dur)
-    };
-    let (flash_remaining, flash_duration) = if raw_flash_rem <= 0 || raw_flash_dur <= 0 {
-        (0, 1)
-    } else {
-        (raw_flash_rem, raw_flash_dur)
-    };
-    media.screen_tone = ScreenToneFlash {
-        current_tone,
-        target_tone,
-        start_tone,
-        tone_remaining,
-        tone_duration,
-        flash_rgb,
-        flash_remaining,
-        flash_duration,
-    };
+    media.screen_tone = read_sec3_screen_tone(r)?;
     world.systems.set_number(8, r.i32()?);
     for idx in [66, 67, 68, 61, 62, 63, 64, 65] {
         world.systems.set_number(idx, r.i32()?);

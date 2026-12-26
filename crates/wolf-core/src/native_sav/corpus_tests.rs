@@ -320,6 +320,64 @@ fn assert_redecoded_chara_matches(
     }
 }
 
+fn assert_same_version_fields(
+    decoded: &DecodedNativeSav,
+    redecoded: &DecodedNativeSav,
+    tag: &str,
+    entry_name: &str,
+) {
+    assert_eq!(
+        redecoded.media.screen_filters, decoded.media.screen_filters,
+        "{tag} screen_filters {entry_name}"
+    );
+    assert_eq!(
+        redecoded.media.input_policy, decoded.media.input_policy,
+        "{tag} input_policy {entry_name}"
+    );
+    assert_eq!(
+        redecoded.media.bgm, decoded.media.bgm,
+        "{tag} bgm {entry_name}"
+    );
+    assert_eq!(
+        redecoded.media.bgs, decoded.media.bgs,
+        "{tag} bgs {entry_name}"
+    );
+    assert_eq!(
+        redecoded.media.map_draw_enabled, decoded.media.map_draw_enabled,
+        "{tag} map_draw_enabled {entry_name}"
+    );
+    assert_eq!(
+        redecoded.media.bgm_sdb_index, decoded.media.bgm_sdb_index,
+        "{tag} bgm_sdb_index {entry_name}"
+    );
+    assert_eq!(
+        redecoded.media.scroll_lock_mask, decoded.media.scroll_lock_mask,
+        "{tag} scroll_lock_mask {entry_name}"
+    );
+    assert_eq!(
+        redecoded.map.extra_words, decoded.map.extra_words,
+        "{tag} extra_words {entry_name}"
+    );
+    assert_eq!(
+        redecoded.map.events, decoded.map.events,
+        "{tag} map events {entry_name}"
+    );
+    for slot in [26, 27, 30, 31, 60, 62, 63, 64, 65, 67] {
+        assert_eq!(
+            redecoded.world.systems.string(slot),
+            decoded.world.systems.string(slot),
+            "{tag} SysS[{slot}] {entry_name}"
+        );
+    }
+    for slot in [52, 53, 54, 55, 56, 57, 93, 94, 99, 139, 146, 150] {
+        assert_eq!(
+            redecoded.world.systems.number(slot),
+            decoded.world.systems.number(slot),
+            "{tag} Sys[{slot}] {entry_name}"
+        );
+    }
+}
+
 fn assert_redecoded_matches(
     decoded: &DecodedNativeSav,
     redecoded: &DecodedNativeSav,
@@ -348,56 +406,7 @@ fn assert_redecoded_matches(
     );
     let same_version = redecoded.save_version == decoded.save_version;
     if same_version {
-        assert_eq!(
-            redecoded.media.screen_filters, decoded.media.screen_filters,
-            "{tag} screen_filters {entry_name}"
-        );
-        assert_eq!(
-            redecoded.media.input_policy, decoded.media.input_policy,
-            "{tag} input_policy {entry_name}"
-        );
-        assert_eq!(
-            redecoded.media.bgm, decoded.media.bgm,
-            "{tag} bgm {entry_name}"
-        );
-        assert_eq!(
-            redecoded.media.bgs, decoded.media.bgs,
-            "{tag} bgs {entry_name}"
-        );
-        assert_eq!(
-            redecoded.media.map_draw_enabled, decoded.media.map_draw_enabled,
-            "{tag} map_draw_enabled {entry_name}"
-        );
-        assert_eq!(
-            redecoded.media.bgm_sdb_index, decoded.media.bgm_sdb_index,
-            "{tag} bgm_sdb_index {entry_name}"
-        );
-        assert_eq!(
-            redecoded.media.scroll_lock_mask, decoded.media.scroll_lock_mask,
-            "{tag} scroll_lock_mask {entry_name}"
-        );
-        assert_eq!(
-            redecoded.map.extra_words, decoded.map.extra_words,
-            "{tag} extra_words {entry_name}"
-        );
-        assert_eq!(
-            redecoded.map.events, decoded.map.events,
-            "{tag} map events {entry_name}"
-        );
-        for slot in [26, 27, 30, 31, 60, 62, 63, 64, 65, 67] {
-            assert_eq!(
-                redecoded.world.systems.string(slot),
-                decoded.world.systems.string(slot),
-                "{tag} SysS[{slot}] {entry_name}"
-            );
-        }
-        for slot in [52, 53, 54, 55, 56, 57, 93, 94, 99, 139, 146, 150] {
-            assert_eq!(
-                redecoded.world.systems.number(slot),
-                decoded.world.systems.number(slot),
-                "{tag} Sys[{slot}] {entry_name}"
-            );
-        }
+        assert_same_version_fields(decoded, redecoded, tag, entry_name);
     }
     assert_eq!(
         redecoded.hero.hero.half_pos, decoded.hero.hero.half_pos,

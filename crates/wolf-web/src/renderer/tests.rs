@@ -717,3 +717,121 @@ fn capture_triggered_during_async_recovery_preserves_pre_recovery_backdrop() {
     assert_eq!(decoded.pixel(6, 10), Some([30, 140, 210, 255])); // ScreenCapture(10) = blue map
     assert_eq!(decoded.pixel(12, 10), Some([30, 140, 210, 255])); // MapCapture(11) = blue map
 }
+
+#[test]
+fn resize_during_async_recovery_immediately_reconfigures_rebuilt_gpu_surface() {
+    use super::test_fixtures::{SimulatedGpuTarget, SimulatedRecoveryPolicy};
+
+    // 1. Unit invariant check for `RecoveryViewportState`.
+    let mut vp_state = RecoveryViewportState::new([640, 480]);
+    assert_eq!(vp_state.latest_viewport(), [640, 480]);
+    assert_eq!(vp_state.pending_reconfigure([640, 480]), None);
+    assert_eq!(vp_state.record_resize([0, 720]), [1, 720]);
+    assert_eq!(vp_state.record_resize([1280, 720]), [1280, 720]);
+    assert_eq!(vp_state.pending_reconfigure([640, 480]), Some([1280, 720]));
+    assert_eq!(vp_state.pending_reconfigure([1280, 720]), None);
+
+    // 2. End-to-end `WebRenderer` resize arriving while `is_recovering() == true`.
+    let mut renderer = WebRenderer::SimulatedGpu(Box::new(SimulatedGpuTarget::new(
+        RenderBackendKind::WebGpu,
+        SimulatedRecoveryPolicy::RebuildSameBackend {
+            succeed_on_attempt: 2,
+        },
+    )));
+    renderer.resize([640, 480]);
+    renderer.simulate_device_lost("window rotated during WebGPU reset");
+
+    let mut diags = Vec::new();
+    // Poll 1: enters async recovery, capturing initial `[640, 480]`.
+    assert!(!renderer.poll_recovery(&mut diags));
+    assert!(renderer.is_recovering());
+
+    // Host resizes/rotates canvas twice while async recovery is in flight (`active` is None!).
+    renderer.resize([800, 600]);
+    renderer.resize([1280, 720]);
+    if let WebRenderer::SimulatedGpu(ref sim) = renderer {
+        assert_eq!(sim.latest_viewport(), [1280, 720]);
+        assert!(!sim.has_active_compositor());
+    }
+
+    // Poll 2: attempt 1 fails, still recovering.
+    assert!(!renderer.poll_recovery(&mut diags));
+    assert!(renderer.is_recovering());
+
+    // Poll 3: attempt 2 lands `RebuiltGpu` -> MUST immediately reconfigure surface to `[1280, 720]`
+    // BEFORE the next `render_scene` call!
+    let reconfigs_before = match &renderer {
+        WebRenderer::SimulatedGpu(sim) => sim.surface_reconfigure_count(),
+        _ => 0,
+    };
+    assert!(renderer.poll_recovery(&mut diags));
+    assert!(!renderer.is_recovering());
+    if let WebRenderer::SimulatedGpu(ref sim) = renderer {
+        assert_eq!(sim.active_surface_viewport(), [1280, 720]);
+        assert_eq!(sim.surface_reconfigure_count(), reconfigs_before + 1);
+    }
+
+    // 3. Also verify `WebHostBridge` propagates mid-recovery scene viewport resize automatically.
+    let mut bridge = mount_test_bridge_with_image("Picture/bg_resize.png", [80, 180, 90, 255]);
+    let sim_bridge = SimulatedGpuTarget::new(
+        RenderBackendKind::WebGpu,
+        SimulatedRecoveryPolicy::RebuildSameBackend {
+            succeed_on_attempt: 2,
+        },
+    );
+    let health_bridge = Arc::clone(sim_bridge.health());
+    bridge.set_renderer(WebRenderer::SimulatedGpu(Box::new(sim_bridge)));
+
+    let mut small_scene = RenderScene::new(16, 16);
+    small_scene.quads.push(DrawQuad {
+        layer: RenderLayer::MapTilePriority0,
+        texture: TextureRef::ImagePath("Picture/bg_resize.png".into()),
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    bridge.render_scene(small_scene).unwrap();
+    health_bridge.simulate_device_lost("DPI change during device lost");
+
+    let mut large_scene = RenderScene::new(32, 24);
+    large_scene.quads.push(DrawQuad {
+        layer: RenderLayer::MapTilePriority0,
+        texture: TextureRef::ImagePath("Picture/bg_resize.png".into()),
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 32.0,
+            height: 24.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    // Tick 1 & 2: recovering with resized `32x24` scene -> updates `latest_viewport` mid-recovery.
+    bridge.render_scene(large_scene.clone()).unwrap();
+    assert!(bridge.renderer().is_recovering());
+    bridge.render_scene(large_scene.clone()).unwrap();
+    assert!(bridge.renderer().is_recovering());
+    // Tick 3: recovery lands -> immediately reconfigures to `32x24` and renders valid `32x24` frame.
+    bridge.render_scene(large_scene).unwrap();
+    assert!(!bridge.renderer().is_recovering());
+    if let WebRenderer::SimulatedGpu(sim) = bridge.renderer() {
+        assert_eq!(sim.active_surface_viewport(), [32, 24]);
+    }
+    let png = bridge.screenshot_png().unwrap();
+    let decoded = wolf_media::decode_image(&png).unwrap();
+    assert_eq!([decoded.width, decoded.height], [32, 24]);
+    assert_eq!(decoded.pixel(28, 20), Some([80, 180, 90, 255]));
+}

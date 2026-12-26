@@ -688,8 +688,9 @@ impl WebHostBridge {
 
         if self.renderer.is_recovering() {
             // Device-lost async recovery is in flight: skip GPU submit without blocking VM ticks
-            // or audio playback while keeping `last_scene` and capture history current for
-            // lossless first-frame rehydration.
+            // or audio playback while keeping `last_scene`, live viewport, and capture history
+            // current for lossless first-frame rehydration.
+            self.renderer.resize(scene.backing_dimensions());
             self.viewport = scene.viewport;
             self.render_scale = scene.effective_render_scale();
             self.last_scene = scene;

@@ -12,8 +12,8 @@ use wolf_render::wgpu_backend::{
 };
 
 use super::recovery::{
-    GpuRecoveryStep, SurfaceFailureTracker, build_recovery_plan, diag_backend_fallback,
-    diag_device_lost, diag_device_recovered, diag_uncaptured_error,
+    GpuRecoveryStep, RecoveryViewportState, SurfaceFailureTracker, build_recovery_plan,
+    diag_backend_fallback, diag_device_lost, diag_device_recovered, diag_uncaptured_error,
 };
 use super::{RenderBackendKind, SoftwareTarget};
 use crate::error::WebHostError;
@@ -54,10 +54,15 @@ pub struct SimulatedGpuTarget {
     pending_diagnostics: Vec<Diagnostic>,
     max_texture_cache_bytes: usize,
     rebuild_count: u32,
+    viewport_state: RecoveryViewportState,
+    recovery_started_viewport: [u32; 2],
+    active_surface_viewport: [u32; 2],
+    surface_reconfigure_count: u32,
 }
 
 impl SimulatedGpuTarget {
     pub fn new(kind: RenderBackendKind, policy: SimulatedRecoveryPolicy) -> Self {
+        let initial_vp = [320, 240];
         Self {
             kind,
             health: GpuDeviceHealth::new(),
@@ -73,7 +78,31 @@ impl SimulatedGpuTarget {
             pending_diagnostics: Vec::new(),
             max_texture_cache_bytes: DEFAULT_MAX_TEXTURE_CACHE_BYTES,
             rebuild_count: 0,
+            viewport_state: RecoveryViewportState::new(initial_vp),
+            recovery_started_viewport: initial_vp,
+            active_surface_viewport: initial_vp,
+            surface_reconfigure_count: 0,
         }
+    }
+
+    pub fn resize(&mut self, viewport: [u32; 2]) {
+        let clamped = self.viewport_state.record_resize(viewport);
+        if self.inner.is_some() && self.active_surface_viewport != clamped {
+            self.active_surface_viewport = clamped;
+            self.surface_reconfigure_count = self.surface_reconfigure_count.saturating_add(1);
+        }
+    }
+
+    pub fn active_surface_viewport(&self) -> [u32; 2] {
+        self.active_surface_viewport
+    }
+
+    pub fn latest_viewport(&self) -> [u32; 2] {
+        self.viewport_state.latest_viewport()
+    }
+
+    pub fn surface_reconfigure_count(&self) -> u32 {
+        self.surface_reconfigure_count
     }
 
     pub fn health(&self) -> &Arc<GpuDeviceHealth> {
@@ -204,6 +233,7 @@ impl SimulatedGpuTarget {
     }
 
     pub fn render_scene(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
+        self.resize(scene.backing_dimensions());
         if self.recovering || self.health.is_device_lost() {
             return Ok(());
         }
@@ -229,6 +259,7 @@ impl SimulatedGpuTarget {
             // Drop the old compositor/state cleanly so zero stale handles survive.
             self.inner = None;
             self.recovering = true;
+            self.recovery_started_viewport = self.viewport_state.latest_viewport();
             self.failed_backend = self.kind;
             self.failure_reason.clone_from(&reason);
             self.plan = build_recovery_plan(self.kind);
@@ -284,11 +315,19 @@ impl SimulatedGpuTarget {
             return SimulatedPollOutcome::FallbackSoftware(Box::default());
         }
 
-        // Rebuild a clean fresh compositor & health handle.
+        // Rebuild a clean fresh compositor & health handle. Simulate the async rebuild landing
+        // with the stale `recovery_started_viewport`, then immediately reconfiguring to
+        // `viewport_state.latest_viewport()` just like `WgpuCanvasTarget::poll_recovery`.
         self.health = GpuDeviceHealth::new();
         self.inner = Some(SoftwareTarget::new());
         self.kind = step.backend;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
+        let rebuilt_viewport = self.recovery_started_viewport;
+        self.active_surface_viewport = rebuilt_viewport;
+        if let Some(latest) = self.viewport_state.pending_reconfigure(rebuilt_viewport) {
+            self.active_surface_viewport = latest;
+            self.surface_reconfigure_count = self.surface_reconfigure_count.saturating_add(1);
+        }
         if step.backend == self.failed_backend {
             self.pending_diagnostics
                 .push(diag_device_recovered(step.backend, step.attempt));

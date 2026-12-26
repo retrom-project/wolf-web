@@ -1344,3 +1344,116 @@ fn opacity_zero_screen_capture_freezes_creation_tick_via_capture_requests() {
         "screenshot_png replay must match rendered opacity-0 capture pixel"
     );
 }
+
+#[test]
+fn host_bridge_export_native_sav_with_request_converts_wlfweb01_legacy_and_native_slots() {
+    use crate::save_store::base64_decode_canonical;
+    use wolf_core::native_sav::decode_native_sav;
+    use wolf_core::save::{EngineSnapshot, SAVE_FORMAT_VERSION, SaveHeader, SaveOrigin};
+    use wolf_core::world::{DatabaseBank, WorldState};
+
+    let mut bridge = WebHostBridge::new("scope:native-export-req", 44_100).unwrap();
+
+    // Unbooted live export errors cleanly.
+    assert!(
+        bridge
+            .export_native_sav_with_request(&NativeSavHostExportRequest::default())
+            .is_err()
+    );
+    // Conflicting slot + path or invalid encryptionMode error cleanly.
+    assert!(
+        bridge
+            .export_native_sav_with_request(&NativeSavHostExportRequest {
+                slot: Some(1),
+                path: Some("save/savedata01.sav".into()),
+                ..NativeSavHostExportRequest::default()
+            })
+            .is_err()
+    );
+    assert!(
+        bridge
+            .export_native_sav_with_request(&NativeSavHostExportRequest {
+                encryption_mode: Some(9),
+                ..NativeSavHostExportRequest::default()
+            })
+            .is_err()
+    );
+
+    // 1. Stored legacy WLFWEB01 snapshot (missing `vm.config.test_play`) converts cleanly to PC .sav.
+    let mut world = WorldState::new();
+    world.globals.set_number(5, 777);
+    let snap = EngineSnapshot {
+        header: SaveHeader {
+            format_version: SAVE_FORMAT_VERSION,
+            game_identity: "ExportTestGame".into(),
+            origin: SaveOrigin::default(),
+            sav_title: Some("ExportTestTitle".into()),
+            map_id: 0,
+            tick_count: 180,
+            player_tile: [0, 0],
+            variable_patch_only: false,
+        },
+        world,
+        vm: wolf_core::vm::Vm::new(wolf_core::vm::VmConfig::default()),
+        scene: None,
+        pictures: wolf_core::picture::PictureManager::new(320, 240).unwrap(),
+        audio: wolf_core::audio::AudioController::new(),
+    };
+    let mut val = serde_json::to_value(&snap).unwrap();
+    val.pointer_mut("/vm/config")
+        .and_then(|v| v.as_object_mut())
+        .unwrap()
+        .remove("test_play");
+    let mut legacy_wlfweb = b"WLFWEB01".to_vec();
+    legacy_wlfweb.extend_from_slice(&serde_json::to_vec(&val).unwrap());
+    bridge
+        .save_store_mut()
+        .write_slot(1, &legacy_wlfweb)
+        .unwrap();
+
+    let exported = bridge
+        .export_native_sav_with_request(&NativeSavHostExportRequest {
+            slot: Some(1),
+            ..NativeSavHostExportRequest::default()
+        })
+        .unwrap();
+    assert_eq!(exported.filename, "SaveData01.sav");
+    assert!(!exported.mid_event_lossy_warning);
+    let raw_bytes = base64_decode_canonical(&exported.data).unwrap();
+    assert_eq!(raw_bytes.len(), exported.byte_length);
+    let decoded = decode_native_sav(&raw_bytes, &DatabaseBank::default()).unwrap();
+    assert_eq!(decoded.title, "ExportTestTitle");
+    assert_eq!(decoded.world.globals.number(5), 777);
+
+    // 2. Existing native .sav slot returns verbatim without overrides, and re-encodes with overrides.
+    bridge
+        .save_store_mut()
+        .write_file("save/custom_slot.sav", &raw_bytes)
+        .unwrap();
+    let verbatim = bridge
+        .export_native_sav_with_request(&NativeSavHostExportRequest {
+            path: Some("save/custom_slot.sav".into()),
+            ..NativeSavHostExportRequest::default()
+        })
+        .unwrap();
+    assert_eq!(verbatim.filename, "custom_slot.sav");
+    assert_eq!(base64_decode_canonical(&verbatim.data).unwrap(), raw_bytes);
+
+    let reencoded = bridge
+        .export_native_sav_with_request(&NativeSavHostExportRequest {
+            path: Some("save/custom_slot.sav".into()),
+            save_version: Some(128),
+            encryption_mode: Some(0),
+            is_utf8: Some(false),
+            title: Some("Mode00Title".into()),
+            ..NativeSavHostExportRequest::default()
+        })
+        .unwrap();
+    let raw_m00 = base64_decode_canonical(&reencoded.data).unwrap();
+    assert_eq!(raw_m00[8], 0x00);
+    assert_eq!(raw_m00[6], 0x00);
+    let dec_m00 = decode_native_sav(&raw_m00, &DatabaseBank::default()).unwrap();
+    assert_eq!(dec_m00.save_version, 128);
+    assert_eq!(dec_m00.title, "Mode00Title");
+    assert_eq!(dec_m00.world.globals.number(5), 777);
+}

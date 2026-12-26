@@ -1745,6 +1745,25 @@ export async function create(config) {
       soundfontLoaded: () => soundfontLoaded,
       ogvDecoderLoaded: () => ogvDecoderLoaded,
       export: () => command("export"),
+      exportNativeSave: async (options = null) => {
+        const payload = await command(
+          "export-native-save",
+          options != null && typeof options === "object" ? {options} : {},
+        );
+        const data = String(payload?.data || "");
+        const binary = data ? atob(data) : "";
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return {
+          bytes,
+          data,
+          byteLength: Number(payload?.byteLength ?? bytes.byteLength),
+          midEventLossyWarning: Boolean(payload?.midEventLossyWarning),
+          filename: String(payload?.filename || "SaveData01.sav"),
+        };
+      },
       acknowledge: revision => {
         const rev = String(revision);
         if (status.revision === rev) {

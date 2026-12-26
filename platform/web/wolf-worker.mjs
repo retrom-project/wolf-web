@@ -327,6 +327,9 @@ globalThis.onmessage = async event => {
         if (!session) throw new Error("WOLF_STOPPED");
         value = JSON.parse(session.export_save_json());
         break;
+      case "export-native-save":
+        value = hostDispatch.exportNativeSave(session, message.options);
+        break;
       case "acknowledge":
         if (session) {
           session.acknowledge_save(String(message.revision));

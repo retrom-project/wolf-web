@@ -26,6 +26,12 @@ fn telemetry_snapshot_sanitizes_diagnostic_secrets_and_caps_recent_to_20() {
         "SECRET_SAVE_VAR_TEXT",
         None,
     ));
+    bridge.push_diagnostic(Diagnostic::new(
+        DiagnosticSeverity::Warning,
+        "secret.sav",
+        "filename disguised as code",
+        None,
+    ));
     for i in 0..25u32 {
         bridge.push_diagnostic(Diagnostic::new(
             DiagnosticSeverity::Warning,
@@ -53,6 +59,7 @@ fn telemetry_snapshot_sanitizes_diagnostic_secrets_and_caps_recent_to_20() {
         "Bearer eyJSECRET",
         "SECRET_TOKEN",
         "bad/path/code",
+        "secret.sav",
     ] {
         assert!(
             !json.contains(forbidden),
@@ -84,14 +91,20 @@ fn telemetry_snapshot_deduplicates_diagnostics_and_extracts_numeric_opcode_only(
     ));
     bridge.push_diagnostic(Diagnostic::new(
         DiagnosticSeverity::Warning,
-        "bad code with spaces",
+        "secret.sav",
+        "op=999: secret",
+        None,
+    ));
+    bridge.push_diagnostic(Diagnostic::new(
+        DiagnosticSeverity::Warning,
+        "bad-lower-case",
         "op=999: secret",
         None,
     ));
 
     let snap = bridge.telemetry_snapshot();
     assert_eq!(snap.compat.asset_missing, 2);
-    assert!(snap.compat.logic_hazard >= 2);
+    assert!(snap.compat.logic_hazard >= 3);
     assert_eq!(snap.compat.recent.len(), 3);
 
     let pic = snap
@@ -121,6 +134,10 @@ fn telemetry_snapshot_deduplicates_diagnostics_and_extracts_numeric_opcode_only(
         .find(|e| e.code == "UNKNOWN_CODE")
         .expect("disallowed diagnostic code downgraded to UNKNOWN_CODE");
     assert_eq!(sanitized_bad.opcode, Some(999));
+    assert_eq!(sanitized_bad.count, 2);
+    let json = serde_json::to_string(&snap).expect("serialize dedup snap");
+    assert!(!json.contains("secret.sav"));
+    assert!(!json.contains("bad-lower-case"));
 }
 
 #[test]

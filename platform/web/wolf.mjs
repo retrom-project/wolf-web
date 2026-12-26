@@ -1295,6 +1295,7 @@ export async function create(config) {
       });
     };
 
+    let hudUserToggledBeforeReady = false;
     diagnosticsHud = createDiagnosticsHud(canvas, {
       shortcut: config.debugHudShortcut ?? null,
       isDialogOpen: () => Boolean(dialogs?.isOpen()),
@@ -1302,6 +1303,8 @@ export async function create(config) {
       onVisibilityChange: visible => {
         if (readyState && !stopped) {
           notify("set-debug-hud", {visible});
+        } else if (!readyState) {
+          hudUserToggledBeforeReady = true;
         }
       },
     });
@@ -1691,8 +1694,13 @@ export async function create(config) {
 
     await ready;
     readyState = true;
-    if (Boolean(config.debugHud) && !stopped && !exitOnStart) {
-      diagnosticsHud?.setVisible(true, {notify: false});
+    const workerHudInitial = Boolean(config.debugHud);
+    if (!stopped && !exitOnStart) {
+      if (workerHudInitial && !hudUserToggledBeforeReady) {
+        diagnosticsHud?.setVisible(true, {notify: false});
+      } else if (Boolean(diagnosticsHud?.isVisible()) !== workerHudInitial) {
+        notify("set-debug-hud", {visible: Boolean(diagnosticsHud?.isVisible())});
+      }
     }
     if (exitOnStart) {
       exited = true;

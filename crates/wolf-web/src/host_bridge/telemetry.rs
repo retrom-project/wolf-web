@@ -122,11 +122,13 @@ pub struct RuntimeTelemetrySnapshot {
 
 fn sanitize_diagnostic_code(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_DIAGNOSTIC_CODE_LEN
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2
+        || bytes.len() > MAX_DIAGNOSTIC_CODE_LEN
+        || !bytes[0].is_ascii_uppercase()
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
     {
         return "UNKNOWN_CODE".to_owned();
     }

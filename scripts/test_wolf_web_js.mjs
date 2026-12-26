@@ -4467,7 +4467,32 @@ test("v0.7 Batch D.1: Diagnostics HUD mounts lazily (0 DOM hidden), supports opt
     audioRing: {fillFrames: 4096, capacityFrames: 8183, fillRatio: 0.5, underrunCount: 1},
     soundfontStatus: "loaded",
     video: {activeStreams: 1, residentBytes: 4 * 1024 * 1024},
-    compat: {cosmetic: 2, assetMissing: 1, logicHazard: 0},
+    compat: {
+      cosmetic: 2,
+      assetMissing: 1,
+      logicHazard: 0,
+      recent: [
+        ...Array.from({length: 23}, (_, i) => ({
+          code: `OPTIONAL_EXTERNAL_OPCODE_${i}`,
+          severity: "warning",
+          risk: "cosmetic",
+          count: 1,
+        })),
+        {
+          code: "MISSING_PICTURE_ASSET",
+          severity: "warning",
+          risk: "assetMissing",
+          opcode: 150,
+          count: 2,
+        },
+        {
+          code: "secret.sav",
+          severity: "warning",
+          risk: "logicHazard",
+          count: 1,
+        },
+      ],
+    },
     stuckDetector: {consecutiveStuckTicks: 12, thresholdTicks: 600, lastSeverity: null},
     gameMetadata: {
       wolfGeneration: "v3.50",
@@ -4489,6 +4514,15 @@ test("v0.7 Batch D.1: Diagnostics HUD mounts lazily (0 DOM hidden), supports opt
   assert.match(findByAttr(root, "data-wolf-hud-row", "backend").textContent, /WebGPU \(rec: 2\)/);
   assert.match(findByAttr(root, "data-wolf-hud-row", "vram").textContent, /Atlas: 2\/4p 42%/);
   assert.match(findByAttr(root, "data-wolf-hud-row", "audio").textContent, /SF2: loaded/);
+  const recentText = findByAttr(root, "data-wolf-hud-row", "recent").textContent;
+  assert.match(recentText, /MISSING_PICTURE_ASSET\(op=150\)×2/);
+  assert.match(recentText, /UNKNOWN_CODE/);
+  assert.equal(recentText.includes("secret.sav"), false, "HUD recent list must sanitize non-allowlisted codes");
+  assert.equal(
+    recentText.replace(/^Recent:\s*/, "").split(", ").length,
+    20,
+    "HUD recent list must cap at 20 deduplicated entries",
+  );
   assert.match(findByAttr(root, "data-wolf-hud-row", "game").textContent, /v3\.50 \(369\)/);
 
   // Copy JSON & Download JSON buttons
@@ -4803,6 +4837,107 @@ test("v0.7 Batch D.1/D.2: host create() wires debugHud, setDebugHudVisible, isDe
             {type: "set-debug-hud", visible: true},
             {type: "set-debug-hud", visible: false},
           ],
+        );
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+test("v0.7 Batch D.1 audit fix: pre-ready HUD shortcut toggle syncs set-debug-hud to worker after ready", async () => {
+  let emitStarted = null;
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") {
+        emitStarted = () =>
+          worker.emit({
+            type: "started",
+            backend: "webgl2",
+            fontLoaded: true,
+            fallbackFontLoaded: false,
+            progress: false,
+            revision: "0",
+            changed: false,
+            frames: 1,
+          });
+      }
+    },
+    async ({makeCanvas, postedToWorker}) => {
+      const winListeners = new Map();
+      const canvas = makeCanvas();
+      canvas.ownerDocument.defaultView.addEventListener = (name, fn) => {
+        if (!winListeners.has(name)) winListeners.set(name, []);
+        winListeners.get(name).push(fn);
+      };
+      canvas.ownerDocument.defaultView.removeEventListener = (name, fn) => {
+        const list = winListeners.get(name);
+        if (list) winListeners.set(name, list.filter(f => f !== fn));
+      };
+      const bodyChildren = [];
+      canvas.ownerDocument.body = {
+        children: bodyChildren,
+        appendChild(el) {
+          el.parentNode = this;
+          bodyChildren.push(el);
+          return el;
+        },
+      };
+      canvas.ownerDocument.createElement = tag => ({
+        tagName: tag.toUpperCase(),
+        style: {},
+        attrs: {},
+        children: [],
+        textContent: "",
+        parentNode: null,
+        setAttribute(k, v) {
+          this.attrs[k] = String(v);
+        },
+        getAttribute(k) {
+          return this.attrs[k] ?? null;
+        },
+        appendChild(el) {
+          el.parentNode = this;
+          this.children.push(el);
+          return el;
+        },
+        addEventListener() {},
+        remove() {
+          if (this.parentNode) {
+            const idx = this.parentNode.children.indexOf(this);
+            if (idx >= 0) this.parentNode.children.splice(idx, 1);
+            this.parentNode = null;
+          }
+        },
+      });
+
+      const createPromise = create({
+        canvas,
+        files: [{path: "Data.wolf", sizeBytes: 64}],
+        readFile: async (_p, _o, len) => new Uint8Array(len),
+        debugHud: false,
+        debugHudShortcut: "F9",
+      });
+
+      // Wait until worker receives `start` (still pre-ready), then press F9 shortcut!
+      for (let i = 0; i < 20 && !emitStarted; i += 1) {
+        await new Promise(r => setTimeout(r, 5));
+      }
+      assert.ok(emitStarted, "expected start message before ready");
+      for (const fn of winListeners.get("keydown") || []) {
+        fn({key: "F9", code: "F9", preventDefault() {}, stopPropagation() {}});
+      }
+      assert.equal(bodyChildren.length, 1, "pre-ready shortcut mounts HUD immediately");
+
+      emitStarted();
+      const session = await createPromise;
+      try {
+        assert.equal(session.isDebugHudVisible(), true);
+        const hudMsgs = postedToWorker.map(p => p.msg).filter(m => m.type === "set-debug-hud");
+        assert.deepEqual(
+          hudMsgs,
+          [{type: "set-debug-hud", visible: true}],
+          "pre-ready shortcut toggle must sync set-debug-hud=true to worker once ready",
         );
       } finally {
         await session.close();

@@ -7,6 +7,8 @@
 
 const HUD_ROOT_ATTR = "data-wolf-debug-hud";
 const MIB = 1024 * 1024;
+const MAX_HUD_RECENT_CODES = 20;
+const HUD_DIAG_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
 function formatMiB(bytes) {
   const num = Number(bytes);
@@ -155,6 +157,7 @@ export function createDiagnosticsHud(canvas, options = {}) {
       rows.vram.textContent = "VRAM: --";
       rows.audio.textContent = "Audio/OGV: --";
       rows.compat.textContent = "Compat: --";
+      rows.recent.textContent = "Recent: none";
       rows.game.textContent = "Game: --";
       return;
     }
@@ -190,6 +193,27 @@ export function createDiagnosticsHud(canvas, options = {}) {
       : "n/a";
     rows.compat.textContent =
       `Compat: cosm:${cm.cosmetic || 0} miss:${cm.assetMissing || 0} haz:${cm.logicHazard || 0} | Stuck: ${stuckText}`;
+
+    const recentList = Array.isArray(cm.recent) ? cm.recent : [];
+    if (recentList.length === 0) {
+      rows.recent.textContent = "Recent: none";
+    } else {
+      const start = Math.max(0, recentList.length - MAX_HUD_RECENT_CODES);
+      const formatted = [];
+      for (let i = start; i < recentList.length && formatted.length < MAX_HUD_RECENT_CODES; i += 1) {
+        const entry = recentList[i];
+        if (!entry || typeof entry !== "object") continue;
+        const rawCode = typeof entry.code === "string" ? entry.code.trim() : "";
+        const code = HUD_DIAG_CODE_RE.test(rawCode) ? rawCode : "UNKNOWN_CODE";
+        const op =
+          Number.isFinite(Number(entry.opcode)) && entry.opcode !== null && entry.opcode !== undefined
+            ? `(op=${Math.trunc(Number(entry.opcode))})`
+            : "";
+        const cnt = Number(entry.count) > 1 ? `×${Math.trunc(Number(entry.count))}` : "";
+        formatted.push(`${code}${op}${cnt}`);
+      }
+      rows.recent.textContent = formatted.length > 0 ? `Recent: ${formatted.join(", ")}` : "Recent: none";
+    }
 
     const gm = snap.gameMetadata;
     if (gm && typeof gm === "object") {
@@ -307,12 +331,26 @@ export function createDiagnosticsHud(canvas, options = {}) {
       root.appendChild(row);
       return row;
     };
+    const makeRecentRow = () => {
+      const row = doc.createElement("div");
+      row.setAttribute("data-wolf-hud-row", "recent");
+      row.style.whiteSpace = "normal";
+      row.style.wordBreak = "break-word";
+      row.style.maxHeight = "48px";
+      row.style.overflowY = "auto";
+      row.style.fontSize = "10px";
+      row.style.color = "#cbd5e1";
+      root.appendChild(row);
+      return row;
+    };
+
     rows = {
       perf: makeRow("perf"),
       backend: makeRow("backend"),
       vram: makeRow("vram"),
       audio: makeRow("audio"),
       compat: makeRow("compat"),
+      recent: makeRecentRow(),
       game: makeRow("game"),
     };
 

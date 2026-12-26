@@ -35,3 +35,7 @@ wolf-core      Pure deterministic WOLF VM, variable/DB engine, map/actor/route/t
 - **Milestone 2 (Core Engine & First Browser Playable Loop)**: `wolf-core` + `wolf-media` + `wolf-render` + `wolf-web` running both a WOLF 3.5x and a WOLF 2.x title end-to-end in Chrome with GPU 2D compositing, audio, input, and virtual `Save/`.
 - **Milestone 3 (Complete Engine Parity & Multi-Game Closure)**: Built-in message (`101`) & choices (`102`), full picture/effect/text-reveal (`150`/`290`/`151`/`160..162`), full variable/query/DB/common-call (`121`/`122`/`124`/`210`/`250`/`300`), route/map/party (`130`/`201`/`242`/`270`/`280`/`281`), cross-slot save read/write (`220..222`), MP3/MIDI/video, Steam no-op stubs.
 - **Milestone 4 (Retrom Product Integration & Release)**: Candidate build script, CI workflows, `retrom-runtime` Target/adapter + Content I/O (`ON_DEMAND_AND_PRELOAD`) + `GAME_SAVE` checkpointing, Retrom product Case verification.
+
+## 4. Compatibility & Host Reference
+
+See [`docs/compatibility.md`](compatibility.md) for the code-verified matrix of DXArchive / WolfCrypt / Pro / ChaCha20 / WOLFX containers, text encodings, media codecs, VM opcodes (`160`, `290`, `1000`, and intentional desktop-only stubs), `WLFWEB01` vs PC native `.sav` section coverage, and `wolf-host-v1` configuration & diagnostics APIs (also summarized in [`RETROM.md`](../RETROM.md)).

@@ -11,6 +11,12 @@ Clean-slate, cross-version (**WOLF RPG Editor 2.x & 3.x**) Rust + WebAssembly ru
 - **GPU 2D compositor (`wolf-render`)**: Instanced 2D WebGPU / WebGL2 rendering consuming `RenderScene`.
 - **Retrom browser host & CLI (`wolf-web`, `wolf-cli`)**: Web Worker + `SharedArrayBuffer` on-demand Content I/O, `OffscreenCanvas`, `AudioWorklet`, custom DOM text input overlay, virtual `Save/` store, plus offline corpus analysis CLI.
 
+## Documentation
+
+- [Architecture (`docs/architecture.md`)](docs/architecture.md): crate dependency graph, streaming VFS/rendering boundaries, and milestone overview.
+- [Compatibility Matrix & Host Reference (`docs/compatibility.md`)](docs/compatibility.md): code-verified archive/cipher/encoding/media/opcode/save support tables and `wolf-host-v1` configuration & diagnostics reference.
+- [Retrom Integration (`RETROM.md`)](RETROM.md): `wolf-host-v1` browser packaging, Content I/O contract, and reproducible candidate/release builds.
+
 ## License
 
 Licensed under the **Mozilla Public License Version 2.0** (`LICENSE`). See `THIRD_PARTY_NOTICES.md` for algorithm provenance and third-party attributions.

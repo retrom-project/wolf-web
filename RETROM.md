@@ -19,9 +19,11 @@ Authoritative repository metadata, ABI identifier, tag rules, and distribution a
 
 - **Required `create(config)` fields**: `canvas`, `files: [{ path, sizeBytes }]`, `readFile(path, offset, length)`
 - **Asset URLs / lazy SoundFont**: `wasmURL` (`wolf_bg.wasm`), `workerURL` (`wolf-worker.mjs`), `fontURL` (`font.ttf`), `audioWorkletURL` (`audio-worklet.mjs`), plus optional lazy MIDI loader `loadSoundfont: () => Promise<Uint8Array>` (preferred in `retrom-runtime` for verified Content I/O) or `soundfontURL` (`soundfont.sf2`)
-- **Options**: `identity`, `restore`, `textEncoding` (`"auto" | "shift-jis" | "gbk" | "utf-8"`), `executionMode` (`"compat" | "strict"`), `renderer` (`"auto" | "webgpu" | "webgl2" | "software2d"`), `assetCache` (`"auto" | "off"`), `assetCacheVersion`, `scalingMode` (`"fit" | "integer" | "stretch"`), `maxDevicePixelRatio`, `lockLandscapeOnFullscreen`, `overlayRoots`, `overlayFontPath`, `syncClientURL`, `openSyncGroup`
+- **Options**: `identity`, `restore`, `textEncoding` (`"auto" | "shift-jis" | "gbk" | "utf-8"`), `executionMode` (`"compat" | "strict"`), `renderer` (`"auto" | "webgpu" | "webgl2" | "software2d"`), `assetCache` (`"auto" | "off"`), `assetCacheVersion`, `scalingMode` (`"fit" | "integer" | "stretch"`), `maxDevicePixelRatio`, `lockLandscapeOnFullscreen`, `debugHud`, `debugHudShortcut`, `overlayRoots`, `overlayFontPath`, `syncClientURL`, `openSyncGroup` (see [`docs/compatibility.md`](docs/compatibility.md#4-wolf-host-v1-configuration--diagnostics-reference) for full specifications and privacy allowlist guarantees)
 - **Callbacks**: `onSize(width, height)`, `onExit()`, `onFailure(error)`, `onDiagnostic(diag)`, `onLoadProgress({ phase, asset, loadedBytes, totalBytes })`
-- **Returned session**: `frames()`, `status()`, `size()`, `backend()`, `export()`, `acknowledge(revision)`, `screenshot()`, `pause()`, `resume()`, `volume(value)`, `enterFullscreen()`, `exitFullscreen()`, `toggleFullscreen()`, `isFullscreen()`, `close()`
+- **Returned session**: `frames()`, `status()`, `size()`, `backend()`, `fontLoaded()`, `fallbackFontLoaded()`, `soundfontLoaded()`, `ogvDecoderLoaded()`, `export()`, `acknowledge(revision)`, `screenshot()`, `pause()`, `resume()`, `volume(value)`, `onStuck(listener)`, `enterFullscreen()`, `exitFullscreen()`, `toggleFullscreen()`, `isFullscreen()`, `setDebugHudVisible(visible)`, `exportDiagnosticReport()`, `close()`
+
+For the complete code-verified archive, cipher, encoding, media, opcode, and `WLFWEB01`/native `.sav` support matrix, see [`docs/compatibility.md`](docs/compatibility.md).
 
 ## Reproducible Candidate & Corresponding Source Build
 

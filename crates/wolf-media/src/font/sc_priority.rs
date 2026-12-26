@@ -150,9 +150,9 @@ pub(super) fn assess_loaded_sc_face(
         .iter()
         .filter(|&&ch| face_visible_glyph_id(font, ch).is_some())
         .count();
-    let region = Face::parse(data, face_index)
-        .map(|face| classify_face_cjk_region(&face))
-        .unwrap_or(CjkFontRegion::Neutral);
+    let region = Face::parse(data, face_index).map_or(CjkFontRegion::Neutral, |face| {
+        classify_face_cjk_region(&face)
+    });
     ScFontAssessment {
         core_covered,
         core_total: SC_CORE_COVERAGE_PROBE.len(),

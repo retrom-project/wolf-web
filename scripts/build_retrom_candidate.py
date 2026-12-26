@@ -620,7 +620,7 @@ def bundle_wolf_worker_mjs(bindgen_js: Path, out_path: Path) -> None:
     inlined_worker_src, _ = inline_esm_helpers(
         worker_src,
         base_dir=web_dir,
-        allowed_prefixes=("./worker/",),
+        allowed_prefixes=("./worker/", "./host/"),
         entry_label="wolf-worker.mjs",
         allow_annotated_runtime_import=True,
         require_at_least_one=True,

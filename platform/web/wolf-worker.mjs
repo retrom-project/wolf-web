@@ -6,11 +6,14 @@ import {createSabContentIo} from "./worker/sab-content-io.mjs";
 import {createAudioRingPump} from "./worker/audio-ring-pump.mjs";
 import {createHostCommandDispatcher} from "./worker/host-command-dispatch.mjs";
 import {
+  applyViewportLayout,
   createLazyAssetBridge,
   mountAndValidateGameFiles,
   negotiateRendererPreference,
   resolveBootViewport,
+  resolveTargetFps,
 } from "./worker/asset-bootstrap.mjs";
+import {createAssetLoader} from "./host/asset-loader.mjs";
 
 const DEFAULT_TARGET_FPS = 60;
 
@@ -49,20 +52,33 @@ function clearLoop() {
 }
 
 async function loadWasmModule(message) {
+  let moduleOrPath = message.wasmURL;
+  if (
+    typeof globalThis.fetch === "function" &&
+    typeof globalThis.WebAssembly?.compile === "function" &&
+    typeof message.wasmURL === "string" &&
+    message.wasmURL.length > 0
+  ) {
+    const loader = createAssetLoader({
+      assetCache: message.assetCache,
+      assetCacheVersion: message.assetCacheVersion,
+      onLoadProgress: message.hasLoadProgress ? ev => post({type: "load-progress", ...ev}) : null,
+      onDiagnostic: d => hostDispatch.emitDiagnostic(d.code, d.detail, d.severity),
+    });
+    moduleOrPath = (
+      await loader.compileWasm(message.wasmURL, {phase: "wasm", asset: "wolf_bg.wasm", errorPrefix: "WOLF_WASM"})
+    ).module;
+  }
   if (typeof globalThis.__wolfBundledWasmInit === "function") {
-    await globalThis.__wolfBundledWasmInit({module_or_path: message.wasmURL});
-    return {
-      default: globalThis.__wolfBundledWasmInit,
-      WolfWebSession: globalThis.__wolfBundledWolfWebSession,
-    };
+    await globalThis.__wolfBundledWasmInit({module_or_path: moduleOrPath});
+    return {default: globalThis.__wolfBundledWasmInit, WolfWebSession: globalThis.__wolfBundledWolfWebSession};
   }
   const glueURL = message.wasmGlueURL || new URL("./pkg/wolf_web.js", import.meta.url).href;
   const wasmExports = await import(/* @vite-ignore */ glueURL);
-  const initFn = wasmExports.default;
-  if (typeof initFn !== "function" || typeof wasmExports.WolfWebSession !== "function") {
+  if (typeof wasmExports.default !== "function" || typeof wasmExports.WolfWebSession !== "function") {
     throw new Error("WOLF_WASM_BINDINGS_INVALID");
   }
-  await initFn({module_or_path: message.wasmURL});
+  await wasmExports.default({module_or_path: moduleOrPath});
   return wasmExports;
 }
 
@@ -188,13 +204,7 @@ async function start(message) {
   if (stopped || !session) return;
 
   const bootSummary = JSON.parse(session.boot_game(message.executionMode || "compat"));
-  const rawTargetFps =
-    typeof session.target_fps === "function" ? Number(session.target_fps()) : DEFAULT_TARGET_FPS;
-  const targetFps =
-    Number.isFinite(rawTargetFps) && rawTargetFps >= 15 && rawTargetFps <= 60
-      ? rawTargetFps
-      : DEFAULT_TARGET_FPS;
-  frameMs = 1000 / targetFps;
+  frameMs = 1000 / resolveTargetFps(session, DEFAULT_TARGET_FPS);
   const fontFaceCount =
     typeof session.font_face_count === "function" ? Number(session.font_face_count()) : -1;
   if (fontFaceCount === 0) {
@@ -365,6 +375,9 @@ globalThis.onmessage = async event => {
         break;
       case "video-error":
         hostDispatch.handleVideoError(session, message, stopped);
+        break;
+      case "viewport-layout":
+        applyViewportLayout(session, message);
         break;
       case "video-chunk-req": hostDispatch.handleVideoChunkRequest(session, message, stopped); break;
       case "close":

@@ -24,9 +24,11 @@ export function createHostCommandDispatcher({post, now = () => performance.now()
   let videoFrameErrorCount = 0;
   let lastVideoFrameDiagMs = -VIDEO_FRAME_DIAG_INTERVAL_MS;
 
-  function emitDiagnostic(code, detail) {
+  function emitDiagnostic(code, detail, severity = undefined) {
     try {
-      post({type: "diagnostic", code: String(code), detail: String(detail)});
+      const msg = {type: "diagnostic", code: String(code), detail: String(detail)};
+      if (severity) msg.severity = String(severity);
+      post(msg);
     } catch {}
   }
 

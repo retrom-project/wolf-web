@@ -694,7 +694,13 @@ fn font_bank_sc_priority_loads_otto_cff_pan_cjk_and_renders_ext_a_and_ext_b_smp(
         .expect("rasterize mixed ASCII + OTTO CFF Ext-A/Ext-B run");
     assert!(raster.image.width > 0 && raster.image.height > 0);
     assert!(
-        raster.image.as_bytes().chunks_exact(4).any(|px| px[3] > 0),
+        raster
+            .image
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] > 0),
         "expected visible RGBA pixels from OTTO CFF text run"
     );
 }

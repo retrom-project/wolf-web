@@ -404,7 +404,12 @@ fn export_scene_and_hero(
     });
     let map = NativeMapState {
         map_id: sc.map_id as i32,
-        camera_pos: sc.camera.position,
+        // Native `GamePro.exe` (`[CMap+0x1ae4/+0x1ae8]`, `0xa0b650`, `0xa54a96`): camera wire
+        // coordinates are stored in quarter logical pixels (`logical_px * 4`).
+        camera_pos: [
+            sc.camera.position[0].saturating_mul(4),
+            sc.camera.position[1].saturating_mul(4),
+        ],
         width: sc.width as usize,
         height: sc.height as usize,
         layers: sc.layers as usize,

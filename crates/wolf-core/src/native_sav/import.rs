@@ -610,9 +610,11 @@ fn apply_native_party_and_camera(
         (scene.width.saturating_mul(scene.tile_px)).saturating_sub(ctx.viewport[0]) as i32;
     let max_cam_y =
         (scene.height.saturating_mul(scene.tile_px)).saturating_sub(ctx.viewport[1]) as i32;
+    // Native `GamePro.exe` (`0xa54a96..0xa54ac4`, `0x99392c`): `[CMap+0x1ae4/+0x1ae8]` stores
+    // quarter logical pixels; divide by 4 before clamping to logical viewport bounds.
     scene.camera.position = [
-        decoded.map.camera_pos[0].clamp(0, max_cam_x.max(0)),
-        decoded.map.camera_pos[1].clamp(0, max_cam_y.max(0)),
+        (decoded.map.camera_pos[0] / 4).clamp(0, max_cam_x.max(0)),
+        (decoded.map.camera_pos[1] / 4).clamp(0, max_cam_y.max(0)),
     ];
     scene.camera.lock_mask = (decoded.media.scroll_lock_mask & 0x03) as u8;
     scene.camera.locked_base = (scene.camera.lock_mask != 0).then_some(scene.camera.position);

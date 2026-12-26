@@ -286,7 +286,8 @@ impl NativeZoomTween {
 pub struct NativeMapState {
     /// Active map ID (`-1` on mapless system/global saves such as `System.sav` / `SaveData99.sav`).
     pub map_id: i32,
-    /// Top-left camera viewport offset in logical pixels (`[cam_x, cam_y]`).
+    /// Top-left camera viewport offset in quarter logical pixels (`logical_px * 4`, matching
+    /// `GamePro.exe` `[CMap+0x1ae4/+0x1ae8]`, `0xa0b650`, `0xa54a96` `Sys[104..105] = cam / 4`).
     pub camera_pos: [i32; 2],
     pub width: usize,
     pub height: usize,

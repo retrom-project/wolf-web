@@ -238,3 +238,57 @@ fn sec3_map_draw_bgm_sdb_scroll_lock_and_sys21_22_23_138_roundtrip() {
     .expect("decode map_draw=false");
     assert!(!dec_hidden.media.map_draw_enabled);
 }
+
+#[test]
+fn camera_pos_converts_between_logical_px_and_native_quarter_logical_px_across_resolutions() {
+    let mut assets = TestAssets::new();
+    let (mut engine, mut store) = setup_two_map_engine(&mut assets);
+    engine
+        .load_map(1, [2, 2], None, &mut assets)
+        .expect("load map 1");
+    let opts = NativeSavExportOptions::default();
+
+    // Verify exact 4× conversion across tile sizes (16/32/40) and viewports (320x240..1280x720),
+    // including the #119 case [160, 224] <-> [640, 896] and INSANITY Remake [8, 48] <-> [32, 192].
+    let cases = [
+        (16u32, [320u32, 240u32], [8i32, 48i32], [32i32, 192i32]),
+        (16, [320, 240], [0, 8], [0, 32]),
+        (32, [640, 480], [160, 224], [640, 896]),
+        (32, [960, 540], [288, 176], [1152, 704]),
+        (40, [1280, 720], [360, 200], [1440, 800]),
+    ];
+    for (tile_px, viewport, logical_cam, expected_wire) in cases {
+        let mut snap = engine.create_snapshot();
+        if let Some(sc) = snap.scene.as_mut() {
+            sc.tile_px = tile_px;
+            sc.last_viewport = viewport;
+            sc.camera.position = logical_cam;
+        }
+        let raw = export_snapshot_to_native_sav(&snap, &opts).expect("export camera case");
+        let dec = decode_native_sav(&raw, &DatabaseBank::default()).expect("decode camera case");
+        assert_eq!(
+            dec.map.camera_pos, expected_wire,
+            "tile_px={tile_px} viewport={viewport:?} logical={logical_cam:?} must emit 4x quarter-px wire camera"
+        );
+    }
+
+    // Verify import divides wire quarter-px by 4 before clamping and mirrors into Sys[104..=105].
+    let mut snap = engine.create_snapshot();
+    if let Some(sc) = snap.scene.as_mut() {
+        sc.camera.position = [16, 12];
+    }
+    let raw = export_snapshot_to_native_sav(&snap, &opts).expect("export map 1 camera");
+    let dec = decode_native_sav(&raw, &DatabaseBank::default()).expect("decode map 1 camera");
+    assert_eq!(dec.map.camera_pos, [64, 48]);
+
+    // Map 1 in setup_two_map_engine is 12x10 tiles (384x320 px at tile_px=32) with 320x240 viewport:
+    // max_cam = [64, 80]. Without `/ 4`, wire [64, 48] would erroneously import as [64, 48] instead of [16, 12]!
+    store.write_slot(3, &raw).expect("write slot 3");
+    engine
+        .load_from_save_slot_with_assets(&store, &SaveSlotRef::Numbered(3), &mut assets)
+        .expect("import slot 3");
+    let sc = engine.scene.as_ref().expect("scene after camera import");
+    assert_eq!(sc.camera.position, [16, 12]);
+    assert_eq!(engine.world.systems.number(104), 16);
+    assert_eq!(engine.world.systems.number(105), 12);
+}

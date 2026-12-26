@@ -5666,10 +5666,71 @@ test("v0.8 Batch C: asset-loader fromCache progress, monotonic video.peakResiden
     [],
     ["--candidate", "/tmp/cand", "--scaling-mode", "bogus"],
     ["--candidate", "/tmp/cand", "--max-dpr", "0"],
+    ["--candidate", "/tmp/cand", "--encoding", "latin9"],
     ["--candidate", "/tmp/cand", "--wait-ms", "-1"],
     ["--candidate", "/tmp/cand", "--unknown-flag"],
     ["--candidate"],
   ]) {
     assert.throws(() => parseArgs(badArgs), `expected parseArgs error for ${JSON.stringify(badArgs)}`);
   }
+
+  // Decision #3: parseArgs --encoding + createLazyAssetBridge.configureFromStart + host create() textEncoding wire-through.
+  assert.equal(parseArgs(["--candidate", "/tmp/cand", "--encoding", "cp932"]).encoding, "cp932");
+  assert.equal(parseArgs(["--candidate", "/tmp/cand", "--encoding", "utf-8"]).encoding, "utf8");
+  assert.equal(parseArgs(["--candidate", "/tmp/cand", "--encoding", "GBK"]).encoding, "gbk");
+  assert.equal(parseArgs(["--candidate", "/tmp/cand"]).encoding, null);
+
+  const {createLazyAssetBridge} = await import("../platform/web/worker/asset-bootstrap.mjs");
+  const seenEncodings = [];
+  const bridge = createLazyAssetBridge({post: () => {}, emitDiagnostic: () => {}});
+  bridge.configureFromStart(
+    {
+      set_text_encoding(enc) {
+        seenEncodings.push(enc);
+      },
+    },
+    {textEncoding: "cp932"},
+  );
+  assert.deepEqual(seenEncodings, ["cp932"]);
+  // Gracefully skips when session lacks set_text_encoding or textEncoding is omitted.
+  bridge.configureFromStart({}, {textEncoding: "gbk"});
+  bridge.configureFromStart({set_text_encoding(enc) { seenEncodings.push(enc); }}, {});
+  assert.deepEqual(seenEncodings, ["cp932"]);
+
+  const startMessages = [];
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") {
+        startMessages.push(msg);
+        worker.emit({
+          type: "started",
+          backend: "webgl2",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      }
+    },
+    async ({makeCanvas}) => {
+      const session = await create({
+        canvas: makeCanvas(),
+        files: [],
+        readFile: async () => new Uint8Array(),
+        textEncoding: "gbk",
+      });
+      await session.close();
+      const defaultSession = await create({
+        canvas: makeCanvas(),
+        files: [],
+        readFile: async () => new Uint8Array(),
+      });
+      await defaultSession.close();
+    },
+  );
+  assert.equal(startMessages.length, 2);
+  assert.equal(startMessages[0].textEncoding, "gbk");
+  assert.equal(startMessages[1].textEncoding, "auto");
 });

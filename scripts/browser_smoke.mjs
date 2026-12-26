@@ -22,6 +22,7 @@ const TICK_MS = 1000 / 60;
 const DEFAULT_CLICK_HOLD_MS = Math.round(2 * TICK_MS);
 const DEFAULT_MOVE_HOLD_MS = Math.round(1 * TICK_MS);
 const ALLOWED_SCALING_MODES = new Set(["fit", "integer", "stretch"]);
+const ALLOWED_ENCODINGS = new Set(["auto", "utf8", "utf-8", "cp932", "gbk", "big5", "cp1252"]);
 
 const DIK_TO_DOM_CODE = new Map();
 for (const [domCode, dik] of Object.entries(DIK_MAP)) {
@@ -220,6 +221,7 @@ export function parseArgs(argv) {
     parsedInputScript: {events: [], scriptEndMs: 0},
     scalingMode: null,
     maxDpr: null,
+    encoding: null,
     allowCompatWarnings: false,
     httpWasm: false,
     midiSmoke: false,
@@ -267,6 +269,15 @@ export function parseArgs(argv) {
         throw new Error(`Invalid --max-dpr '${raw}' (expected positive finite number)`);
       }
       opts.maxDpr = val;
+      i += 1;
+    } else if (arg === "--encoding") {
+      const raw = requireArgValue(argv, i, arg).trim().toLowerCase();
+      if (!ALLOWED_ENCODINGS.has(raw)) {
+        throw new Error(
+          `Invalid --encoding '${raw}' (expected auto|utf8|cp932|gbk|big5|cp1252)`,
+        );
+      }
+      opts.encoding = raw === "utf-8" ? "utf8" : raw;
       i += 1;
     } else if (arg === "--allow-compat-warnings") {
       opts.allowCompatWarnings = true;
@@ -1042,6 +1053,7 @@ window.__smokeRun = async (runOpts) => {
     useHttpWasm,
     scalingMode,
     maxDpr,
+    textEncoding,
     inputEvents,
   } = runOpts;
   if (!window.crossOriginIsolated) throw new Error("NOT_CROSS_ORIGIN_ISOLATED");
@@ -1151,6 +1163,7 @@ window.__smokeRun = async (runOpts) => {
     },
     ...(scalingMode ? {scalingMode} : {}),
     ...(maxDpr != null ? {maxDevicePixelRatio: maxDpr} : {}),
+    ...(textEncoding ? {textEncoding} : {}),
     onLoadProgress,
     identity: "chrome-smoke",
     executionMode: "compat",
@@ -1568,6 +1581,7 @@ window.__smokeRun = async (runOpts) => {
           useHttpWasm: opts.httpWasm,
           scalingMode: opts.scalingMode,
           maxDpr: opts.maxDpr,
+          textEncoding: opts.encoding,
           inputEvents: opts.parsedInputScript.events,
         },
       );

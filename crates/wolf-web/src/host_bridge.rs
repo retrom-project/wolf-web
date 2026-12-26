@@ -213,6 +213,8 @@ pub struct WebHostBridge {
     wall_clock: Option<(i64, i32)>,
     /// Optional compiled `RTXTTHK1` display-boundary translation hook applied read-only.
     text_hook: Option<Arc<TextHook>>,
+    /// Requested text encoding override forwarded into `EngineConfig::text_encoding` at boot.
+    text_encoding: wolf_data::TextEncoding,
 }
 
 impl WebHostBridge {
@@ -306,6 +308,7 @@ impl WebHostBridge {
             device_recovery_count: 0,
             wall_clock: None,
             text_hook: None,
+            text_encoding: wolf_data::TextEncoding::Auto,
         })
     }
 
@@ -361,6 +364,21 @@ impl WebHostBridge {
         self.text_hook
             .as_deref()
             .is_some_and(TextHook::font_priority)
+    }
+
+    /// Parse and configure the requested [`wolf_data::TextEncoding`] applied on `boot_engine`.
+    ///
+    /// Accepts `"auto"`, `"utf8"` / `"utf-8"`, `"cp932"` / `"sjis"` / `"shift-jis"` /
+    /// `"shift_jis"`, `"gbk"`, `"big5"`, and `"cp1252"` / `"windows-1252"` (case-insensitive).
+    pub fn set_text_encoding(&mut self, encoding: &str) -> Result<(), WebHostError> {
+        self.text_encoding = parse_text_encoding(encoding)?;
+        Ok(())
+    }
+
+    /// Currently configured boot text encoding override.
+    #[inline]
+    pub fn text_encoding(&self) -> wolf_data::TextEncoding {
+        self.text_encoding
     }
 
     /// Drain pending host video playback commands emitted by [`WolfEngine`].
@@ -775,6 +793,21 @@ impl AssetHost for WebHostBridge {
 
     fn is_pro_mode(&self) -> bool {
         self.assets.is_pro_mode()
+    }
+}
+
+/// Parse a host/CLI text encoding string into [`wolf_data::TextEncoding`].
+pub fn parse_text_encoding(encoding: &str) -> Result<wolf_data::TextEncoding, WebHostError> {
+    match encoding.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(wolf_data::TextEncoding::Auto),
+        "utf8" | "utf-8" => Ok(wolf_data::TextEncoding::Utf8),
+        "cp932" | "sjis" | "shift-jis" | "shift_jis" => Ok(wolf_data::TextEncoding::Cp932),
+        "gbk" => Ok(wolf_data::TextEncoding::Gbk),
+        "big5" => Ok(wolf_data::TextEncoding::Big5),
+        "cp1252" | "windows-1252" => Ok(wolf_data::TextEncoding::Cp1252),
+        other => Err(WebHostError::InvalidConfig(format!(
+            "unsupported text encoding '{other}' (expected auto, utf8, cp932, gbk, big5, cp1252)"
+        ))),
     }
 }
 

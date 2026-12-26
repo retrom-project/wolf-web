@@ -218,6 +218,12 @@ impl WolfWebSession {
         self.bridge.has_legacy_alpha_layout()
     }
 
+    /// Configure the text encoding override applied on `boot_game`.
+    /// Accepts `"auto"`, `"utf8"` / `"utf-8"`, `"cp932"`, `"gbk"`, `"big5"`, or `"cp1252"`.
+    pub fn set_text_encoding(&mut self, encoding: &str) -> Result<(), JsValue> {
+        self.bridge.set_text_encoding(encoding).map_err(to_js_err)
+    }
+
     /// Boot `wolf_core::WolfEngine` over the mounted SAB VFS and restored `WebSaveStore`.
     /// `mode` accepts `"strict"` or `"compat"` (defaults to `"compat"`).
     /// Returns a JSON-serialized [`crate::BootSummary`].
@@ -228,6 +234,7 @@ impl WolfWebSession {
         };
         let config = EngineConfig {
             execution_mode,
+            text_encoding: self.bridge.text_encoding(),
             ..EngineConfig::default()
         };
         let (utc_secs, tz_offset_secs) = current_browser_wall_clock();

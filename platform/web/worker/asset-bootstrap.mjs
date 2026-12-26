@@ -198,6 +198,13 @@ export function createLazyAssetBridge({post, emitDiagnostic}) {
   let soundfontLoadState = "idle"; // "idle" | "requested" | "loaded" | "failed"
 
   function configureFromStart(session, message) {
+    if (
+      typeof message.textEncoding === "string" &&
+      message.textEncoding.trim().length > 0 &&
+      typeof session.set_text_encoding === "function"
+    ) {
+      session.set_text_encoding(message.textEncoding);
+    }
     canLoadFont = Boolean(message.canLoadFont);
     fontLoadState = "idle";
     pendingFontWaiter = null;

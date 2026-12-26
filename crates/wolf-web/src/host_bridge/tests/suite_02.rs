@@ -408,7 +408,7 @@ fn build_wolf_db(types: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     out
 }
 
-fn build_runtime_font_game_dat() -> Vec<u8> {
+pub(super) fn build_runtime_font_game_dat() -> Vec<u8> {
     // Game.dat with primary "Aozora Mincho Regular" and slot 3 fallback "ArabicFallback".
     let mut game_dat = vec![0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x55];
     let mut config = vec![0u8; 40];
@@ -535,7 +535,7 @@ fn build_runtime_font_map() -> Vec<u8> {
     map
 }
 
-fn build_runtime_font_override_package() -> Vec<(String, Arc<dyn RandomAccessSource>)> {
+pub(super) fn build_runtime_font_override_package() -> Vec<(String, Arc<dyn RandomAccessSource>)> {
     let game_dat = build_runtime_font_game_dat();
     let sys_db = build_wolf_db(|body| {
         push_le_u32(body, 8);

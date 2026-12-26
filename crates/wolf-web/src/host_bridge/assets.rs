@@ -1,15 +1,69 @@
 //! Split-borrowable [`VfsAssetStore`] and per-tick [`TickAssetHost`] adapters for [`WolfVfs`].
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 
 use wolf_core::host::{AssetHost, HostError};
 use wolf_core::render_scene::{RenderScene, ScreenMaskOp, TextureRef, TransitionKind};
-use wolf_media::{AudioByteSource, RgbaImage, decode_image};
+use wolf_media::{AudioByteSource, RgbaImage, decode_image, probe_image_dimensions};
 use wolf_render::software::{SoftwareSurface, SoftwareTexture};
 use wolf_vfs::{RandomAccessSource, WolfVfs, decrypt_wolfx, is_wolfx};
+
+const MAX_STAGED_RAW_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STAGED_RAW_IMAGE_ENTRIES: usize = 64;
+
+/// Bounded FIFO staging buffer passing decrypted compressed image bytes from
+/// [`AssetHost::image_dimensions`] to same-frame scene texture upload so newly loaded images
+/// are read from VFS once and decoded once instead of twice.
+#[derive(Default)]
+pub(super) struct StagedRawImageCache {
+    entries: HashMap<String, Vec<u8>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl StagedRawImageCache {
+    pub(super) fn insert(&mut self, key: String, bytes: Vec<u8>) {
+        if bytes.is_empty() || bytes.len() > MAX_STAGED_RAW_IMAGE_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+        }
+        while self.entries.len() >= MAX_STAGED_RAW_IMAGE_ENTRIES
+            || self.total_bytes + bytes.len() > MAX_STAGED_RAW_IMAGE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.total_bytes += bytes.len();
+        self.entries.insert(key.clone(), bytes);
+        self.order.push_back(key);
+    }
+
+    pub(super) fn take(&mut self, key: &str) -> Option<Vec<u8>> {
+        let removed = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+        Some(removed)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 use super::audio::audio_extension_hint;
 use super::scene_render::{CaptureKey, collect_capture_replay_order};
@@ -33,6 +87,7 @@ impl AudioByteSource for VfsAudioByteSource {
 pub struct VfsAssetStore {
     pub(super) vfs: Option<WolfVfs>,
     pub(super) image_dim_cache: HashMap<String, [u32; 2]>,
+    pub(super) staged_raw_images: StagedRawImageCache,
     pub(super) last_pixel_surface: Option<Arc<SoftwareSurface>>,
     last_pixel_scale: u32,
 }
@@ -42,6 +97,7 @@ impl Default for VfsAssetStore {
         Self {
             vfs: None,
             image_dim_cache: HashMap::new(),
+            staged_raw_images: StagedRawImageCache::default(),
             last_pixel_surface: None,
             last_pixel_scale: 1,
         }
@@ -64,6 +120,7 @@ impl VfsAssetStore {
     pub fn set_vfs(&mut self, vfs: WolfVfs) {
         self.vfs = Some(vfs);
         self.image_dim_cache.clear();
+        self.staged_raw_images.clear();
         self.last_pixel_surface = None;
         self.last_pixel_scale = 1;
     }
@@ -121,9 +178,9 @@ impl AssetHost for VfsAssetStore {
             return Ok(dims);
         }
         let raw = AssetHost::read_bytes(self, path)?;
-        let img = decode_image(&raw).map_err(|err| HostError::Io(err.to_string()))?;
-        let dims = [img.width, img.height];
-        self.image_dim_cache.insert(key, dims);
+        let dims = probe_image_dimensions(&raw).map_err(|err| HostError::Io(err.to_string()))?;
+        self.image_dim_cache.insert(key.clone(), dims);
+        self.staged_raw_images.insert(key, raw);
         Ok(dims)
     }
 

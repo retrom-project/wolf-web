@@ -18,12 +18,38 @@ impl WorldState {
     /// When `Sys[150] != 0` (WOLF 3.72 `sub_937D70` `0x937FE8`), skips inline variable escape
     /// expansion and returns the CR-stripped text verbatim.
     pub fn expand_text(&self, source: &str, ctx: VarContext) -> Result<String, WorldError> {
+        if source.len() <= MAX_STRING_BYTES
+            && !source
+                .as_bytes()
+                .iter()
+                .any(|&b| matches!(b, 1 | b'\r' | b'\\'))
+        {
+            return Ok(source.to_owned());
+        }
         let cleaned = self.prepare_expand_source(source)?;
         if self.systems.number(150) != 0 {
             return Ok(cleaned);
         }
         let mut visiting = Vec::new();
         self.expand_text_with_stack(&cleaned, ctx, &mut visiting, 0)
+    }
+
+    /// Borrowed fast-path variant of [`Self::expand_text`] avoiding heap allocation when `source`
+    /// contains no escape/CR control bytes (hot path for by-name `op=250` DB selectors).
+    pub(super) fn expand_text_cow<'a>(
+        &self,
+        source: &'a str,
+        ctx: VarContext,
+    ) -> Result<std::borrow::Cow<'a, str>, WorldError> {
+        if source.len() <= MAX_STRING_BYTES
+            && !source
+                .as_bytes()
+                .iter()
+                .any(|&b| matches!(b, 1 | b'\r' | b'\\'))
+        {
+            return Ok(std::borrow::Cow::Borrowed(source));
+        }
+        Ok(std::borrow::Cow::Owned(self.expand_text(source, ctx)?))
     }
 
     /// Validates expansion input limits / control bytes and strips CR bytes matching `94FE82`.

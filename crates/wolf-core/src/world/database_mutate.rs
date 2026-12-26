@@ -44,31 +44,46 @@ impl DatabaseBank {
             )));
         }
         if addr.row >= table.rows.len() {
+            let old_len = table.rows.len();
             let default_row = table.default_row();
             table.rows.resize(addr.row + 1, default_row);
+            table.on_rows_appended(old_len);
         }
-        let row = &mut table.rows[addr.row];
-        match (desc, value) {
-            (FieldDescriptor::Integer(slot), DatabaseValue::Number(n)) => {
-                if slot >= row.integers.len() {
-                    row.integers.resize(slot + 1, 0);
+        let mut first_str_update: Option<(usize, String, String)> = None;
+        {
+            let row = &mut table.rows[addr.row];
+            match (desc, value) {
+                (FieldDescriptor::Integer(slot), DatabaseValue::Number(n)) => {
+                    if slot >= row.integers.len() {
+                        row.integers.resize(slot + 1, 0);
+                    }
+                    row.integers[slot] = n;
                 }
-                row.integers[slot] = n;
-            }
-            (FieldDescriptor::String(slot), DatabaseValue::Text(s)) => {
-                if slot >= row.strings.len() {
-                    row.strings.resize(slot + 1, String::new());
+                (FieldDescriptor::String(slot), DatabaseValue::Text(s)) => {
+                    let track = table.first_str_slot == Some(slot);
+                    if slot >= row.strings.len() {
+                        row.strings.resize(slot + 1, String::new());
+                    }
+                    if track {
+                        let old_val = std::mem::replace(&mut row.strings[slot], s);
+                        let new_val = row.strings[slot].clone();
+                        first_str_update = Some((slot, old_val, new_val));
+                    } else {
+                        row.strings[slot] = s;
+                    }
                 }
-                row.strings[slot] = s;
+                (FieldDescriptor::Unused, _) => {
+                    return Err(WorldError::InvalidField {
+                        kind: addr.kind,
+                        type_id: addr.type_id,
+                        field: addr.field,
+                    });
+                }
+                _ => return Err(WorldError::DatabaseTypeMismatch(addr)),
             }
-            (FieldDescriptor::Unused, _) => {
-                return Err(WorldError::InvalidField {
-                    kind: addr.kind,
-                    type_id: addr.type_id,
-                    field: addr.field,
-                });
-            }
-            _ => return Err(WorldError::DatabaseTypeMismatch(addr)),
+        }
+        if let Some((slot, old_val, new_val)) = first_str_update {
+            table.update_first_str_cell(addr.row, slot, &old_val, &new_val);
         }
         if addr.kind != DatabaseKind::Mutable {
             self.dirty_static_tables.insert((addr.kind, addr.type_id));
@@ -166,6 +181,7 @@ impl DatabaseBank {
         } else {
             table.rows = table.initial_rows.clone();
         }
+        table.rebuild_row_indexes();
         if kind != DatabaseKind::Mutable {
             self.dirty_static_tables.insert((kind, type_id));
         }
@@ -234,6 +250,9 @@ impl DatabaseBank {
                 }
             }
             written += 1;
+        }
+        if written > 0 {
+            table.rebuild_row_indexes();
         }
         if written > 0 && kind != DatabaseKind::Mutable {
             self.dirty_static_tables.insert((kind, type_id));
@@ -330,6 +349,7 @@ impl DatabaseBank {
                 .row_names
                 .splice(pos..pos, std::iter::repeat_n(String::new(), to_insert));
         }
+        table.rebuild_row_indexes();
         Ok(())
     }
 
@@ -353,6 +373,7 @@ impl DatabaseBank {
             let rn_end = end.min(table.row_names.len());
             table.row_names.drain(start_row..rn_end);
         }
+        table.rebuild_row_indexes();
         Ok(())
     }
 
@@ -389,6 +410,7 @@ impl DatabaseBank {
         {
             table.row_names[dst_row] = src_name;
         }
+        table.rebuild_row_indexes();
         Ok(())
     }
 
@@ -451,6 +473,7 @@ impl DatabaseBank {
             let reordered_names: Vec<String> = order.iter().map(|&i| rn_slice[i].clone()).collect();
             table.row_names[start_row..end].clone_from_slice(&reordered_names);
         }
+        table.rebuild_row_indexes();
         Ok(())
     }
 }
@@ -534,17 +557,6 @@ pub(super) fn parse_csv_records(input: &str) -> Vec<Vec<String>> {
         rows.push(current_row);
     }
     rows
-}
-
-pub(super) fn first_matching_name<'a>(
-    mut names: impl Iterator<Item = &'a str>,
-    target: &str,
-) -> Result<usize, WorldError> {
-    names
-        .position(|candidate| candidate == target)
-        .ok_or_else(|| {
-            WorldError::DatabaseNameLookup(format!("database name not found: {target:?}"))
-        })
 }
 
 pub(super) fn apply_numeric_db_operator(old: i32, rhs: i32, op: u8) -> Result<i32, WorldError> {

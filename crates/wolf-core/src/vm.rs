@@ -48,7 +48,13 @@ use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
 
 /// Default per-tick global instruction budget across all fibers.
-pub const DEFAULT_INSTRUCTION_BUDGET: usize = 50_000;
+///
+/// Native WOLF executes zero-Wait initialization/precomputation common events (e.g., item/drop
+/// table builders running millions of instructions between title and gameplay) without artificial
+/// 50k-instruction frame slicing; a 1,000,000-instruction hard cap completes legitimate compute
+/// bursts rapidly while still preempting genuine infinite loops on every tick so `StuckDetector`
+/// and UI responsiveness stay intact.
+pub const DEFAULT_INSTRUCTION_BUDGET: usize = 1_000_000;
 /// Default maximum call stack depth per fiber.
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 128;
 /// Default maximum nested loop depth per call frame.

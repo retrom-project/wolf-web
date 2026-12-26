@@ -34,7 +34,7 @@ pub use font::{
 pub use image::{
     ImageFormat, MAX_IMAGE_HEIGHT, MAX_IMAGE_INPUT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_RGBA_BYTES,
     MAX_IMAGE_WIDTH, RgbaImage, decode_image, decode_image_with_format, detect_image_format,
-    encode_jpeg, encode_png, validate_dimensions,
+    encode_jpeg, encode_png, probe_image_dimensions, validate_dimensions,
 };
 pub use mixer::{
     AudioGroup, DEFAULT_MAX_VOICES, MAX_LINEAR_GAIN, MAX_PITCH_RATIO, MAX_VOICES_CAP,

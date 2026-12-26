@@ -283,6 +283,30 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     None
 }
 
+/// Probe image `[width, height]` from header metadata without decoding full RGBA pixel bodies.
+///
+/// Enforces binary signature detection, PNG chunk framing (for PNG), and strict dimension/pixel
+/// bounds matching [`decode_image`].
+pub fn probe_image_dimensions(bytes: &[u8]) -> Result<[u32; 2], MediaError> {
+    if bytes.len() > MAX_IMAGE_INPUT_BYTES {
+        return Err(MediaError::InputTooLarge {
+            actual: bytes.len(),
+            limit: MAX_IMAGE_INPUT_BYTES,
+        });
+    }
+    let format = detect_image_format(bytes).ok_or(MediaError::UnsupportedImageFormat)?;
+    if format == ImageFormat::Png {
+        verify_png_chunk_framing(bytes)?;
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format.to_image_crate());
+    reader.limits(decoder_limits());
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|err| MediaError::ImageDecode(err.to_string()))?;
+    validate_dimensions(width, height)?;
+    Ok([width, height])
+}
+
 /// Decode a PNG, JPEG, BMP, or TGA image into straight-alpha RGBA8 with strict limits.
 pub fn decode_image(bytes: &[u8]) -> Result<RgbaImage, MediaError> {
     if bytes.len() > MAX_IMAGE_INPUT_BYTES {

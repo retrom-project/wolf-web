@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::actor::ActorState;
 use super::{MapScene, PLAYER_ACTOR_ID, SceneError};
 use crate::render_scene::{
@@ -40,11 +42,22 @@ impl MapScene {
         if scene_zoom.is_some_and(|z| z.scale_percent <= 0.0) {
             return Ok(Vec::new());
         }
+        // Per-frame zero-hit-allocation dimension memoization so tile-heavy maps do not invoke
+        // host `image_dimensions` (and path normalization/hashing) once per visible tile cell.
+        let mut frame_dim_cache: HashMap<String, Result<[u32; 2], String>> = HashMap::new();
+        let mut cached_dimensions = |path: &str| -> Result<[u32; 2], String> {
+            if let Some(cached) = frame_dim_cache.get(path) {
+                return cached.clone();
+            }
+            let resolved = dimensions(path);
+            frame_dim_cache.insert(path.to_owned(), resolved.clone());
+            resolved
+        };
         let mut quads = Vec::new();
         if let Some(err) = self.parallax.emit_quads_checked(
             viewport,
             self.camera.position,
-            &mut dimensions,
+            &mut cached_dimensions,
             &mut quads,
         ) {
             on_missing_image(&self.parallax.path, &err);
@@ -104,14 +117,16 @@ impl MapScene {
         };
         quads.extend(emit_map_scene_quads_with_missing(
             &input,
-            &mut dimensions,
+            &mut cached_dimensions,
             &mut on_missing_image,
         )?);
-        self.emit_all_shadow_quads(&mut quads, &mut dimensions, &mut on_missing_image);
-        if let Some(err) =
-            self.fog
-                .emit_quads_checked(viewport, self.camera.position, &mut dimensions, &mut quads)
-        {
+        self.emit_all_shadow_quads(&mut quads, &mut cached_dimensions, &mut on_missing_image);
+        if let Some(err) = self.fog.emit_quads_checked(
+            viewport,
+            self.camera.position,
+            &mut cached_dimensions,
+            &mut quads,
+        ) {
             on_missing_image(&self.fog.path, &err);
         }
         Ok(quads)

@@ -647,3 +647,75 @@ fn issue124_sys20_chained_choice_force_stop_and_programmatic_cancel() {
     assert_eq!(w_pc.globals.number(10), -2);
     assert_eq!(w_pc.systems.number(20), -1);
 }
+
+#[test]
+fn default_instruction_budget_finishes_heavy_compute_loop_fast_and_still_preempts_infinite_loop() {
+    use crate::vm::DEFAULT_INSTRUCTION_BUDGET;
+
+    // 1. A 150,000-instruction zero-Wait compute loop (50,000 iterations * 3 cmds) completes in
+    //    ONE tick under `DEFAULT_INSTRUCTION_BUDGET` instead of stalling across 3+ black frames.
+    let mut lib = ProgramLibrary::new();
+    let compute_id = ProgramId::Named("heavy_init_compute".into());
+    lib.register_program(
+        compute_id.clone(),
+        "heavy_init_compute",
+        vec![
+            cmd(179, vec![50_000], 0, vec![]),
+            cmd(
+                121,
+                vec![2_000_000, 1, 0, 0x04 | 0x08 | (1 << 8)],
+                1,
+                vec![],
+            ),
+            cmd(498, vec![], 0, vec![]),
+        ],
+    );
+    let mut vm = Vm::new(VmConfig::default());
+    let mut world = WorldState::new();
+    vm.spawn(FiberKind::Main, compute_id, VarContext::default(), &lib)
+        .unwrap();
+    let rep = vm
+        .tick(
+            &lib,
+            &mut world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+    assert!(!rep.budget_exhausted);
+    assert_eq!(world.globals.number(0), 50_000);
+
+    // 2. A genuine infinite loop still hits the hard `DEFAULT_INSTRUCTION_BUDGET` safety cap on
+    //    every tick and yields cleanly with `budget_exhausted == true`.
+    let spin_id = ProgramId::Named("hard_cap_infinite_spin".into());
+    lib.register_program(
+        spin_id.clone(),
+        "hard_cap_infinite_spin",
+        vec![
+            cmd(170, vec![], 0, vec![]),
+            cmd(
+                121,
+                vec![2_000_001, 1, 0, 0x04 | 0x08 | (1 << 8)],
+                1,
+                vec![],
+            ),
+            cmd(498, vec![], 0, vec![]),
+        ],
+    );
+    let mut spin_vm = Vm::new(VmConfig::default());
+    let mut spin_world = WorldState::new();
+    spin_vm
+        .spawn(FiberKind::Main, spin_id, VarContext::default(), &lib)
+        .unwrap();
+    let spin_rep = spin_vm
+        .tick(
+            &lib,
+            &mut spin_world,
+            &InputState::default(),
+            &mut VmSubsystems::default(),
+        )
+        .unwrap();
+    assert!(spin_rep.budget_exhausted);
+    assert_eq!(spin_rep.instructions_executed, DEFAULT_INSTRUCTION_BUDGET);
+    assert!(spin_world.globals.number(1) > 0);
+}

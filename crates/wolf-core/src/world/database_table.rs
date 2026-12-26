@@ -1,6 +1,7 @@
 use super::{DatabaseValue, WorldError, is_default_val};
 use crate::arithmetic::{DatabaseAddress, DatabaseKind};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::HashMap;
 use wolf_data::DatabaseType;
 
 /// Logical column descriptor mapping a database field index to its row storage slot.
@@ -72,7 +73,7 @@ impl PartialEq for TableRow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub(super) struct DatabaseTable {
     pub(super) tag: u32,
     pub(super) extra: Option<String>,
@@ -87,6 +88,28 @@ pub(super) struct DatabaseTable {
     /// Snapshot of initial row count (used when resetting without a `.project` companion).
     pub(super) initial_rows: Vec<TableRow>,
     pub(super) has_project: bool,
+    /// Derived O(1) first-match lookup indexes (non-serialized, rebuilt on load/mutation).
+    field_name_index: HashMap<String, usize>,
+    row_name_index: HashMap<String, usize>,
+    pub(super) first_str_slot: Option<usize>,
+    first_str_row_index: HashMap<String, usize>,
+}
+
+impl PartialEq for DatabaseTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.tag == other.tag
+            && self.extra == other.extra
+            && self.name == other.name
+            && self.fields == other.fields
+            && self.field_names == other.field_names
+            && self.field_defaults == other.field_defaults
+            && self.row_names == other.row_names
+            && self.int_slots == other.int_slots
+            && self.str_slots == other.str_slots
+            && self.rows == other.rows
+            && self.initial_rows == other.initial_rows
+            && self.has_project == other.has_project
+    }
 }
 
 #[derive(Serialize)]
@@ -178,7 +201,7 @@ impl<'de> Deserialize<'de> for DatabaseTable {
             Some(rows) => rows,
             None => wire.rows.clone(),
         };
-        Ok(Self {
+        let mut table = Self {
             tag: wire.tag,
             extra: wire.extra,
             name: wire.name,
@@ -191,7 +214,13 @@ impl<'de> Deserialize<'de> for DatabaseTable {
             rows: wire.rows,
             initial_rows,
             has_project: wire.has_project,
-        })
+            field_name_index: HashMap::new(),
+            row_name_index: HashMap::new(),
+            first_str_slot: None,
+            first_str_row_index: HashMap::new(),
+        };
+        table.rebuild_all_name_indexes();
+        Ok(table)
     }
 }
 
@@ -254,7 +283,7 @@ impl DatabaseTable {
         };
 
         let initial_rows = rows.clone();
-        Self {
+        let mut table = Self {
             tag: raw.tag,
             extra: raw.extra.as_ref().map(|s| s.as_str().to_owned()),
             name,
@@ -267,7 +296,116 @@ impl DatabaseTable {
             rows,
             initial_rows,
             has_project,
+            field_name_index: HashMap::new(),
+            row_name_index: HashMap::new(),
+            first_str_slot: None,
+            first_str_row_index: HashMap::new(),
+        };
+        table.rebuild_all_name_indexes();
+        table
+    }
+
+    /// Rebuilds all derived O(1) first-match lookup indexes for field names, `.project` row names,
+    /// and first-string-field row values.
+    pub(super) fn rebuild_all_name_indexes(&mut self) {
+        self.field_name_index.clear();
+        self.field_name_index.reserve(self.field_names.len());
+        for (idx, name) in self.field_names.iter().enumerate() {
+            self.field_name_index.entry(name.clone()).or_insert(idx);
         }
+        self.first_str_slot =
+            self.first_string_field()
+                .and_then(|idx| match self.fields.get(idx).copied() {
+                    Some(FieldDescriptor::String(slot)) => Some(slot),
+                    _ => None,
+                });
+        self.rebuild_row_indexes();
+    }
+
+    /// Rebuilds `.project` row-name and first-string-field row indexes after bulk row edits.
+    pub(super) fn rebuild_row_indexes(&mut self) {
+        self.row_name_index.clear();
+        self.row_name_index.reserve(self.row_names.len());
+        for (idx, name) in self.row_names.iter().enumerate() {
+            self.row_name_index.entry(name.clone()).or_insert(idx);
+        }
+        self.first_str_row_index.clear();
+        if let Some(slot) = self.first_str_slot {
+            self.first_str_row_index.reserve(self.rows.len());
+            for (idx, row) in self.rows.iter().enumerate() {
+                let text = row.strings.get(slot).map_or("", String::as_str);
+                self.first_str_row_index
+                    .entry(text.to_owned())
+                    .or_insert(idx);
+            }
+        }
+    }
+
+    /// Records newly appended default rows (which have empty first-string cells) in O(1).
+    pub(super) fn on_rows_appended(&mut self, old_len: usize) {
+        if self.first_str_slot.is_some() && self.rows.len() > old_len {
+            self.first_str_row_index
+                .entry(String::new())
+                .or_insert(old_len);
+        }
+    }
+
+    /// Incrementally updates `first_str_row_index` after a single string cell mutation,
+    /// strictly preserving first-matching-row semantics.
+    pub(super) fn update_first_str_cell(
+        &mut self,
+        row_idx: usize,
+        slot: usize,
+        old_val: &str,
+        new_val: &str,
+    ) {
+        if self.first_str_slot != Some(slot) || old_val == new_val {
+            return;
+        }
+        if self.first_str_row_index.get(old_val).copied() == Some(row_idx) {
+            let next_match =
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .skip(row_idx + 1)
+                    .find_map(|(idx, row)| {
+                        let text = row.strings.get(slot).map_or("", String::as_str);
+                        (text == old_val).then_some(idx)
+                    });
+            match next_match {
+                Some(next_idx) => {
+                    self.first_str_row_index
+                        .insert(old_val.to_owned(), next_idx);
+                }
+                None => {
+                    self.first_str_row_index.remove(old_val);
+                }
+            }
+        }
+        match self.first_str_row_index.get_mut(new_val) {
+            Some(existing) if row_idx < *existing => {
+                *existing = row_idx;
+            }
+            Some(_) => {}
+            None => {
+                self.first_str_row_index.insert(new_val.to_owned(), row_idx);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn lookup_field_name(&self, name: &str) -> Option<usize> {
+        self.field_name_index.get(name).copied()
+    }
+
+    #[inline]
+    pub(super) fn lookup_project_row_name(&self, name: &str) -> Option<usize> {
+        self.row_name_index.get(name).copied()
+    }
+
+    #[inline]
+    pub(super) fn lookup_first_str_row_name(&self, name: &str) -> Option<usize> {
+        self.first_str_row_index.get(name).copied()
     }
 
     pub(super) fn default_row(&self) -> TableRow {

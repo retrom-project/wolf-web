@@ -461,3 +461,93 @@ fn host_bridge_set_text_encoding_parses_aliases_rejects_invalid_and_applies_to_b
         Some("cp932")
     );
 }
+
+#[test]
+fn image_dimensions_stages_raw_bytes_for_single_pass_scene_texture_upload() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wolf_core::render_scene::{BlendMode, DrawQuad, QuadGeometry, RenderLayer, UvRect};
+    use wolf_vfs::{RandomAccessSource, Result as VfsResult};
+
+    struct CountingMemorySource {
+        bytes: Vec<u8>,
+        read_calls: Arc<AtomicUsize>,
+    }
+
+    impl RandomAccessSource for CountingMemorySource {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+            let start = usize::try_from(offset).unwrap_or(self.bytes.len());
+            if start >= self.bytes.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.bytes.len() - start);
+            buf[..n].copy_from_slice(&self.bytes[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    let mut img = RgbaImage::blank(4, 3).unwrap();
+    img.set_pixel(0, 0, [255, 64, 32, 255]);
+    img.set_pixel(3, 2, [32, 128, 255, 255]);
+    let png = encode_png(&img).unwrap();
+
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let counting: Arc<dyn RandomAccessSource> = Arc::new(CountingMemorySource {
+        bytes: png,
+        read_calls: Arc::clone(&read_calls),
+    });
+
+    let mut bridge = WebHostBridge::new("scope:single-pass-img", 22_050).unwrap();
+    bridge
+        .mount_sources(
+            vec![("Data/Picture/portrait.png".to_owned(), counting)],
+            &[],
+        )
+        .unwrap();
+
+    // 1. Probing dimensions reads the VFS member once and stages the compressed PNG bytes.
+    assert_eq!(
+        bridge.image_dimensions("Picture/portrait.png").unwrap(),
+        [4, 3]
+    );
+    let reads_after_dim = read_calls.load(Ordering::Relaxed);
+    assert!(reads_after_dim >= 1);
+    assert_eq!(bridge.assets.staged_raw_images.len(), 1);
+
+    // 2. Same-frame scene texture upload consumes staged raw bytes without re-reading VFS.
+    let mut scene = RenderScene::new(16, 16);
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::for_picture_id(1),
+        texture: TextureRef::ImagePath("Picture/portrait.png".to_owned()),
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 3.0,
+        },
+        uv: UvRect::FULL,
+        rotation: 0.0,
+        blend: BlendMode::Normal,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        masked: false,
+    });
+    bridge.prepare_scene_textures(&scene).unwrap();
+    assert_eq!(
+        read_calls.load(Ordering::Relaxed),
+        reads_after_dim,
+        "prepare_scene_textures must consume staged raw bytes instead of re-reading VFS"
+    );
+    assert_eq!(
+        bridge.assets.staged_raw_images.len(),
+        0,
+        "staged bytes must be freed immediately after texture upload"
+    );
+    bridge.render_scene(scene).unwrap();
+    let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    assert_eq!(shot.pixel(0, 0), Some([255, 64, 32, 255]));
+}

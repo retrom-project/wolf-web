@@ -1107,3 +1107,33 @@ fn route_target_remap_does_not_alias_out_of_range_dynamic_event_ids() {
         .unwrap();
     assert_eq!(scene.events[&1].actor.height_offset, 17);
 }
+
+#[test]
+fn emit_draw_quads_memoizes_tile_dimensions_per_frame() {
+    let map = sample_map(20, 15, 3, vec![]);
+    let tileset = make_tileset(16);
+    let world = WorldState::new();
+    let scene = MapScene::load(1, &map, tileset, None, [0, 0], &world).unwrap();
+    let mut dim_calls = 0usize;
+    let quads = scene
+        .emit_draw_quads_with_zoom_and_missing(
+            [640, 480],
+            None,
+            |path| {
+                dim_calls += 1;
+                assert_eq!(path, "MapChip/base.png");
+                Ok([256, 256])
+            },
+            |_, _| {},
+        )
+        .unwrap();
+    assert!(
+        quads.len() >= 300,
+        "expected >=300 tile quads, got {}",
+        quads.len()
+    );
+    assert_eq!(
+        dim_calls, 1,
+        "per-frame memoization must query host dimensions once per unique tileset path, not once per tile cell"
+    );
+}

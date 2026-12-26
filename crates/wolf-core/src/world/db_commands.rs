@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::database_mutate::{apply_db_operator, apply_numeric_db_operator, is_250_oob_error};
 use super::{
     DatabaseValue, DbCommandOutcome, MAX_EXPANSION_PASSES, VarContext, WorldError, WorldState,
@@ -8,6 +10,21 @@ use crate::arithmetic::{
 };
 use crate::host::ExecutionMode;
 use wolf_data::RawCommand;
+
+#[derive(Debug)]
+enum DbSelector<'a> {
+    Number(i32),
+    Text(Cow<'a, str>),
+}
+
+impl<'a> DbSelector<'a> {
+    fn from_value(value: &'a DatabaseValue) -> Self {
+        match value {
+            DatabaseValue::Number(n) => Self::Number(*n),
+            DatabaseValue::Text(s) => Self::Text(Cow::Borrowed(s.as_str())),
+        }
+    }
+}
 
 impl WorldState {
     /// Reads a direct WOLF `250` operand as its native [`DatabaseValue`] (DB ref, string variable
@@ -113,11 +130,11 @@ impl WorldState {
             });
         }
 
-        // Resolve the 3 selectors (numeric operand or name string in `strings[i+1]`).
-        let mut selectors: [DatabaseValue; 3] = [
-            DatabaseValue::Number(0),
-            DatabaseValue::Number(0),
-            DatabaseValue::Number(0),
+        // Resolve the 3 selectors (numeric operand or borrowed/expanded name string in `strings[i+1]`).
+        let mut selectors: [DbSelector<'_>; 3] = [
+            DbSelector::Number(0),
+            DbSelector::Number(0),
+            DbSelector::Number(0),
         ];
         for (i, slot) in selectors.iter_mut().enumerate() {
             let by_name = (flags & (0x10000 << i)) != 0;
@@ -130,9 +147,9 @@ impl WorldState {
                         reason: format!("missing 250 name selector string at index {}", i + 1),
                     })?
                     .as_str();
-                DatabaseValue::Text(self.expand_text(raw_name, ctx)?)
+                DbSelector::Text(self.expand_text_cow(raw_name, ctx)?)
             } else {
-                DatabaseValue::Number(self.resolve_operand(cmd.args[i], ctx)?)
+                DbSelector::Number(self.resolve_operand(cmd.args[i], ctx)?)
             };
         }
 
@@ -149,7 +166,7 @@ impl WorldState {
         kind: DatabaseKind,
         source_mode: u32,
         operator: u8,
-        selectors: &[DatabaseValue; 3],
+        selectors: &[DbSelector<'_>; 3],
     ) -> Result<DbCommandOutcome, WorldError> {
         enum Write250Action {
             ResetTable,
@@ -162,9 +179,9 @@ impl WorldState {
         // writes and resets across Mutable (`CDataBase`), System (`SysDatabase`), and User
         // (`UserDatabase`) banks; non-Mutable mutations track in `dirty_static_tables` without
         // altering `.dat` boot baselines. In `Compat` mode, OOB target writes degrade cleanly.
-        let action = if matches!(selectors[1], DatabaseValue::Number(-2)) {
+        let action = if matches!(selectors[1], DbSelector::Number(-2)) {
             Write250Action::ResetTable
-        } else if matches!(selectors[2], DatabaseValue::Number(-2)) {
+        } else if matches!(selectors[2], DbSelector::Number(-2)) {
             Write250Action::ResetRow
         } else {
             let incoming = match source_mode {
@@ -200,18 +217,29 @@ impl WorldState {
         };
 
         let write_res = (|| -> Result<(), WorldError> {
-            let type_id = self.resolve_db_type_compat(kind, &selectors[0], cmd.args[0], ctx)?;
+            let type_id =
+                self.resolve_db_type_selector_compat(kind, &selectors[0], cmd.args[0], ctx)?;
             match action {
                 Write250Action::ResetTable => self.databases.reset_table(kind, type_id, None),
                 Write250Action::ResetRow => {
-                    let row =
-                        self.resolve_db_row_compat(kind, type_id, &selectors[1], cmd.args[1], ctx)?;
+                    let row = self.resolve_db_row_selector_compat(
+                        kind,
+                        type_id,
+                        &selectors[1],
+                        cmd.args[1],
+                        ctx,
+                    )?;
                     self.databases.reset_table(kind, type_id, Some(row))
                 }
                 Write250Action::Update(incoming) => {
-                    let row =
-                        self.resolve_db_row_compat(kind, type_id, &selectors[1], cmd.args[1], ctx)?;
-                    let field = self.resolve_db_field_compat(
+                    let row = self.resolve_db_row_selector_compat(
+                        kind,
+                        type_id,
+                        &selectors[1],
+                        cmd.args[1],
+                        ctx,
+                    )?;
+                    let field = self.resolve_db_field_selector_compat(
                         kind,
                         type_id,
                         &selectors[2],
@@ -308,7 +336,7 @@ impl WorldState {
         kind: DatabaseKind,
         source_mode: u32,
         operator: u8,
-        selectors: &[DatabaseValue; 3],
+        selectors: &[DbSelector<'_>; 3],
     ) -> Result<DbCommandOutcome, WorldError> {
         // Read mode (`0x1000`): requires destination arg 4.
         let arg4 = *cmd.args.get(4).ok_or_else(|| WorldError::InvalidCommand {
@@ -446,15 +474,23 @@ impl WorldState {
         raw_arg: i32,
         ctx: VarContext,
     ) -> Result<usize, WorldError> {
+        self.resolve_db_type_selector_compat(kind, &DbSelector::from_value(sel), raw_arg, ctx)
+    }
+
+    fn resolve_db_type_selector_compat(
+        &self,
+        kind: DatabaseKind,
+        sel: &DbSelector<'_>,
+        raw_arg: i32,
+        ctx: VarContext,
+    ) -> Result<usize, WorldError> {
         match sel {
-            DatabaseValue::Number(n) => {
-                usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
-                    opcode: 250,
-                    reason: format!("negative 250 type selector {n}"),
-                })
-            }
-            DatabaseValue::Text(name) => {
-                match self.resolve_type_name_expanded(kind, name, ctx, 0) {
+            DbSelector::Number(n) => usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
+                opcode: 250,
+                reason: format!("negative 250 type selector {n}"),
+            }),
+            DbSelector::Text(name) => {
+                match self.resolve_type_name_expanded(kind, name.as_ref(), ctx, 0) {
                     Ok(idx) => Ok(idx),
                     Err(err) if self.execution_mode == ExecutionMode::Compat => {
                         let fb = self.resolve_operand(raw_arg, ctx)?;
@@ -475,61 +511,69 @@ impl WorldState {
     fn read_250_source(
         &self,
         kind: DatabaseKind,
-        selectors: &[DatabaseValue; 3],
+        selectors: &[DbSelector<'_>; 3],
         cmd: &RawCommand,
         ctx: VarContext,
     ) -> Result<(usize, DatabaseValue), WorldError> {
-        let type_id = self.resolve_db_type_compat(kind, &selectors[0], cmd.args[0], ctx)?;
+        let type_id =
+            self.resolve_db_type_selector_compat(kind, &selectors[0], cmd.args[0], ctx)?;
         let val = match (&selectors[1], &selectors[2]) {
-            (DatabaseValue::Number(-3), DatabaseValue::Number(-3)) => match &selectors[0] {
-                DatabaseValue::Number(_) => {
+            (DbSelector::Number(-3), DbSelector::Number(-3)) => match &selectors[0] {
+                DbSelector::Number(_) => {
                     let raw_name = self.databases.type_name(kind, type_id)?;
-                    DatabaseValue::Text(self.expand_text(&raw_name, ctx)?)
+                    DatabaseValue::Text(self.expand_owned_if_needed(raw_name, ctx)?)
                 }
-                DatabaseValue::Text(_) => DatabaseValue::Number(
+                DbSelector::Text(_) => DatabaseValue::Number(
                     i32::try_from(type_id)
                         .map_err(|_| WorldError::DatabaseLimit("type index exceeds i32".into()))?,
                 ),
             },
-            (row_sel, DatabaseValue::Number(-3)) => {
-                let row = self.resolve_db_row_with_ctx(kind, type_id, row_sel, ctx)?;
+            (row_sel, DbSelector::Number(-3)) => {
+                let row = self.resolve_db_row_selector_with_ctx(kind, type_id, row_sel, ctx)?;
                 match row_sel {
-                    DatabaseValue::Number(_) => {
+                    DbSelector::Number(_) => {
                         // GamePro `A234C3 -> 947C80 -> 94FC50`: expand control/var refs in row name.
                         let raw_name = self.databases.row_name(kind, type_id, row)?;
-                        DatabaseValue::Text(self.expand_text(&raw_name, ctx)?)
+                        DatabaseValue::Text(self.expand_owned_if_needed(raw_name, ctx)?)
                     }
-                    DatabaseValue::Text(_) => {
+                    DbSelector::Text(_) => {
                         DatabaseValue::Number(i32::try_from(row).map_err(|_| {
                             WorldError::DatabaseLimit("row index exceeds i32".into())
                         })?)
                     }
                 }
             }
-            (DatabaseValue::Number(-3), field_sel) => {
-                let field = self.resolve_db_field_with_ctx(kind, type_id, field_sel, ctx)?;
+            (DbSelector::Number(-3), field_sel) => {
+                let field =
+                    self.resolve_db_field_selector_with_ctx(kind, type_id, field_sel, ctx)?;
                 match field_sel {
-                    DatabaseValue::Number(_) => {
+                    DbSelector::Number(_) => {
                         let raw_name = self.databases.field_name(kind, type_id, field)?;
-                        DatabaseValue::Text(self.expand_text(&raw_name, ctx)?)
+                        DatabaseValue::Text(self.expand_owned_if_needed(raw_name, ctx)?)
                     }
-                    DatabaseValue::Text(_) => {
+                    DbSelector::Text(_) => {
                         DatabaseValue::Number(i32::try_from(field).map_err(|_| {
                             WorldError::DatabaseLimit("field index exceeds i32".into())
                         })?)
                     }
                 }
             }
-            (DatabaseValue::Number(-1), _) => {
+            (DbSelector::Number(-1), _) => {
                 DatabaseValue::Number(self.databases.row_count(kind, type_id)?)
             }
-            (_, DatabaseValue::Number(-1)) => {
+            (_, DbSelector::Number(-1)) => {
                 DatabaseValue::Number(self.databases.field_count(kind, type_id)?)
             }
             (row_sel, field_sel) => {
-                let row = self.resolve_db_row_compat(kind, type_id, row_sel, cmd.args[1], ctx)?;
-                let field =
-                    self.resolve_db_field_compat(kind, type_id, field_sel, cmd.args[2], ctx)?;
+                let row =
+                    self.resolve_db_row_selector_compat(kind, type_id, row_sel, cmd.args[1], ctx)?;
+                let field = self.resolve_db_field_selector_compat(
+                    kind,
+                    type_id,
+                    field_sel,
+                    cmd.args[2],
+                    ctx,
+                )?;
                 match self.databases.read_value(DatabaseAddress {
                     kind,
                     type_id,
@@ -540,11 +584,25 @@ impl WorldState {
                     // Native GamePro `0xa0f0c8` / `0xa0f391` / `0xa0f414` (`0x949060` / `94FC50`)
                     // and `wolf-rs` `native_values.rs:550`: `250` text cell reads expand variable
                     // tokens (`\udb[...]`, `\v[...]`, `\s[...]`, etc.) in the active event context.
-                    DatabaseValue::Text(s) => DatabaseValue::Text(self.expand_text(&s, ctx)?),
+                    DatabaseValue::Text(s) => {
+                        DatabaseValue::Text(self.expand_owned_if_needed(s, ctx)?)
+                    }
                 }
             }
         };
         Ok((type_id, val))
+    }
+
+    fn expand_owned_if_needed(&self, text: String, ctx: VarContext) -> Result<String, WorldError> {
+        if text.len() <= super::MAX_STRING_BYTES
+            && !text
+                .as_bytes()
+                .iter()
+                .any(|&b| matches!(b, 1 | b'\r' | b'\\'))
+        {
+            return Ok(text);
+        }
+        self.expand_text(&text, ctx)
     }
 
     pub(super) fn resolve_db_row_compat(
@@ -555,11 +613,28 @@ impl WorldState {
         raw_arg: i32,
         ctx: VarContext,
     ) -> Result<usize, WorldError> {
-        match self.resolve_db_row_with_ctx(kind, type_id, sel, ctx) {
+        self.resolve_db_row_selector_compat(
+            kind,
+            type_id,
+            &DbSelector::from_value(sel),
+            raw_arg,
+            ctx,
+        )
+    }
+
+    fn resolve_db_row_selector_compat(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        sel: &DbSelector<'_>,
+        raw_arg: i32,
+        ctx: VarContext,
+    ) -> Result<usize, WorldError> {
+        match self.resolve_db_row_selector_with_ctx(kind, type_id, sel, ctx) {
             Ok(idx) => Ok(idx),
             Err(err)
                 if self.execution_mode == ExecutionMode::Compat
-                    && matches!(sel, DatabaseValue::Text(_)) =>
+                    && matches!(sel, DbSelector::Text(_)) =>
             {
                 let fb = self.resolve_operand(raw_arg, ctx)?;
                 if let Ok(idx) = usize::try_from(fb)
@@ -583,11 +658,28 @@ impl WorldState {
         raw_arg: i32,
         ctx: VarContext,
     ) -> Result<usize, WorldError> {
-        match self.resolve_db_field_with_ctx(kind, type_id, sel, ctx) {
+        self.resolve_db_field_selector_compat(
+            kind,
+            type_id,
+            &DbSelector::from_value(sel),
+            raw_arg,
+            ctx,
+        )
+    }
+
+    fn resolve_db_field_selector_compat(
+        &self,
+        kind: DatabaseKind,
+        type_id: usize,
+        sel: &DbSelector<'_>,
+        raw_arg: i32,
+        ctx: VarContext,
+    ) -> Result<usize, WorldError> {
+        match self.resolve_db_field_selector_with_ctx(kind, type_id, sel, ctx) {
             Ok(idx) => Ok(idx),
             Err(err)
                 if self.execution_mode == ExecutionMode::Compat
-                    && matches!(sel, DatabaseValue::Text(_)) =>
+                    && matches!(sel, DbSelector::Text(_)) =>
             {
                 let fb = self.resolve_operand(raw_arg, ctx)?;
                 if let Ok(idx) = usize::try_from(fb)
@@ -700,42 +792,38 @@ impl WorldState {
         }
     }
 
-    fn resolve_db_row_with_ctx(
+    fn resolve_db_row_selector_with_ctx(
         &self,
         kind: DatabaseKind,
         type_id: usize,
-        sel: &DatabaseValue,
+        sel: &DbSelector<'_>,
         ctx: VarContext,
     ) -> Result<usize, WorldError> {
         match sel {
-            DatabaseValue::Number(n) => {
-                usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
-                    opcode: 250,
-                    reason: format!("negative 250 row selector {n}"),
-                })
-            }
-            DatabaseValue::Text(name) => {
-                self.resolve_row_name_expanded(kind, type_id, name, ctx, 0)
+            DbSelector::Number(n) => usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
+                opcode: 250,
+                reason: format!("negative 250 row selector {n}"),
+            }),
+            DbSelector::Text(name) => {
+                self.resolve_row_name_expanded(kind, type_id, name.as_ref(), ctx, 0)
             }
         }
     }
 
-    fn resolve_db_field_with_ctx(
+    fn resolve_db_field_selector_with_ctx(
         &self,
         kind: DatabaseKind,
         type_id: usize,
-        sel: &DatabaseValue,
+        sel: &DbSelector<'_>,
         ctx: VarContext,
     ) -> Result<usize, WorldError> {
         match sel {
-            DatabaseValue::Number(n) => {
-                usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
-                    opcode: 250,
-                    reason: format!("negative 250 field selector {n}"),
-                })
-            }
-            DatabaseValue::Text(name) => {
-                self.resolve_field_name_expanded(kind, type_id, name, ctx, 0)
+            DbSelector::Number(n) => usize::try_from(*n).map_err(|_| WorldError::InvalidCommand {
+                opcode: 250,
+                reason: format!("negative 250 field selector {n}"),
+            }),
+            DbSelector::Text(name) => {
+                self.resolve_field_name_expanded(kind, type_id, name.as_ref(), ctx, 0)
             }
         }
     }

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Reusable headless corpus batch regression runner for `wolf-web` (`wolf-cli`).
+"""Reusable multi-generation corpus regression runner for `wolf-web` (`wolf-cli` + browser canaries).
 
-Scans one or more configurable `--corpus-dir` directories (zero hardcoded host paths),
-executes `wolf-cli boot-game --json` (plus optional `audit-game --json` and PNG frame
-pixel inspection) in parallel, and emits structured JSON + Markdown summaries covering:
-  - Boot & clean-completion pass rates
-  - Ranked `LogicHazard` diagnostic and `StuckDetector` counts
-  - Ranked `UNSUPPORTED_*` signal counts
-  - Black-frame and white-frame visual warnings
+Supports both portable `--manifest <wolf-corpus-manifest/v1>` files (initialized via
+`--init-manifest`) and direct `--corpus-dir` discovery (zero hardcoded host paths).
+Executes a 4-stage pipeline:
+  1. Optional static audit (`wolf-cli audit-game --json`)
+  2. Headless boot & invariant/frame/perf run (`wolf-cli boot-game --json`)
+  3. Optional headless stress run (`wolf-cli stress-game --json`)
+  4. Optional Phase-2 serial browser canary run (`node scripts/browser_smoke.mjs`)
+
+Emits structured JSON + Markdown summaries, privacy-allowlisted `wolf-corpus-baseline/v1`
+snapshots (`--save-baseline`), and compatibility + dual-threshold performance/memory diff
+gates (`--baseline`).
 """
 
 from __future__ import annotations
@@ -28,7 +32,41 @@ import time
 from typing import Any
 import zlib
 
-SCHEMA_VERSION = 1
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from corpus_baseline import (  # noqa: E402
+    BOOT_INVARIANT_KEYS,
+    DEFAULT_MEM_MIN_DELTA_BYTES,
+    DEFAULT_MEM_REGRESSION_PCT,
+    DEFAULT_PERF_MIN_DELTA_US,
+    DEFAULT_PERF_REGRESSION_PCT,
+    STRESS_HARD_INVARIANT_KEYS,
+    build_sanitized_baseline,
+    compute_bucket_summary,
+    diff_against_baseline,
+    load_baseline,
+    render_baseline_diff_markdown,
+    render_bucket_summary_markdown,
+    sanitize_browser_metrics,
+    sanitize_perf_metrics,
+)
+from corpus_manifest import (  # noqa: E402
+    GameWaivers,
+    ManifestGame,
+    VALID_BUCKET_FILTERS,
+    VALID_TIERS,
+    compute_game_id,
+    default_media_summary,
+    discover_targets,
+    init_manifest,
+    is_game_directory,
+    load_and_filter_manifest,
+    normalize_encoding_name,
+)
+
+SCHEMA_VERSION = 2
 DEFAULT_TICKS = 300
 DEFAULT_ENTER_GAMEPLAY_TICKS = 1800
 
@@ -330,15 +368,6 @@ def is_unsupported_code(code: str) -> bool:
     return "UNSUPPORTED" in code.upper()
 
 
-def is_game_directory(path: Path) -> bool:
-    if not path.is_dir():
-        return False
-    for marker in GAME_DIR_MARKERS:
-        if (path / marker).exists():
-            return True
-    return False
-
-
 def discover_games(
     corpus_dirs: list[Path],
     recursive: bool = False,
@@ -350,53 +379,20 @@ def discover_games(
     seen_real: set[Path] = set()
     seen_names: set[str] = set()
 
-    def maybe_add(candidate: Path) -> None:
-        real = candidate.resolve()
-        if real in seen_real:
-            return
-        if name_filter and name_filter.lower() not in candidate.name.lower():
-            return
-        if dedupe_by_name:
-            norm_name = candidate.name.lower()
-            if norm_name in seen_names:
-                return
-            seen_names.add(norm_name)
-        seen_real.add(real)
-        found.append(candidate)
-
     for root in corpus_dirs:
-        if not root.exists():
-            raise FileNotFoundError(f"corpus directory not found: {root}")
-        if root.is_file():
-            if root.suffix.lower() == ".zip":
-                maybe_add(root)
-            continue
-        if not root.is_dir():
-            continue
-        if is_game_directory(root):
-            maybe_add(root)
-            continue
-
-        if recursive:
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames.sort()
-                filenames.sort()
-                current = Path(dirpath)
-                if current != root and is_game_directory(current):
-                    maybe_add(current)
-                    dirnames[:] = []
+        for candidate in discover_targets(root, recursive=recursive):
+            real = candidate.resolve()
+            if real in seen_real:
+                continue
+            if name_filter and name_filter.lower() not in candidate.name.lower():
+                continue
+            if dedupe_by_name:
+                norm_name = candidate.name.lower()
+                if norm_name in seen_names:
                     continue
-                for fname in filenames:
-                    if fname.lower().endswith(".zip"):
-                        cand = current / fname
-                        if cand.is_file():
-                            maybe_add(cand)
-        else:
-            for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-                if child.is_file() and child.suffix.lower() == ".zip":
-                    maybe_add(child)
-                elif is_game_directory(child):
-                    maybe_add(child)
+                seen_names.add(norm_name)
+            seen_real.add(real)
+            found.append(candidate)
 
     found.sort(key=lambda p: (p.name.lower(), p.as_posix()))
     return found
@@ -446,11 +442,224 @@ def sanitize_slug(name: str) -> str:
     return slug[:96] or "game"
 
 
-def resolve_effective_ticks(ticks: int | None, enter_gameplay: bool) -> int:
-    """Resolves `--ticks` matching `wolf-cli`'s default (`1800` for `--enter-gameplay`, else `300`)."""
-    if ticks is not None:
-        return ticks
+def resolve_effective_ticks(
+    cli_ticks: int | None,
+    enter_gameplay: bool,
+    manifest_ticks: int | None = None,
+) -> int:
+    """Resolves `--ticks` with strict precedence: explicit CLI > manifest override > default."""
+    if cli_ticks is not None:
+        return cli_ticks
+    if manifest_ticks is not None:
+        return manifest_ticks
     return DEFAULT_ENTER_GAMEPLAY_TICKS if enter_gameplay else DEFAULT_TICKS
+
+
+def resolve_game_overrides(
+    args: argparse.Namespace,
+    game_meta: ManifestGame | None,
+) -> dict[str, Any]:
+    """Resolves per-game execution parameters using strict precedence: CLI > manifest > default."""
+    cli_ticks = getattr(args, "ticks", None)
+    cli_input_script = getattr(args, "input_script", None)
+    cli_encoding = getattr(args, "encoding", None)
+    cli_dxa_keys = list(getattr(args, "dxa_key", None) or [])
+
+    manifest_ticks = game_meta.ticks if game_meta is not None else None
+    manifest_script = game_meta.input_script if game_meta is not None else None
+    manifest_encoding = game_meta.encoding_override if game_meta is not None else None
+    manifest_dxa_keys = list(game_meta.dxa_keys) if game_meta is not None else []
+
+    merged_dxa_keys: list[str] = []
+    for k in (*cli_dxa_keys, *manifest_dxa_keys):
+        if k and k not in merged_dxa_keys:
+            merged_dxa_keys.append(k)
+
+    effective_encoding: str | None
+    if cli_encoding:
+        effective_encoding = normalize_encoding_name(cli_encoding)
+    elif manifest_encoding:
+        effective_encoding = normalize_encoding_name(manifest_encoding)
+    else:
+        effective_encoding = None
+
+    return {
+        "ticks": resolve_effective_ticks(
+            cli_ticks, bool(getattr(args, "enter_gameplay", False)), manifest_ticks
+        ),
+        "input_script": cli_input_script if cli_input_script is not None else manifest_script,
+        "encoding": effective_encoding,
+        "dxa_keys": merged_dxa_keys,
+        "expected_map_id": game_meta.expected_map_id if game_meta is not None else None,
+        "waivers": game_meta.waivers if game_meta is not None else GameWaivers(),
+    }
+
+
+def _empty_boot_invariants() -> dict[str, int]:
+    return {k: 0 for k in BOOT_INVARIANT_KEYS}
+
+
+def _empty_stress_invariants() -> dict[str, int]:
+    return {k: 0 for k in STRESS_HARD_INVARIANT_KEYS}
+
+
+def populate_from_stress_json(
+    entry: dict[str, Any],
+    stress_json: dict[str, Any],
+    waivers: GameWaivers | None = None,
+) -> None:
+    waived_invs = set(waivers.allowed_invariants) if waivers else set()
+    stress_block = stress_json.get("stress") if isinstance(stress_json.get("stress"), dict) else {}
+    hard_counts = {
+        k: len(stress_block.get(k) or []) for k in STRESS_HARD_INVARIANT_KEYS
+    }
+    hard_total = sum(hard_counts.values())
+    unwaived_hard = sum(
+        cnt
+        for k, cnt in hard_counts.items()
+        if k not in waived_invs and f"stress:{k}" not in waived_invs
+    )
+    flickers = len(stress_block.get("picture_flickers") or [])
+    boot_ok = bool(stress_json.get("boot_ok", False))
+    ticks_req = int(stress_json.get("ticks_requested", entry.get("ticks_requested", 0)))
+    ticks_done = int(stress_json.get("ticks_completed", 0))
+    exit_req = bool(stress_json.get("exit_requested", False))
+    stress_err = stress_json.get("error")
+
+    entry["stress_hard_invariant_counts"] = hard_counts
+    entry["stress_hard_violations"] = hard_total
+    entry["unwaived_stress_hard_violations"] = unwaived_hard
+    entry["stress_flickers"] = flickers
+    entry["stress_error"] = stress_err
+    entry["stress_ok"] = (
+        boot_ok
+        and stress_err is None
+        and (ticks_done == ticks_req or exit_req)
+        and hard_total == 0
+    )
+    entry["stress_perf_metrics"] = sanitize_perf_metrics(stress_json.get("perf_metrics"))
+
+
+def parse_browser_smoke_report(
+    report: dict[str, Any],
+    process_ok: bool,
+) -> dict[str, Any]:
+    """Extracts structured browser telemetry from a `wolf-browser-smoke-report/v1` JSON dump."""
+    diag = report.get("diagReport") if isinstance(report.get("diagReport"), dict) else {}
+    renderer = diag.get("renderer") if isinstance(diag.get("renderer"), dict) else {}
+    tex_cache = (
+        renderer.get("textureCache") if isinstance(renderer.get("textureCache"), dict) else {}
+    )
+    atlas = renderer.get("textureAtlas") if isinstance(renderer.get("textureAtlas"), dict) else {}
+    perf = diag.get("performance") if isinstance(diag.get("performance"), dict) else {}
+    audio = diag.get("audio") if isinstance(diag.get("audio"), dict) else {}
+    video = diag.get("video") if isinstance(diag.get("video"), dict) else {}
+    compat = diag.get("compat") if isinstance(diag.get("compat"), dict) else {}
+    load_prog = (
+        report.get("loadProgress") if isinstance(report.get("loadProgress"), dict) else {}
+    )
+
+    video_res = int(video.get("residentBytes", 0) or 0)
+    video_peak = int(video.get("peakResidentBytes", video_res) or 0)
+    raw_metrics = {
+        "ok": bool(process_ok),
+        "cold_start_to_first_frame_ms": report.get("coldStartToFirstFrameMs"),
+        "backend": renderer.get("backend"),
+        "device_recovery_count": renderer.get("deviceRecoveryCount", 0),
+        "fps": perf.get("fps", 0.0),
+        "avg_frame_ms": perf.get("avgFrameMs", 0.0),
+        "p95_frame_ms": perf.get("p95FrameMs", 0.0),
+        "texture_cache_used_bytes": tex_cache.get("usedBytes", 0),
+        "texture_cache_eviction_count": tex_cache.get("evictionCount", 0),
+        "atlas_active_pages": atlas.get("activePages", 0),
+        "atlas_utilization": atlas.get("utilization", 0.0),
+        "audio_underrun_count": audio.get("underrunCount", 0),
+        "video_active_streams": video.get("activeStreams", 0),
+        "video_resident_bytes": video_res,
+        "video_peak_resident_bytes": max(video_peak, video_res),
+        "compat_cosmetic": compat.get("cosmetic", 0),
+        "compat_asset_missing": compat.get("assetMissing", 0),
+        "compat_logic_hazard": compat.get("logicHazard", 0),
+        "load_total_bytes": load_prog.get("totalBytes", 0),
+        "load_cache_hits": load_prog.get("cacheHits", 0),
+        "load_cache_misses": load_prog.get("cacheMisses", 0),
+    }
+    return sanitize_browser_metrics(raw_metrics) or {"ok": False}
+
+
+def run_browser_canary(
+    entry: dict[str, Any],
+    game_path: Path,
+    candidate_dir: Path,
+    args: argparse.Namespace,
+    reports_dir: Path,
+    *,
+    input_script: str | None = None,
+    encoding: str | None = None,
+    browser_smoke_script: Path | None = None,
+    node_bin: str = "node",
+) -> None:
+    """Runs Phase-2 `scripts/browser_smoke.mjs` for one `browser_canary: true` game."""
+    started = time.monotonic()
+    repo_root = Path(__file__).resolve().parent.parent
+    smoke_script = browser_smoke_script or (repo_root / "scripts" / "browser_smoke.mjs")
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    slug = sanitize_slug(str(entry.get("game_id") or entry.get("label") or "game"))
+    dump_path = reports_dir / f"{slug}.json"
+    dump_path.unlink(missing_ok=True)
+
+    cmd = [
+        node_bin,
+        str(smoke_script),
+        "--candidate",
+        str(candidate_dir),
+        "--game-path",
+        str(game_path),
+        "--allow-compat-warnings",
+        "--dump-diag-report",
+        str(dump_path),
+    ]
+    if input_script:
+        cmd.extend(["--input-script", input_script])
+    if encoding:
+        cmd.extend(["--encoding", encoding])
+
+    timeout_secs = int(getattr(args, "timeout_secs", 120))
+    process_ok = False
+    browser_error: str | None = None
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_secs,
+            check=False,
+        )
+        process_ok = proc.returncode == 0
+        if not process_ok:
+            browser_error = (
+                proc.stderr.strip()
+                or proc.stdout.strip()
+                or f"browser_smoke.mjs exited with code {proc.returncode}"
+            )
+    except subprocess.TimeoutExpired:
+        entry["timed_out"] = True
+        browser_error = f"browser_smoke.mjs timed out after {timeout_secs}s"
+    except OSError as exc:
+        browser_error = f"failed to execute browser_smoke.mjs: {exc}"
+
+    if dump_path.is_file():
+        try:
+            raw_report = json.loads(dump_path.read_text(encoding="utf-8"))
+            entry["browser_metrics"] = parse_browser_smoke_report(raw_report, process_ok)
+        except (OSError, json.JSONDecodeError) as exc:
+            entry["browser_metrics"] = sanitize_browser_metrics({"ok": False})
+            browser_error = browser_error or f"failed to parse browser diag report: {exc}"
+    else:
+        entry["browser_metrics"] = sanitize_browser_metrics({"ok": False})
+
+    entry["browser_error"] = browser_error
+    entry["browser_elapsed_secs"] = round(time.monotonic() - started, 3)
 
 
 def run_single_game(
@@ -459,18 +668,128 @@ def run_single_game(
     idx: int,
     args: argparse.Namespace,
     frames_dir: Path | None,
+    *,
+    game_meta: ManifestGame | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     label = game_path.name
-    effective_ticks = resolve_effective_ticks(args.ticks, bool(args.enter_gameplay))
+    overrides = resolve_game_overrides(args, game_meta)
+    effective_ticks: int = overrides["ticks"]
+    effective_script: str | None = overrides["input_script"]
+    effective_encoding: str | None = overrides["encoding"]
+    effective_dxa_keys: list[str] = overrides["dxa_keys"]
+    expected_map_id: int | None = overrides["expected_map_id"]
+    waivers: GameWaivers = overrides["waivers"]
+
+    game_id = (
+        game_meta.game_id
+        if game_meta is not None
+        else sanitize_slug(game_path.stem)
+    )
     frame_path = (
-        frames_dir / f"{idx:03d}_{sanitize_slug(game_path.stem)}.png"
+        frames_dir / f"{idx:03d}_{sanitize_slug(game_id)}.png"
         if frames_dir is not None
         else None
     )
     if frame_path is not None:
         frame_path.unlink(missing_ok=True)
 
+    entry: dict[str, Any] = {
+        "game_id": game_id,
+        "label": label,
+        "path": str(game_path),
+        "generation_bucket": game_meta.generation_bucket if game_meta else "Unknown",
+        "has_heavy_media": game_meta.has_heavy_media if game_meta else False,
+        "inferred_encoding": game_meta.inferred_encoding if game_meta else "auto",
+        "media_summary": dict(game_meta.media_summary) if game_meta else default_media_summary(),
+        "canary": game_meta.canary if game_meta else False,
+        "browser_canary": game_meta.browser_canary if game_meta else False,
+        "waived_logic_hazards": list(waivers.allowed_logic_hazards),
+        "waived_invariants": list(waivers.allowed_invariants),
+        "elapsed_secs": 0.0,
+        "audit_elapsed_secs": 0.0,
+        "boot_elapsed_secs": 0.0,
+        "stress_elapsed_secs": 0.0,
+        "browser_elapsed_secs": 0.0,
+        "timed_out": False,
+        "runner_error": None,
+        "boot_ok": False,
+        "completed_cleanly": False,
+        "invariants_passed": None,
+        "boot_invariant_counts": _empty_boot_invariants(),
+        "boot_invariant_violations": 0,
+        "unwaived_boot_invariant_violations": 0,
+        "vfs_hint": "",
+        "active_map_id": None,
+        "expected_map_id": expected_map_id,
+        "expected_map_matched": None,
+        "ticks_completed": 0,
+        "ticks_requested": effective_ticks,
+        "boot_error": None,
+        "step_error": None,
+        "diagnostic_counts": {},
+        "logic_hazards": {},
+        "unwaived_logic_hazard_hits": 0,
+        "missing_assets": {},
+        "unsupported_signals": {},
+        "other_warnings": {},
+        "stuck_reports_count": 0,
+        "stuck_logic_hazard_events": 0,
+        "frame_stats": None,
+        "frame_warnings": [],
+        "perf_metrics": None,
+        "audit_ok": None,
+        "audit_failures": [],
+        "stress_ok": None,
+        "stress_hard_invariant_counts": _empty_stress_invariants(),
+        "stress_hard_violations": 0,
+        "unwaived_stress_hard_violations": 0,
+        "stress_flickers": 0,
+        "stress_error": None,
+        "stress_perf_metrics": None,
+        "browser_metrics": None,
+        "browser_error": None,
+    }
+
+    # Stage 1: Optional static `audit-game`
+    if getattr(args, "run_audit", False):
+        audit_started = time.monotonic()
+        audit_cmd = [str(wolf_cli), "audit-game", str(game_path), "--json"]
+        if getattr(args, "check_invariants", False):
+            audit_cmd.append("--check-invariants")
+        if effective_encoding:
+            audit_cmd.extend(["--encoding", effective_encoding])
+        for key in effective_dxa_keys:
+            audit_cmd.extend(["--dxa-key", key])
+        try:
+            aproc = subprocess.run(
+                audit_cmd,
+                capture_output=True,
+                text=True,
+                timeout=args.timeout_secs,
+                check=False,
+            )
+            if aproc.stdout.strip():
+                aj = json.loads(aproc.stdout)
+                entry["audit_failures"] = list(aj.get("failures") or [])
+                entry["audit_ok"] = len(entry["audit_failures"]) == 0 and aproc.returncode == 0
+            else:
+                entry["audit_failures"] = [
+                    aproc.stderr.strip()
+                    or f"audit-game exited with code {aproc.returncode} and empty stdout"
+                ]
+                entry["audit_ok"] = False
+        except subprocess.TimeoutExpired:
+            entry["timed_out"] = True
+            entry["audit_failures"] = [f"audit-game timed out after {args.timeout_secs}s"]
+            entry["audit_ok"] = False
+        except (OSError, json.JSONDecodeError) as exc:
+            entry["audit_failures"] = [f"audit-game error: {exc}"]
+            entry["audit_ok"] = False
+        entry["audit_elapsed_secs"] = round(time.monotonic() - audit_started, 3)
+
+    # Stage 2: Headless `boot-game`
+    boot_started = time.monotonic()
     cmd = [
         str(wolf_cli),
         "boot-game",
@@ -485,44 +804,20 @@ def run_single_game(
     ]
     if args.enter_gameplay:
         cmd.append("--enter-gameplay")
-    if args.input_script:
-        cmd.extend(["--input-script", str(args.input_script)])
+    if effective_script:
+        cmd.extend(["--input-script", str(effective_script)])
     if args.check_invariants:
         cmd.append("--check-invariants")
     if frame_path is not None:
         cmd.extend(["--dump-frame", str(frame_path)])
-    if args.font:
+    if getattr(args, "font", None):
         cmd.extend(["--font", str(args.font)])
-    for key in args.dxa_key:
+    if effective_encoding:
+        cmd.extend(["--encoding", effective_encoding])
+    for key in effective_dxa_keys:
         cmd.extend(["--dxa-key", key])
 
-    entry: dict[str, Any] = {
-        "label": label,
-        "path": str(game_path),
-        "elapsed_secs": 0.0,
-        "timed_out": False,
-        "runner_error": None,
-        "boot_ok": False,
-        "completed_cleanly": False,
-        "invariants_passed": None,
-        "vfs_hint": "",
-        "active_map_id": None,
-        "ticks_completed": 0,
-        "ticks_requested": effective_ticks,
-        "boot_error": None,
-        "step_error": None,
-        "diagnostic_counts": {},
-        "logic_hazards": {},
-        "missing_assets": {},
-        "unsupported_signals": {},
-        "other_warnings": {},
-        "stuck_reports_count": 0,
-        "stuck_logic_hazard_events": 0,
-        "frame_stats": None,
-        "frame_warnings": [],
-        "audit_failures": [],
-    }
-
+    boot_json: dict[str, Any] | None = None
     try:
         proc = subprocess.run(
             cmd,
@@ -531,49 +826,82 @@ def run_single_game(
             timeout=args.timeout_secs,
             check=False,
         )
+        if not proc.stdout.strip():
+            entry["runner_error"] = (
+                proc.stderr.strip() or f"wolf-cli exited with code {proc.returncode} and empty stdout"
+            )
+        else:
+            boot_json = json.loads(proc.stdout)
     except subprocess.TimeoutExpired:
         entry["timed_out"] = True
         entry["runner_error"] = f"boot-game timed out after {args.timeout_secs}s"
-        entry["elapsed_secs"] = round(time.monotonic() - started, 3)
-        return entry
     except OSError as exc:
         entry["runner_error"] = f"failed to execute wolf-cli: {exc}"
-        entry["elapsed_secs"] = round(time.monotonic() - started, 3)
-        return entry
-
-    if not proc.stdout.strip():
-        entry["runner_error"] = (
-            proc.stderr.strip() or f"wolf-cli exited with code {proc.returncode} and empty stdout"
-        )
-        entry["elapsed_secs"] = round(time.monotonic() - started, 3)
-        return entry
-
-    try:
-        boot_json = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         entry["runner_error"] = f"invalid JSON from wolf-cli: {exc}"
-        entry["elapsed_secs"] = round(time.monotonic() - started, 3)
-        return entry
+    entry["boot_elapsed_secs"] = round(time.monotonic() - boot_started, 3)
 
-    populate_from_boot_json(entry, boot_json, frame_path, args)
+    if boot_json is not None:
+        populate_from_boot_json(
+            entry,
+            boot_json,
+            frame_path,
+            args,
+            effective_ticks=effective_ticks,
+            expected_map_id=expected_map_id,
+            waivers=waivers,
+        )
 
-    if args.run_audit:
-        audit_cmd = [str(wolf_cli), "audit-game", str(game_path), "--json"]
-        for key in args.dxa_key:
-            audit_cmd.extend(["--dxa-key", key])
+    # Stage 3: Optional headless `stress-game` (`check=False` so stdout JSON is always parsed)
+    if getattr(args, "run_stress", False):
+        stress_started = time.monotonic()
+        stress_cmd = [
+            str(wolf_cli),
+            "stress-game",
+            str(game_path),
+            "--ticks",
+            str(effective_ticks),
+            "--mode",
+            args.mode,
+            "--json",
+        ]
+        if args.enter_gameplay:
+            stress_cmd.append("--enter-gameplay")
+        if effective_script:
+            stress_cmd.extend(["--input-script", str(effective_script)])
+        if args.check_invariants:
+            stress_cmd.append("--check-invariants")
+        if getattr(args, "font", None):
+            stress_cmd.extend(["--font", str(args.font)])
+        if effective_encoding:
+            stress_cmd.extend(["--encoding", effective_encoding])
+        for key in effective_dxa_keys:
+            stress_cmd.extend(["--dxa-key", key])
         try:
-            aproc = subprocess.run(
-                audit_cmd,
+            sproc = subprocess.run(
+                stress_cmd,
                 capture_output=True,
                 text=True,
                 timeout=args.timeout_secs,
                 check=False,
             )
-            if aproc.stdout.strip():
-                aj = json.loads(aproc.stdout)
-                entry["audit_failures"] = list(aj.get("failures") or [])
-        except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
-            entry["audit_failures"] = [f"audit-game error: {exc}"]
+            if sproc.stdout.strip():
+                sj = json.loads(sproc.stdout)
+                populate_from_stress_json(entry, sj, waivers=waivers)
+            else:
+                entry["stress_ok"] = False
+                entry["stress_error"] = (
+                    sproc.stderr.strip()
+                    or f"stress-game exited with code {sproc.returncode} and empty stdout"
+                )
+        except subprocess.TimeoutExpired:
+            entry["timed_out"] = True
+            entry["stress_ok"] = False
+            entry["stress_error"] = f"stress-game timed out after {args.timeout_secs}s"
+        except (OSError, json.JSONDecodeError) as exc:
+            entry["stress_ok"] = False
+            entry["stress_error"] = f"stress-game error: {exc}"
+        entry["stress_elapsed_secs"] = round(time.monotonic() - stress_started, 3)
 
     entry["elapsed_secs"] = round(time.monotonic() - started, 3)
     return entry
@@ -584,6 +912,10 @@ def populate_from_boot_json(
     boot: dict[str, Any],
     frame_path: Path | None,
     args: argparse.Namespace,
+    *,
+    effective_ticks: int | None = None,
+    expected_map_id: int | None = None,
+    waivers: GameWaivers | None = None,
 ) -> None:
     entry["label"] = boot.get("label") or entry["label"]
     entry["vfs_hint"] = boot.get("vfs_hint") or ""
@@ -591,9 +923,15 @@ def populate_from_boot_json(
     entry["boot_error"] = boot.get("boot_error")
     entry["step_error"] = boot.get("step_error")
     entry["active_map_id"] = boot.get("active_map_id")
-    effective_ticks = resolve_effective_ticks(args.ticks, bool(args.enter_gameplay))
+    eff_ticks = (
+        effective_ticks
+        if effective_ticks is not None
+        else resolve_effective_ticks(
+            getattr(args, "ticks", None), bool(getattr(args, "enter_gameplay", False))
+        )
+    )
     entry["ticks_completed"] = int(boot.get("ticks_completed", 0))
-    entry["ticks_requested"] = int(boot.get("ticks_requested", effective_ticks))
+    entry["ticks_requested"] = int(boot.get("ticks_requested", eff_ticks))
     exit_requested = bool(boot.get("exit_requested", False))
     entry["completed_cleanly"] = (
         entry["boot_ok"]
@@ -601,24 +939,33 @@ def populate_from_boot_json(
         and (entry["ticks_completed"] == entry["ticks_requested"] or exit_requested)
     )
 
+    exp_map = expected_map_id if expected_map_id is not None else entry.get("expected_map_id")
+    entry["expected_map_id"] = exp_map
+    if exp_map is not None:
+        entry["expected_map_matched"] = entry["active_map_id"] == exp_map
+    else:
+        entry["expected_map_matched"] = None
+
+    waived_lh = set(waivers.allowed_logic_hazards) if waivers else set(entry.get("waived_logic_hazards") or [])
+    waived_invs = set(waivers.allowed_invariants) if waivers else set(entry.get("waived_invariants") or [])
+    entry["waived_logic_hazards"] = sorted(waived_lh)
+    entry["waived_invariants"] = sorted(waived_invs)
+
     invariants = boot.get("invariants") or {}
-    if args.check_invariants:
-        inv_violation_count = sum(
-            len(invariants.get(k) or [])
-            for k in (
-                "passive_boot_progress_saves",
-                "raw_control_code_leaks",
-                "camera_bounds_violations",
-                "stationary_npc_flickers",
-                "offscreen_builtin_ui_leaks",
-                "black_gameplay_frames",
-                "no_file_text_leaks",
-                "fatal_vm_aborts",
-                "missing_inline_icons",
-                "overlapping_text_collisions",
-            )
-        )
+    boot_inv_counts = {k: len(invariants.get(k) or []) for k in BOOT_INVARIANT_KEYS}
+    inv_violation_count = sum(boot_inv_counts.values())
+    unwaived_inv_count = sum(
+        cnt
+        for k, cnt in boot_inv_counts.items()
+        if k not in waived_invs and f"boot:{k}" not in waived_invs
+    )
+    entry["boot_invariant_counts"] = boot_inv_counts
+    entry["boot_invariant_violations"] = inv_violation_count
+    entry["unwaived_boot_invariant_violations"] = unwaived_inv_count
+    if getattr(args, "check_invariants", False):
         entry["invariants_passed"] = inv_violation_count == 0
+
+    entry["perf_metrics"] = sanitize_perf_metrics(boot.get("perf_metrics"))
 
     diag_counts: dict[str, int] = boot.get("diagnostic_counts") or {}
     entry["diagnostic_counts"] = diag_counts
@@ -683,6 +1030,9 @@ def populate_from_boot_json(
 
     entry["stuck_logic_hazard_events"] = stuck_hazard_events
     entry["logic_hazards"] = logic_hazards
+    entry["unwaived_logic_hazard_hits"] = sum(
+        int(info["hits"]) for code, info in logic_hazards.items() if code not in waived_lh
+    )
     entry["missing_assets"] = missing_assets
     entry["unsupported_signals"] = unsupported
     entry["other_warnings"] = other_warnings
@@ -815,21 +1165,55 @@ def build_summary(
     args: argparse.Namespace,
     corpus_dirs: list[Path],
     elapsed_total: float,
+    *,
+    baseline_diff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     total = len(games)
     boot_ok = sum(1 for g in games if g["boot_ok"])
     clean_ok = sum(1 for g in games if g["completed_cleanly"])
-    inv_checked = bool(args.check_invariants)
-    inv_ok = sum(1 for g in games if g["invariants_passed"] is True)
-    timeouts = sum(1 for g in games if g["timed_out"])
-    runner_errors = sum(1 for g in games if g["runner_error"])
-    stuck_games = sum(1 for g in games if g["stuck_reports_count"] > 0)
-    stuck_total = sum(int(g["stuck_reports_count"]) for g in games)
+    inv_checked = bool(getattr(args, "check_invariants", False))
+    inv_ok = sum(1 for g in games if g.get("invariants_passed") is True)
+    timeouts = sum(1 for g in games if g.get("timed_out"))
+    runner_errors = sum(1 for g in games if g.get("runner_error"))
+    stuck_games = sum(1 for g in games if int(g.get("stuck_reports_count", 0)) > 0)
+    stuck_total = sum(int(g.get("stuck_reports_count", 0)) for g in games)
+
+    boot_inv_total = sum(int(g.get("boot_invariant_violations", 0)) for g in games)
+    unwaived_boot_inv_total = sum(
+        int(g.get("unwaived_boot_invariant_violations", g.get("boot_invariant_violations", 0)))
+        for g in games
+    )
+    audit_ran = bool(getattr(args, "run_audit", False))
+    audit_ok_count = sum(1 for g in games if g.get("audit_ok") is True)
+    audit_failures_total = sum(len(g.get("audit_failures") or []) for g in games)
+
+    stress_ran = bool(getattr(args, "run_stress", False))
+    stress_ok_count = sum(1 for g in games if g.get("stress_ok") is True)
+    stress_hard_total = sum(int(g.get("stress_hard_violations", 0)) for g in games)
+    unwaived_stress_hard_total = sum(
+        int(g.get("unwaived_stress_hard_violations", g.get("stress_hard_violations", 0)))
+        for g in games
+    )
+    stress_flickers_total = sum(int(g.get("stress_flickers", 0)) for g in games)
+
+    browser_ran_games = [g for g in games if isinstance(g.get("browser_metrics"), dict)]
+    browser_ok_count = sum(1 for g in browser_ran_games if g["browser_metrics"].get("ok") is True)
+    expected_map_mismatches = sum(1 for g in games if g.get("expected_map_matched") is False)
 
     logic_hazards = aggregate_signal_table(games, "logic_hazards")
     missing_assets = aggregate_signal_table(games, "missing_assets")
     unsupported = aggregate_signal_table(games, "unsupported_signals")
     other_warnings = aggregate_signal_table(games, "other_warnings")
+
+    unwaived_lh_hits = sum(
+        int(
+            g.get(
+                "unwaived_logic_hazard_hits",
+                sum(int(v["hits"]) for v in (g.get("logic_hazards") or {}).values()),
+            )
+        )
+        for g in games
+    )
 
     frame_warnings: list[dict[str, Any]] = []
     black_frame_games: set[str] = set()
@@ -844,39 +1228,74 @@ def build_summary(
                 white_frame_games.add(g["label"])
 
     bw_frame_games = black_frame_games | white_frame_games
-    effective_ticks = resolve_effective_ticks(args.ticks, bool(args.enter_gameplay))
+    effective_ticks = resolve_effective_ticks(
+        getattr(args, "ticks", None), bool(getattr(args, "enter_gameplay", False))
+    )
     denom = max(1, total)
-    return {
+
+    options_dict = {
+        "ticks": effective_ticks,
+        "mode": args.mode,
+        "enter_gameplay": bool(args.enter_gameplay),
+        "input_script": args.input_script,
+        "check_invariants": inv_checked,
+        "stuck_ticks": args.stuck_ticks,
+        "dump_frames": not args.no_dump_frames,
+        "black_threshold": args.black_threshold,
+        "white_threshold": args.white_threshold,
+        "run_audit": audit_ran,
+        "run_stress": stress_ran,
+        "run_browser_canaries": bool(getattr(args, "run_browser_canaries", False)),
+        "tier": getattr(args, "tier", "full"),
+        "bucket": getattr(args, "bucket", None),
+        "anonymized": bool(getattr(args, "anonymize_game_ids", False)),
+    }
+
+    sanitized_for_buckets = build_sanitized_baseline(games, options_dict)
+    bucket_summary = sanitized_for_buckets["bucket_summary"]
+
+    stage_timings = {
+        "audit_elapsed_secs": round(sum(float(g.get("audit_elapsed_secs", 0.0)) for g in games), 3),
+        "boot_elapsed_secs": round(sum(float(g.get("boot_elapsed_secs", 0.0)) for g in games), 3),
+        "stress_elapsed_secs": round(sum(float(g.get("stress_elapsed_secs", 0.0)) for g in games), 3),
+        "browser_elapsed_secs": round(sum(float(g.get("browser_elapsed_secs", 0.0)) for g in games), 3),
+    }
+
+    summary: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "corpus_dirs": [str(p) for p in corpus_dirs],
-        "options": {
-            "ticks": effective_ticks,
-            "mode": args.mode,
-            "enter_gameplay": bool(args.enter_gameplay),
-            "input_script": args.input_script,
-            "check_invariants": inv_checked,
-            "stuck_ticks": args.stuck_ticks,
-            "dump_frames": not args.no_dump_frames,
-            "black_threshold": args.black_threshold,
-            "white_threshold": args.white_threshold,
-            "run_audit": bool(args.run_audit),
-        },
+        "options": options_dict,
         "elapsed_secs": round(elapsed_total, 3),
+        "stage_timings_secs": stage_timings,
         "totals": {
             "games_total": total,
             "boot_ok_count": boot_ok,
             "completed_cleanly_count": clean_ok,
             "invariants_checked": inv_checked,
             "invariants_ok_count": inv_ok if inv_checked else None,
+            "boot_invariant_violations_total": boot_inv_total,
+            "unwaived_boot_invariant_violations_total": unwaived_boot_inv_total,
             "boot_pass_rate_pct": round(boot_ok * 100.0 / denom, 2) if total else 0.0,
             "clean_pass_rate_pct": round(clean_ok * 100.0 / denom, 2) if total else 0.0,
             "timeout_count": timeouts,
             "runner_error_count": runner_errors,
+            "expected_map_mismatch_count": expected_map_mismatches,
+            "audit_ran": audit_ran,
+            "audit_ok_count": audit_ok_count if audit_ran else None,
+            "audit_failures_total": audit_failures_total,
+            "stress_ran": stress_ran,
+            "stress_ok_count": stress_ok_count if stress_ran else None,
+            "stress_hard_violations_total": stress_hard_total,
+            "unwaived_stress_hard_violations_total": unwaived_stress_hard_total,
+            "stress_flickers_total": stress_flickers_total,
+            "browser_canaries_ran": len(browser_ran_games),
+            "browser_canaries_ok_count": browser_ok_count,
             "stuck_games_count": stuck_games,
             "stuck_reports_total": stuck_total,
             "logic_hazard_unique_codes": len(logic_hazards),
             "logic_hazard_total_hits": sum(r["total_hits"] for r in logic_hazards),
+            "unwaived_logic_hazard_total_hits": unwaived_lh_hits,
             "missing_asset_unique_codes": len(missing_assets),
             "missing_asset_total_hits": sum(r["total_hits"] for r in missing_assets),
             "missing_asset_games_count": sum(1 for g in games if g.get("missing_assets")),
@@ -889,13 +1308,16 @@ def build_summary(
             "black_or_white_frame_games_count": len(bw_frame_games),
             "frame_warnings_total": len(frame_warnings),
         },
+        "bucket_summary": bucket_summary,
         "logic_hazards": logic_hazards,
         "missing_assets": missing_assets,
         "unsupported_signals": unsupported,
         "other_warnings": other_warnings,
         "frame_warnings": frame_warnings,
+        "baseline_diff": baseline_diff,
         "games": games,
     }
+    return summary
 
 
 def _md_escape(text: str, max_len: int = 120) -> str:
@@ -911,7 +1333,7 @@ def render_markdown_summary(summary: dict[str, Any]) -> str:
         "# WOLF Corpus Batch Regression Summary",
         "",
         f"- **Generated (UTC)**: `{summary['generated_at_utc']}`",
-        f"- **Corpus Dirs**: {', '.join(f'`{d}`' for d in summary['corpus_dirs'])}",
+        f"- **Corpus Dirs**: {', '.join(f'`{d}`' for d in summary['corpus_dirs']) or '*(manifest)*'}",
         f"- **Mode / Ticks**: `{summary['options']['mode']}` / `{summary['options']['ticks']}` ticks "
         f"(elapsed `{summary['elapsed_secs']}s`)",
         "",
@@ -932,11 +1354,32 @@ def render_markdown_summary(summary: dict[str, Any]) -> str:
         "",
     ]
 
-    if t["invariants_checked"]:
-        lines.insert(
-            13,
-            f"| Invariants passed | {t['invariants_ok_count']}/{t['games_total']} |",
+    extra_rows: list[str] = []
+    if t.get("invariants_checked"):
+        extra_rows.append(
+            f"| Boot invariants passed / violations | {t['invariants_ok_count']}/{t['games_total']} ({t.get('boot_invariant_violations_total', 0)} violations) |"
         )
+    if t.get("audit_ran"):
+        extra_rows.append(
+            f"| Static audit OK / failures | {t['audit_ok_count']}/{t['games_total']} ({t.get('audit_failures_total', 0)} failures) |"
+        )
+    if t.get("stress_ran"):
+        extra_rows.append(
+            f"| Stress OK / hard violations / flickers | {t['stress_ok_count']}/{t['games_total']} ({t.get('stress_hard_violations_total', 0)} hard, {t.get('stress_flickers_total', 0)} flickers) |"
+        )
+    if t.get("browser_canaries_ran", 0) > 0:
+        extra_rows.append(
+            f"| Browser canaries OK | {t['browser_canaries_ok_count']}/{t['browser_canaries_ran']} |"
+        )
+    if extra_rows:
+        for offset, row in enumerate(extra_rows):
+            lines.insert(13 + offset, row)
+
+    if summary.get("bucket_summary"):
+        lines.extend(render_bucket_summary_markdown(summary["bucket_summary"]))
+
+    if summary.get("baseline_diff"):
+        lines.extend(render_baseline_diff_markdown(summary["baseline_diff"]))
 
     lines.extend(["## Ranked `LogicHazard` Signals", ""])
     if summary["logic_hazards"]:
@@ -1027,8 +1470,8 @@ def render_markdown_summary(summary: dict[str, Any]) -> str:
         [
             "## Per-Game Results",
             "",
-            "| Game | VFS | Status | Ticks | Map | Stuck | LogicHazards | MissingAssets | Unsupported | OtherDiag | Frame |",
-            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+            "| Game | Bucket | VFS | Status | Ticks | Map | P95 (µs) | Stuck | LogicHazards | MissingAssets | Unsupported | OtherDiag | Frame |",
+            "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
         ]
     )
     for g in summary["games"]:
@@ -1044,9 +1487,17 @@ def render_markdown_summary(summary: dict[str, Any]) -> str:
         warn_kinds = sorted({w["warning_kind"] for w in (g.get("frame_warnings") or [])})
         frame_col = ", ".join(warn_kinds) if warn_kinds else "ok"
         map_col = "-" if g["active_map_id"] is None else str(g["active_map_id"])
+        pm = g.get("perf_metrics") or {}
+        tick_pm = pm.get("vm_tick_us") if isinstance(pm, dict) else {}
+        p95_col = (
+            str(tick_pm["p95_us"])
+            if isinstance(tick_pm, dict) and tick_pm.get("count", 0) > 0
+            else "-"
+        )
+        bucket_col = _md_escape(g.get("generation_bucket") or "Unknown", 18)
         lines.append(
-            f"| `{_md_escape(g['label'], 56)}` | `{_md_escape(g['vfs_hint'] or '-', 20)}` | "
-            f"{status} | {g['ticks_completed']}/{g['ticks_requested']} | {map_col} | "
+            f"| `{_md_escape(g['label'], 56)}` | `{bucket_col}` | `{_md_escape(g['vfs_hint'] or '-', 20)}` | "
+            f"{status} | {g['ticks_completed']}/{g['ticks_requested']} | {map_col} | {p95_col} | "
             f"{g['stuck_reports_count']} | {lh_hits} | {ma_hits} | {unsup_hits} | {other_hits} | {frame_col} |"
         )
     lines.append("")
@@ -1061,8 +1512,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--corpus-dir",
         action="append",
-        required=True,
-        help="Directory (or single .zip) containing WOLF games; repeatable.",
+        default=[],
+        help="Directory (or single .zip) containing WOLF games; repeatable. Overrides manifest root when combined with --manifest.",
+    )
+    parser.add_argument(
+        "--init-manifest",
+        default=None,
+        help="Scan --corpus-dir with `wolf-cli inspect-game --json` and write a `wolf-corpus-manifest/v1` JSON file, then exit.",
+    )
+    parser.add_argument(
+        "--manifest",
+        default=None,
+        help="Path to a `wolf-corpus-manifest/v1` JSON manifest selecting targets, buckets, overrides, and waivers.",
+    )
+    parser.add_argument(
+        "--tier",
+        choices=VALID_TIERS,
+        default="full",
+        help="Manifest tier filter: `canary` (canary or browser_canary) or `full` (default: full).",
+    )
+    parser.add_argument(
+        "--bucket",
+        choices=VALID_BUCKET_FILTERS,
+        default=None,
+        help="Filter manifest targets by generation bucket (`G1-Classic2x`..`G5-ProChaCha`, `Unknown`) or `HeavyMedia`.",
+    )
+    parser.add_argument(
+        "--anonymize-game-ids",
+        action="store_true",
+        help="Emit anonymized `g-<sha256[:12]>` game_ids during --init-manifest or ad-hoc --corpus-dir runs.",
     )
     parser.add_argument(
         "--recursive",
@@ -1077,7 +1555,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--filter",
         default=None,
-        help="Case-insensitive substring filter on game filename/directory name.",
+        help="Case-insensitive substring filter on game_id, relative path, or filename.",
     )
     parser.add_argument(
         "--limit",
@@ -1115,30 +1593,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Ticks per game for `wolf-cli boot-game` "
-            f"(default: {DEFAULT_TICKS}, or {DEFAULT_ENTER_GAMEPLAY_TICKS} when --enter-gameplay is set)."
+            "Explicit tick override for `wolf-cli boot-game`/`stress-game` (overrides manifest `ticks`; "
+            f"default: {DEFAULT_TICKS}, or {DEFAULT_ENTER_GAMEPLAY_TICKS} when --enter-gameplay is set)."
         ),
     )
     parser.add_argument(
         "--mode",
         choices=("compat", "strict"),
         default="compat",
-        help="Execution mode for `wolf-cli boot-game` (default: compat).",
+        help="Execution mode for `wolf-cli` (default: compat).",
+    )
+    parser.add_argument(
+        "--encoding",
+        default=None,
+        help="Optional explicit `--encoding` override (`auto|utf8|cp932|gbk|big5|cp1252`; overrides manifest `encoding_override`).",
     )
     parser.add_argument(
         "--enter-gameplay",
         action="store_true",
-        help="Forward --enter-gameplay to `wolf-cli boot-game`.",
+        help="Forward --enter-gameplay to `wolf-cli boot-game` and `stress-game`.",
     )
     parser.add_argument(
         "--input-script",
         default=None,
-        help="Optional scripted input sequence forwarded to `wolf-cli boot-game --input-script`.",
+        help="Optional scripted input sequence (overrides manifest `input_script`).",
     )
     parser.add_argument(
         "--check-invariants",
         action="store_true",
-        help="Forward --check-invariants to `wolf-cli boot-game`.",
+        help="Forward --check-invariants to `wolf-cli` stages.",
     )
     parser.add_argument(
         "--stuck-ticks",
@@ -1166,31 +1649,93 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-audit",
         action="store_true",
-        help="Also run `wolf-cli audit-game --json` per game to collect static parse failures.",
+        help="Stage 1: run `wolf-cli audit-game --json` per game to collect static parse failures.",
+    )
+    parser.add_argument(
+        "--run-stress",
+        action="store_true",
+        help="Stage 3: run `wolf-cli stress-game --json` per game to check 10 hard stress invariants + picture flickers.",
+    )
+    parser.add_argument(
+        "--run-browser-canaries",
+        action="store_true",
+        help="Stage 4 (Phase 2): run `scripts/browser_smoke.mjs` for manifest games marked `browser_canary: true` (requires --candidate).",
+    )
+    parser.add_argument(
+        "--candidate",
+        default=None,
+        help="Built `wolf-web` candidate directory required by --run-browser-canaries.",
+    )
+    parser.add_argument(
+        "--browser-jobs",
+        type=int,
+        default=1,
+        help="Concurrency for Phase-2 browser canary runs (default: 1 = serial GPU isolation).",
     )
     parser.add_argument(
         "--font",
         default=None,
-        help="Optional fallback TTF/TTC font path forwarded to `wolf-cli boot-game --font`.",
+        help="Optional fallback TTF/TTC font path forwarded to `wolf-cli --font`.",
     )
     parser.add_argument(
         "--dxa-key",
         action="append",
         default=[],
-        help="Optional custom DXA v8 key string forwarded to `wolf-cli`; repeatable.",
+        help="Optional custom DXA v8 key string forwarded to `wolf-cli` (merged with manifest `dxa_key`); repeatable.",
     )
     parser.add_argument(
         "--jobs",
         type=int,
         default=max(1, min(4, os.cpu_count() or 1)),
-        help="Number of concurrent `wolf-cli` worker processes (default: min(4, cpu_count)).",
+        help="Number of concurrent Phase-1 `wolf-cli` worker processes (default: min(4, cpu_count)).",
     )
     parser.add_argument(
         "--timeout-secs",
         type=int,
         default=120,
-        help="Per-game subprocess timeout in seconds (default: 120).",
+        help="Per-stage subprocess timeout in seconds (default: 120).",
     )
+    # Baseline & diff flags
+    parser.add_argument(
+        "--save-baseline",
+        default=None,
+        help="Write a privacy-allowlisted `wolf-corpus-baseline/v1` JSON snapshot to this path.",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        help="Diff current run against a saved `wolf-corpus-baseline/v1` JSON baseline.",
+    )
+    parser.add_argument(
+        "--perf-regression-pct",
+        type=float,
+        default=DEFAULT_PERF_REGRESSION_PCT,
+        help=f"Relative %% increase threshold for vm_tick_us.p95_us alerts (default: {DEFAULT_PERF_REGRESSION_PCT}).",
+    )
+    parser.add_argument(
+        "--perf-min-delta-us",
+        type=int,
+        default=DEFAULT_PERF_MIN_DELTA_US,
+        help=f"Minimum absolute delta (µs) for vm_tick_us.p95_us alerts (default: {DEFAULT_PERF_MIN_DELTA_US}).",
+    )
+    parser.add_argument(
+        "--mem-regression-pct",
+        type=float,
+        default=DEFAULT_MEM_REGRESSION_PCT,
+        help=f"Relative %% increase threshold for memory/VFS/video peak alerts (default: {DEFAULT_MEM_REGRESSION_PCT}).",
+    )
+    parser.add_argument(
+        "--mem-min-delta-bytes",
+        type=int,
+        default=DEFAULT_MEM_MIN_DELTA_BYTES,
+        help=f"Minimum absolute delta (bytes) for memory/VFS/video peak alerts (default: {DEFAULT_MEM_MIN_DELTA_BYTES}).",
+    )
+    parser.add_argument(
+        "--fail-on-perf-regression",
+        action="store_true",
+        help="Exit non-zero when dual-threshold `PERF_REGRESSION` alerts trigger during --baseline diff.",
+    )
+    # Absolute CI gates
     parser.add_argument(
         "--min-boot-rate",
         type=float,
@@ -1201,7 +1746,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-logic-hazards",
         type=int,
         default=None,
-        help="Optional CI gate: exit non-zero if logic_hazard_total_hits > MAX_LOGIC_HAZARDS.",
+        help="Optional CI gate: exit non-zero if unwaived logic_hazard hits > MAX_LOGIC_HAZARDS.",
     )
     parser.add_argument(
         "--max-missing-assets",
@@ -1220,25 +1765,150 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional CI gate: exit non-zero if unique games with black/white frame warnings > MAX_FRAME_WARNINGS.",
     )
+    parser.add_argument(
+        "--max-invariant-violations",
+        type=int,
+        default=None,
+        help="Optional CI gate: exit non-zero if unwaived boot invariant violations > MAX_INVARIANT_VIOLATIONS.",
+    )
+    parser.add_argument(
+        "--max-stress-violations",
+        type=int,
+        default=None,
+        help="Optional CI gate: exit non-zero if unwaived stress hard invariant violations > MAX_STRESS_VIOLATIONS.",
+    )
+    parser.add_argument(
+        "--max-stress-flickers",
+        type=int,
+        default=None,
+        help="Optional CI gate: exit non-zero if total stress picture_flickers > MAX_STRESS_FLICKERS.",
+    )
+    parser.add_argument(
+        "--max-stuck-games",
+        type=int,
+        default=None,
+        help="Optional CI gate: exit non-zero if stuck_games_count > MAX_STUCK_GAMES.",
+    )
+    parser.add_argument(
+        "--max-audit-failures",
+        type=int,
+        default=None,
+        help="Optional CI gate: exit non-zero if total audit_failures > MAX_AUDIT_FAILURES.",
+    )
+    parser.add_argument(
+        "--max-timeouts",
+        type=int,
+        default=None,
+        help="Optional CI gate: exit non-zero if timeout_count > MAX_TIMEOUTS.",
+    )
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
-    args.ticks = resolve_effective_ticks(args.ticks, bool(args.enter_gameplay))
-
-    corpus_dirs = [Path(d) for d in args.corpus_dir]
-    wolf_cli = resolve_wolf_cli(args.wolf_cli, args.build)
-    games = discover_games(
+def _build_adhoc_manifest_games(
+    corpus_dirs: list[Path],
+    args: argparse.Namespace,
+) -> list[ManifestGame]:
+    paths = discover_games(
         corpus_dirs,
         recursive=args.recursive,
         dedupe_by_name=args.dedupe_by_name,
         name_filter=args.filter,
     )
     if args.limit is not None:
-        games = games[: max(0, args.limit)]
-    if not games:
+        paths = paths[: max(0, args.limit)]
+
+    roots_resolved = [p.resolve() for p in corpus_dirs]
+    used_ids: set[str] = set()
+    games: list[ManifestGame] = []
+    for p in paths:
+        rp = p.resolve()
+        rel = p.name
+        for r in roots_resolved:
+            if rp == r:
+                rel = p.name
+                break
+            try:
+                rel = rp.relative_to(r).as_posix()
+                break
+            except ValueError:
+                continue
+        gid = compute_game_id(rel, used_ids, anonymize=bool(args.anonymize_game_ids))
+        games.append(ManifestGame(game_id=gid, rel_path=rel, resolved_path=p))
+    return games
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    corpus_dirs = [Path(d) for d in (args.corpus_dir or [])]
+
+    # Mode 1: `--init-manifest`
+    if args.init_manifest:
+        if not corpus_dirs:
+            print("error: --init-manifest requires --corpus-dir", file=sys.stderr)
+            return 2
+        if len(corpus_dirs) > 1:
+            print(
+                "error: --init-manifest accepts a single --corpus-dir root so manifest paths remain relative",
+                file=sys.stderr,
+            )
+            return 2
+        wolf_cli = resolve_wolf_cli(args.wolf_cli, args.build)
+        out_manifest = Path(args.init_manifest)
+        manifest = init_manifest(
+            wolf_cli,
+            corpus_dirs[0],
+            out_manifest,
+            recursive=args.recursive,
+            dxa_keys=list(args.dxa_key or []),
+            anonymize=bool(args.anonymize_game_ids),
+            jobs=max(1, args.jobs),
+            timeout_secs=args.timeout_secs,
+            dedupe_by_name=args.dedupe_by_name,
+            name_filter=args.filter,
+            limit=args.limit,
+        )
+        print(
+            f"corpus-manifest: initialized {len(manifest['games'])} games -> {out_manifest}"
+        )
+        return 0
+
+    if not args.manifest and not corpus_dirs:
+        print("error: provide at least one of --manifest or --corpus-dir", file=sys.stderr)
+        return 2
+
+    if args.run_browser_canaries:
+        if not args.candidate:
+            print("error: --run-browser-canaries requires --candidate <dir>", file=sys.stderr)
+            return 2
+        if not Path(args.candidate).is_dir():
+            print(f"error: --candidate directory not found: {args.candidate}", file=sys.stderr)
+            return 2
+
+    wolf_cli = resolve_wolf_cli(args.wolf_cli, args.build)
+
+    manifest_games: list[ManifestGame]
+    if args.manifest:
+        corpus_override = corpus_dirs[0] if corpus_dirs else None
+        try:
+            _meta, manifest_games = load_and_filter_manifest(
+                Path(args.manifest),
+                corpus_dir_override=corpus_override,
+                tier=args.tier,
+                bucket=args.bucket,
+                name_filter=args.filter,
+                limit=args.limit,
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"error: failed to load manifest {args.manifest}: {exc}", file=sys.stderr)
+            return 2
+        if not corpus_dirs:
+            corpus_dirs = [_meta["base_root"]]
+    else:
+        manifest_games = _build_adhoc_manifest_games(corpus_dirs, args)
+
+    if not manifest_games:
         print("error: no WOLF games (.zip or game directories) discovered", file=sys.stderr)
         return 2
 
@@ -1254,19 +1924,102 @@ def main(argv: list[str] | None = None) -> int:
     md_out.parent.mkdir(parents=True, exist_ok=True)
 
     started = time.monotonic()
+
+    # Phase 1: Native `wolf-cli` stages (audit + boot + optional stress) concurrently across `--jobs`.
     results: list[dict[str, Any]] = []
+    meta_by_id = {mg.game_id: mg for mg in manifest_games}
     workers = max(1, args.jobs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
-            pool.submit(run_single_game, wolf_cli, game_path, idx, args, frames_dir)
-            for idx, game_path in enumerate(games)
+            pool.submit(
+                run_single_game,
+                wolf_cli,
+                mg.resolved_path,
+                idx,
+                args,
+                frames_dir,
+                game_meta=mg,
+            )
+            for idx, mg in enumerate(manifest_games)
         ]
         for fut in futures:
             results.append(fut.result())
 
-    results.sort(key=lambda r: r["label"].lower())
+    # Phase 2: Isolated browser canaries (`browser_canary: true`) after Phase 1 completes.
+    if args.run_browser_canaries:
+        cand_dir = Path(args.candidate)
+        browser_reports_dir = out_dir / "browser-reports"
+        canary_pairs: list[tuple[dict[str, Any], ManifestGame]] = [
+            (res, meta_by_id[res["game_id"]])
+            for res in results
+            if res["game_id"] in meta_by_id and meta_by_id[res["game_id"]].browser_canary
+        ]
+        browser_workers = max(1, int(args.browser_jobs))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=browser_workers) as bpool:
+            bfutures = []
+            for res, mg in canary_pairs:
+                ovr = resolve_game_overrides(args, mg)
+                bfutures.append(
+                    bpool.submit(
+                        run_browser_canary,
+                        res,
+                        mg.resolved_path,
+                        cand_dir,
+                        args,
+                        browser_reports_dir,
+                        input_script=ovr["input_script"],
+                        encoding=ovr["encoding"],
+                    )
+                )
+            for bfut in bfutures:
+                bfut.result()
+
+    results.sort(key=lambda r: (str(r.get("game_id") or "").lower(), r["label"].lower()))
     elapsed_total = time.monotonic() - started
-    summary = build_summary(results, args, corpus_dirs, elapsed_total)
+
+    # Build strictly allowlisted baseline snapshot for `--save-baseline` and/or `--baseline` diff.
+    summary_pre = build_summary(results, args, corpus_dirs, elapsed_total)
+    current_baseline = build_sanitized_baseline(
+        results,
+        summary_pre["options"],
+        generated_at_utc=summary_pre["generated_at_utc"],
+    )
+
+    if args.save_baseline:
+        save_path = Path(args.save_baseline)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        save_path.write_text(
+            json.dumps(current_baseline, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    baseline_diff: dict[str, Any] | None = None
+    if args.baseline:
+        try:
+            saved_baseline = load_baseline(Path(args.baseline))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"error: failed to load baseline {args.baseline}: {exc}", file=sys.stderr)
+            return 2
+        waivers_by_game = {
+            mg.game_id: mg.waivers.to_dict() for mg in manifest_games
+        }
+        baseline_diff = diff_against_baseline(
+            current_baseline,
+            saved_baseline,
+            waivers_by_game=waivers_by_game,
+            perf_regression_pct=args.perf_regression_pct,
+            perf_min_delta_us=args.perf_min_delta_us,
+            mem_regression_pct=args.mem_regression_pct,
+            mem_min_delta_bytes=args.mem_min_delta_bytes,
+        )
+
+    summary = build_summary(
+        results,
+        args,
+        corpus_dirs,
+        elapsed_total,
+        baseline_diff=baseline_diff,
+    )
     md_text = render_markdown_summary(summary)
 
     json_out.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -1285,6 +2038,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"  JSON: {json_out}")
     print(f"  MD:   {md_out}")
+    if args.save_baseline:
+        print(f"  BASE: {args.save_baseline}")
 
     failed_gate = False
     if args.min_boot_rate is not None and totals["boot_pass_rate_pct"] < args.min_boot_rate:
@@ -1295,10 +2050,10 @@ def main(argv: list[str] | None = None) -> int:
         failed_gate = True
     if (
         args.max_logic_hazards is not None
-        and totals["logic_hazard_total_hits"] > args.max_logic_hazards
+        and totals["unwaived_logic_hazard_total_hits"] > args.max_logic_hazards
     ):
         print(
-            f"gate failed: logic_hazard_total_hits {totals['logic_hazard_total_hits']} > {args.max_logic_hazards}",
+            f"gate failed: unwaived logic_hazard hits {totals['unwaived_logic_hazard_total_hits']} > {args.max_logic_hazards}",
             file=sys.stderr,
         )
         failed_gate = True
@@ -1319,6 +2074,79 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         failed_gate = True
+    if (
+        args.max_invariant_violations is not None
+        and totals["unwaived_boot_invariant_violations_total"] > args.max_invariant_violations
+    ):
+        print(
+            f"gate failed: unwaived boot invariant violations {totals['unwaived_boot_invariant_violations_total']} > {args.max_invariant_violations}",
+            file=sys.stderr,
+        )
+        failed_gate = True
+    if (
+        args.max_stress_violations is not None
+        and totals["unwaived_stress_hard_violations_total"] > args.max_stress_violations
+    ):
+        print(
+            f"gate failed: unwaived stress hard invariant violations {totals['unwaived_stress_hard_violations_total']} > {args.max_stress_violations}",
+            file=sys.stderr,
+        )
+        failed_gate = True
+    if (
+        args.max_stress_flickers is not None
+        and totals["stress_flickers_total"] > args.max_stress_flickers
+    ):
+        print(
+            f"gate failed: stress_flickers_total {totals['stress_flickers_total']} > {args.max_stress_flickers}",
+            file=sys.stderr,
+        )
+        failed_gate = True
+    if args.max_stuck_games is not None and totals["stuck_games_count"] > args.max_stuck_games:
+        print(
+            f"gate failed: stuck_games_count {totals['stuck_games_count']} > {args.max_stuck_games}",
+            file=sys.stderr,
+        )
+        failed_gate = True
+    if (
+        args.max_audit_failures is not None
+        and totals["audit_failures_total"] > args.max_audit_failures
+    ):
+        print(
+            f"gate failed: audit_failures_total {totals['audit_failures_total']} > {args.max_audit_failures}",
+            file=sys.stderr,
+        )
+        failed_gate = True
+    if args.max_timeouts is not None and totals["timeout_count"] > args.max_timeouts:
+        print(
+            f"gate failed: timeout_count {totals['timeout_count']} > {args.max_timeouts}",
+            file=sys.stderr,
+        )
+        failed_gate = True
+    if totals["expected_map_mismatch_count"] > 0:
+        print(
+            f"gate failed: expected_map_mismatch_count == {totals['expected_map_mismatch_count']}",
+            file=sys.stderr,
+        )
+        failed_gate = True
+
+    if baseline_diff is not None:
+        if baseline_diff["has_compat_regressions"]:
+            print(
+                f"baseline compat gate failed: {len(baseline_diff['compat_regressions'])} hard regression(s)",
+                file=sys.stderr,
+            )
+            for reg in baseline_diff["compat_regressions"]:
+                print(f"  COMPAT_REGRESSION [{reg['game_id']}] {reg['detail']}", file=sys.stderr)
+            failed_gate = True
+        if baseline_diff["has_perf_regressions"]:
+            for alert in baseline_diff["perf_regressions"]:
+                print(f"  PERF_REGRESSION [{alert['game_id']}] {alert['detail']}", file=sys.stderr)
+            if args.fail_on_perf_regression:
+                print(
+                    f"baseline perf gate failed: {len(baseline_diff['perf_regressions'])} PERF_REGRESSION alert(s)",
+                    file=sys.stderr,
+                )
+                failed_gate = True
 
     return 1 if failed_gate else 0
 

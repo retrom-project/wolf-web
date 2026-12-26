@@ -11,10 +11,14 @@ import stat
 import struct
 import sys
 import tempfile
+import unicodedata
 import unittest
+from unittest import mock
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import corpus_baseline as cb
+import corpus_manifest as cm
 import corpus_regression as cr
 
 
@@ -516,6 +520,840 @@ class CorpusRegressionTests(unittest.TestCase):
         self.assertNotIn("UNSUPPORTED_TRANSITION_KIND", cr.LOGIC_HAZARD_CODES)
         self.assertNotIn("UNSUPPORTED_TRANSITION_KIND", cr.ASSET_MISSING_CODES)
         self.assertTrue(cr.ASSET_MISSING_CODES.isdisjoint(cr.LOGIC_HAZARD_CODES))
+
+    def test_is_game_directory_ascii_case_insensitive_all_eight_markers_and_stop_descent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker_layouts = [
+                ("m1_data_wolf", [("dAtA.WoLf", b"x")]),
+                ("m2_data_basicdata_wolf", [("DATA/BASICDATA.WOLF", b"x")]),
+                ("m3_data_split_wolf", [("data/MapData.WOLF", b"x")]),
+                ("m4_data_basicdata_gamedat", [("dAtA/bAsIcDaTa/GaMe.DaT", b"x")]),
+                ("m5_basicdata_gamedat", [("basicdata/game.dat", b"x")]),
+                ("m6_root_gamedat", [("GAME.DAT", b"x")]),
+                ("m7_game_exe", [("game.EXE", b"x")]),
+                ("m8_gamepro_exe", [("GamePro.exe", b"x")]),
+            ]
+            for name, files in marker_layouts:
+                gdir = root / name
+                for rel, data in files:
+                    p = gdir / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(data)
+                # Nested zip inside a matched game directory MUST NOT be returned (stop descent).
+                (gdir / "nested_backup.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+                self.assertTrue(cm.is_game_directory(gdir), f"expected game dir for {name}")
+
+            empty_dir = root / "not_a_game"
+            (empty_dir / "Data").mkdir(parents=True)
+            (empty_dir / "Data" / "readme.txt").write_text("hi", encoding="utf-8")
+            self.assertFalse(cm.is_game_directory(empty_dir))
+
+            discovered = cm.discover_targets(root, recursive=True)
+            self.assertEqual(
+                sorted(p.name for p in discovered),
+                sorted(name for name, _ in marker_layouts),
+            )
+
+    def test_compute_game_id_cjk_collision_proof_nfc_and_anonymize(self) -> None:
+        jp_titles = [
+            f"放浪者セレナ第{i}章.zip" for i in range(40)
+        ] + [
+            "魔界国フレルハデス～魔界の女を嫁にする!～.zip",
+            "＃ないん・えいと.zip",
+            "いぬこちゃんは見習い魔女.zip",
+            "LiEat 1 繁體中文版 v1.06.zip",
+            "dir_a/SameName.zip",
+            "dir_b/SameName.zip",
+        ]
+        used: set[str] = set()
+        ids = [cm.compute_game_id(t, used, anonymize=False) for t in jp_titles]
+        self.assertEqual(len(ids), len(set(ids)), "all game_ids must be 100% distinct")
+        for gid in ids:
+            self.assertTrue(gid.isascii(), f"non-ASCII game_id: {gid}")
+            self.assertRegex(gid, r"^[A-Za-z0-9._-]+$")
+        # Duplicate ASCII stems across subdirs keep first clean slug and suffix second with -{hash8}.
+        self.assertEqual(ids[-2], "SameName")
+        self.assertRegex(ids[-1], r"^SameName-[0-9a-f]{8}$")
+
+        # Unicode NFC vs NFD paths must hash identically.
+        nfc = unicodedata.normalize("NFC", "ゲーム/ガ.zip")
+        nfd = unicodedata.normalize("NFD", "ゲーム/ガ.zip")
+        self.assertNotEqual(nfc, nfd)
+        self.assertEqual(cm.compute_game_id(nfc, set()), cm.compute_game_id(nfd, set()))
+
+        # Anonymize mode emits `g-{sha256[:12]}`.
+        anon_used: set[str] = set()
+        anon_ids = [cm.compute_game_id(t, anon_used, anonymize=True) for t in jp_titles[:5]]
+        self.assertEqual(len(anon_ids), len(set(anon_ids)))
+        for aid in anon_ids:
+            self.assertRegex(aid, r"^g-[0-9a-f]{12}$")
+
+    def test_init_manifest_filter_precedence_expected_map_and_waivers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            (corpus / "Alpha.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            sub = corpus / "nested"
+            sub.mkdir()
+            (sub / "放浪者セレナ.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+            argv_log = root / "invocations.jsonl"
+            fake_cli = root / "fake_wolf_cli.py"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                f"with open({str(argv_log)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(args) + '\\n')\n"
+                "subcmd = args[0]\n"
+                "target = pathlib.Path(args[1]).name\n"
+                "if subcmd == 'inspect-game':\n"
+                "    is_serena = 'セレナ' in target\n"
+                "    print(json.dumps({\n"
+                "        'label': target,\n"
+                "        'effective_encoding': 'Utf8' if is_serena else 'Cp932',\n"
+                "        'fingerprint': {\n"
+                "            'generation_bucket': 'G4-WolfCrypt35' if is_serena else 'G1-Classic2x',\n"
+                "            'has_heavy_media': is_serena,\n"
+                "            'media_summary': {'has_midi': False, 'ogv_count': 1 if is_serena else 0, 'max_ogv_bytes': 3_000_000 if is_serena else 0, 'wolfx_font_count': 0, 'prebundled_native_sav_count': 0}\n"
+                "        }\n"
+                "    }))\n"
+                "elif subcmd == 'audit-game':\n"
+                "    print(json.dumps({'failures': []}))\n"
+                "elif subcmd == 'boot-game':\n"
+                "    ticks = int(args[args.index('--ticks') + 1])\n"
+                "    print(json.dumps({\n"
+                "        'label': target, 'vfs_hint': 'V3_50', 'boot_ok': True,\n"
+                "        'ticks_requested': ticks, 'ticks_completed': ticks,\n"
+                "        'active_map_id': 7 if 'Alpha' in target else 3,\n"
+                "        'dumped_frame': None,\n"
+                "        'diagnostic_counts': {'[DB_250_OOB_READ] waived hazard': 2},\n"
+                "        'invariants': {'raw_control_code_leaks': [{'tick': 1, 'detail': 'waived'}]},\n"
+                "        'perf_metrics': {'vfs_mount_ms': 1.0, 'font_load_ms': 0.5, 'db_parse_ms': 0.8, 'vm_tick_us': {'count': ticks, 'mean_us': 80.0, 'p50_us': 70, 'p95_us': 100, 'p99_us': 120, 'max_us': 150}, 'frame_dump_render_ms': 0.0, 'resource_peaks': {'vfs_decoded_bytes': 4096, 'max_active_fibers': 2, 'max_picture_entries': 4, 'max_quad_count': 16, 'peak_rss_bytes': 16777216}}\n"
+                "    }))\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            manifest_path = root / "manifest.json"
+            rc_init = cr.main(
+                [
+                    "--init-manifest",
+                    str(manifest_path),
+                    "--corpus-dir",
+                    str(corpus),
+                    "--recursive",
+                    "--wolf-cli",
+                    str(fake_cli),
+                ]
+            )
+            self.assertEqual(rc_init, 0)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], cm.MANIFEST_SCHEMA_VERSION)
+            self.assertEqual(len(manifest["games"]), 2)
+            for rec in manifest["games"]:
+                self.assertFalse(rec["path"].startswith("/"))
+                self.assertNotIn("..", rec["path"])
+
+            # Enrich manifest with canary, overrides, expected_map_id, and waivers.
+            for rec in manifest["games"]:
+                if rec["path"] == "Alpha.zip":
+                    rec["canary"] = True
+                    rec["dxa_key"] = ["key_m1", "key_m2"]
+                    rec["encoding_override"] = "gbk"
+                    rec["input_script"] = "10:confirm:2"
+                    rec["ticks"] = 450
+                    rec["expected_map_id"] = 7
+                    rec["waivers"] = {
+                        "allowed_logic_hazards": ["DB_250_OOB_READ"],
+                        "allowed_invariants": ["raw_control_code_leaks"],
+                        "notes": "known upstream quirk",
+                    }
+                else:
+                    rec["browser_canary"] = True
+                    rec["dxa_key"] = "single_key"
+                    rec["expected_map_id"] = 3
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+            # Bucket filter checks
+            _, heavy = cm.load_and_filter_manifest(
+                manifest_path, corpus_dir_override=corpus, bucket="HeavyMedia"
+            )
+            self.assertEqual(len(heavy), 1)
+            self.assertEqual(heavy[0].generation_bucket, "G4-WolfCrypt35")
+
+            # Validation rejects absolute paths, `..`, duplicate IDs, and bad schema.
+            bad_path = root / "bad_manifest.json"
+            bad_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": cm.MANIFEST_SCHEMA_VERSION,
+                        "games": [{"game_id": "x", "path": "/etc/passwd"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                cm.load_and_filter_manifest(bad_path)
+            bad_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": cm.MANIFEST_SCHEMA_VERSION,
+                        "games": [{"game_id": "x", "path": "../escape.zip"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                cm.load_and_filter_manifest(bad_path)
+
+            # Run canary Alpha.zip via manifest (no explicit --ticks -> uses manifest ticks=450;
+            # merges CLI --dxa-key + manifest dxa_key; propagates encoding_override=gbk & input_script;
+            # waivers exempt gates while raw totals still record 2 logic hazards & 1 invariant violation!).
+            argv_log.unlink(missing_ok=True)
+            out_dir = root / "out_manifest"
+            rc_run = cr.main(
+                [
+                    "--manifest",
+                    str(manifest_path),
+                    "--corpus-dir",
+                    str(corpus),
+                    "--filter",
+                    "Alpha",
+                    "--wolf-cli",
+                    str(fake_cli),
+                    "--output-dir",
+                    str(out_dir),
+                    "--no-dump-frames",
+                    "--check-invariants",
+                    "--run-audit",
+                    "--dxa-key",
+                    "key_cli",
+                    "--max-logic-hazards",
+                    "0",
+                    "--max-invariant-violations",
+                    "0",
+                ]
+            )
+            self.assertEqual(rc_run, 0)
+            calls = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines()]
+            audit_call = next(c for c in calls if c[0] == "audit-game")
+            boot_call = next(c for c in calls if c[0] == "boot-game")
+            self.assertEqual(audit_call[audit_call.index("--encoding") + 1], "gbk")
+            self.assertEqual(boot_call[boot_call.index("--encoding") + 1], "gbk")
+            self.assertEqual(boot_call[boot_call.index("--ticks") + 1], "450")
+            self.assertEqual(boot_call[boot_call.index("--input-script") + 1], "10:confirm:2")
+            dxa_vals = [boot_call[i + 1] for i, tok in enumerate(boot_call) if tok == "--dxa-key"]
+            self.assertEqual(dxa_vals, ["key_cli", "key_m1", "key_m2"])
+
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["totals"]["logic_hazard_total_hits"], 2)
+            self.assertEqual(summary["totals"]["unwaived_logic_hazard_total_hits"], 0)
+            self.assertEqual(summary["totals"]["boot_invariant_violations_total"], 1)
+            self.assertEqual(summary["totals"]["unwaived_boot_invariant_violations_total"], 0)
+
+            # Explicit CLI --ticks overrides manifest ticks (CLI > manifest > default).
+            argv_log.unlink(missing_ok=True)
+            rc_ovr = cr.main(
+                [
+                    "--manifest",
+                    str(manifest_path),
+                    "--corpus-dir",
+                    str(corpus),
+                    "--filter",
+                    "Alpha",
+                    "--ticks",
+                    "99",
+                    "--encoding",
+                    "utf8",
+                    "--wolf-cli",
+                    str(fake_cli),
+                    "--output-dir",
+                    str(out_dir),
+                    "--no-dump-frames",
+                ]
+            )
+            self.assertEqual(rc_ovr, 0)
+            calls2 = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(calls2[0][calls2[0].index("--ticks") + 1], "99")
+            self.assertEqual(calls2[0][calls2[0].index("--encoding") + 1], "utf8")
+
+            # expected_map_id mismatch fails run!
+            manifest["games"][0]["expected_map_id"] = 999
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            rc_mismatch = cr.main(
+                [
+                    "--manifest",
+                    str(manifest_path),
+                    "--corpus-dir",
+                    str(corpus),
+                    "--filter",
+                    "Alpha",
+                    "--wolf-cli",
+                    str(fake_cli),
+                    "--output-dir",
+                    str(out_dir),
+                    "--no-dump-frames",
+                ]
+            )
+            self.assertEqual(rc_mismatch, 1)
+
+    def test_run_stress_all_six_absolute_gates_and_phase2_browser_canaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            (corpus / "CanaryGame.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            (corpus / "NativeOnly.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+            phase_log = root / "phases.log"
+            fake_cli = root / "fake_stress_cli.py"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "sub = args[0]\n"
+                "name = pathlib.Path(args[1]).name\n"
+                f"with open({str(phase_log)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(f'phase1:{sub}:{name}\\n')\n"
+                "if sub == 'audit-game':\n"
+                "    print(json.dumps({'failures': ['parse err 1']}))\n"
+                "    sys.exit(1)\n"
+                "elif sub == 'boot-game':\n"
+                "    print(json.dumps({\n"
+                "        'label': name, 'boot_ok': True, 'ticks_requested': 60, 'ticks_completed': 60,\n"
+                "        'active_map_id': 1, 'dumped_frame': None,\n"
+                "        'stuck_reports': [{'severity': 'stuck', 'render': {'black_screen': False}, 'recent_events': []}],\n"
+                "        'invariants': {'camera_bounds_violations': [{'tick': 5, 'detail': 'oob'}]},\n"
+                "        'perf_metrics': {'vfs_mount_ms': 1.0, 'font_load_ms': 0.2, 'db_parse_ms': 0.3, 'vm_tick_us': {'count': 60, 'mean_us': 50.0, 'p50_us': 45, 'p95_us': 80, 'p99_us': 90, 'max_us': 100}, 'frame_dump_render_ms': 0.0, 'resource_peaks': {'vfs_decoded_bytes': 8192, 'max_active_fibers': 1, 'max_picture_entries': 2, 'max_quad_count': 4, 'peak_rss_bytes': 20000000}}\n"
+                "    }))\n"
+                "elif sub == 'stress-game':\n"
+                "    # Exit non-zero even while outputting valid JSON to verify check=False parsing.\n"
+                "    print(json.dumps({\n"
+                "        'label': name, 'boot_ok': True, 'ticks_requested': 60, 'ticks_completed': 60,\n"
+                "        'error': None,\n"
+                "        'stress': {\n"
+                "            'cutscene_input_leaks': [{'tick': 2, 'detail': 'leak'}],\n"
+                "            'depth_order_violations': [],\n"
+                "            'solid_collision_violations': [{'tick': 4, 'detail': 'clip'}],\n"
+                "            'unmasked_map_flashes': [],\n"
+                "            'missing_asset_violations': [],\n"
+                "            'raw_control_code_leaks': [],\n"
+                "            'black_gameplay_frames': [],\n"
+                "            'no_file_text_leaks': [],\n"
+                "            'missing_inline_icons': [],\n"
+                "            'overlapping_text_collisions': [],\n"
+                "            'picture_flickers': [{'tick': 6, 'detail': 'flicker1'}, {'tick': 7, 'detail': 'flicker2'}]\n"
+                "        },\n"
+                "        'perf_metrics': {'vfs_mount_ms': 1.0, 'font_load_ms': 0.2, 'db_parse_ms': 0.3, 'vm_tick_us': {'count': 60, 'mean_us': 55.0, 'p50_us': 50, 'p95_us': 85, 'p99_us': 95, 'max_us': 110}, 'frame_dump_render_ms': 0.0, 'resource_peaks': {'vfs_decoded_bytes': 8192, 'max_active_fibers': 1, 'max_picture_entries': 2, 'max_quad_count': 4, 'peak_rss_bytes': 20000000}}\n"
+                "    }))\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": cm.MANIFEST_SCHEMA_VERSION,
+                        "games": [
+                            {
+                                "game_id": "CanaryGame",
+                                "path": "CanaryGame.zip",
+                                "generation_bucket": "G4-WolfCrypt35",
+                                "canary": True,
+                                "browser_canary": True,
+                                "encoding_override": "utf8",
+                                "input_script": "5:confirm:2",
+                            },
+                            {
+                                "game_id": "NativeOnly",
+                                "path": "NativeOnly.zip",
+                                "generation_bucket": "G1-Classic2x",
+                                "canary": True,
+                                "browser_canary": False,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # `--run-browser-canaries` without `--candidate` must exit 2.
+            self.assertEqual(
+                cr.main(
+                    [
+                        "--manifest",
+                        str(manifest_path),
+                        "--corpus-dir",
+                        str(corpus),
+                        "--wolf-cli",
+                        str(fake_cli),
+                        "--run-browser-canaries",
+                    ]
+                ),
+                2,
+            )
+
+            cand_dir = root / "candidate"
+            cand_dir.mkdir()
+            out_dir = root / "out"
+
+            browser_calls: list[list[str]] = []
+
+            def fake_run_browser(entry, game_path, candidate_dir, args, reports_dir, **kwargs):
+                with open(phase_log, "a", encoding="utf-8") as fh:
+                    fh.write(f"phase2:browser:{game_path.name}\n")
+                browser_calls.append([game_path.name, str(kwargs.get("input_script")), str(kwargs.get("encoding"))])
+                entry["browser_metrics"] = cr.parse_browser_smoke_report(
+                    {
+                        "schemaVersion": "wolf-browser-smoke-report/v1",
+                        "coldStartToFirstFrameMs": 312.5,
+                        "loadProgress": {"totalBytes": 4096, "cacheHits": 1, "cacheMisses": 2},
+                        "diagReport": {
+                            "renderer": {
+                                "backend": "WebGL2",
+                                "deviceRecoveryCount": 0,
+                                "textureCache": {"usedBytes": 65536, "evictionCount": 0},
+                                "textureAtlas": {"activePages": 1, "utilization": 0.42},
+                            },
+                            "performance": {"fps": 60.0, "avgFrameMs": 4.2, "p95FrameMs": 6.1},
+                            "audio": {"underrunCount": 0},
+                            "video": {"activeStreams": 0, "residentBytes": 0, "peakResidentBytes": 2097152},
+                            "compat": {"cosmetic": 0, "assetMissing": 0, "logicHazard": 0},
+                        },
+                    },
+                    process_ok=True,
+                )
+                entry["browser_elapsed_secs"] = 0.5
+
+            with mock.patch.object(cr, "run_browser_canary", side_effect=fake_run_browser):
+                base_argv = [
+                    "--manifest",
+                    str(manifest_path),
+                    "--corpus-dir",
+                    str(corpus),
+                    "--wolf-cli",
+                    str(fake_cli),
+                    "--output-dir",
+                    str(out_dir),
+                    "--no-dump-frames",
+                    "--ticks",
+                    "60",
+                    "--check-invariants",
+                    "--run-audit",
+                    "--run-stress",
+                    "--run-browser-canaries",
+                    "--candidate",
+                    str(cand_dir),
+                    "--jobs",
+                    "2",
+                ]
+                self.assertEqual(cr.main(base_argv), 0)
+
+                # Verify Phase 2 ran ONLY for browser_canary=True and STRICTLY AFTER all Phase 1 stages!
+                events = phase_log.read_text(encoding="utf-8").splitlines()
+                p2_indices = [i for i, e in enumerate(events) if e.startswith("phase2:")]
+                p1_indices = [i for i, e in enumerate(events) if e.startswith("phase1:")]
+                self.assertEqual(len(p2_indices), 1)
+                self.assertGreater(min(p2_indices), max(p1_indices))
+                self.assertEqual(browser_calls, [["CanaryGame.zip", "5:confirm:2", "utf8"]])
+
+                summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+                t = summary["totals"]
+                self.assertEqual(t["boot_invariant_violations_total"], 2)
+                self.assertEqual(t["stress_hard_violations_total"], 4)  # 2 per game * 2 games
+                self.assertEqual(t["stress_flickers_total"], 4)  # 2 per game * 2 games
+                self.assertEqual(t["stuck_games_count"], 2)
+                self.assertEqual(t["audit_failures_total"], 2)
+                self.assertEqual(t["browser_canaries_ran"], 1)
+                self.assertEqual(t["browser_canaries_ok_count"], 1)
+
+                # Verify all 6 absolute CI gates trigger exit 1 when exceeded and pass at exact limit.
+                for flag, failing_val, passing_val in [
+                    ("--max-invariant-violations", "1", "2"),
+                    ("--max-stress-violations", "3", "4"),
+                    ("--max-stress-flickers", "3", "4"),
+                    ("--max-stuck-games", "1", "2"),
+                    ("--max-audit-failures", "1", "2"),
+                ]:
+                    self.assertEqual(cr.main([*base_argv, flag, failing_val]), 1, f"{flag} should fail")
+                    self.assertEqual(cr.main([*base_argv, flag, passing_val]), 0, f"{flag} should pass")
+
+            # Verify --max-timeouts gate triggers exit 1 when subprocess times out.
+            slow_cli = root / "slow_cli.py"
+            slow_cli.write_text(
+                f"#!{sys.executable}\nimport time\ntime.sleep(5)\n",
+                encoding="utf-8",
+            )
+            slow_cli.chmod(slow_cli.stat().st_mode | stat.S_IXUSR)
+            rc_to = cr.main(
+                [
+                    "--corpus-dir",
+                    str(corpus),
+                    "--filter",
+                    "CanaryGame",
+                    "--wolf-cli",
+                    str(slow_cli),
+                    "--output-dir",
+                    str(out_dir),
+                    "--no-dump-frames",
+                    "--timeout-secs",
+                    "1",
+                    "--max-timeouts",
+                    "0",
+                ]
+            )
+            self.assertEqual(rc_to, 1)
+
+    def test_save_baseline_strict_privacy_allowlist_drops_all_sensitive_fields(self) -> None:
+        games = [
+            {
+                "game_id": "g-abcdef123456",
+                "label": "/home/secret_user/games/SecretTitle.zip",
+                "path": "/home/secret_user/games/SecretTitle.zip",
+                "generation_bucket": "G4-WolfCrypt35",
+                "has_heavy_media": True,
+                "inferred_encoding": "Utf8",
+                "media_summary": {
+                    "has_midi": True,
+                    "ogv_count": 2,
+                    "max_ogv_bytes": 5_000_000,
+                    "wolfx_font_count": 1,
+                    "prebundled_native_sav_count": 0,
+                    "extra_secret_field": "SECRET_MEDIA_LEAK",
+                },
+                "boot_ok": True,
+                "completed_cleanly": True,
+                "audit_ok": False,
+                "audit_failures": ["SECRET_AUDIT_STACK_TRACE /home/secret_user/Map001.mps"],
+                "expected_map_id": 1,
+                "active_map_id": 1,
+                "stuck_reports_count": 0,
+                "waived_logic_hazards": ["DB_250_OOB_READ"],
+                "logic_hazards": {
+                    "DB_250_OOB_READ": {"hits": 2, "sample": "SECRET_SAMPLE_DIAG_TEXT"},
+                    "MISSING_COMMON_EVENT": {"hits": 1, "sample": "SECRET_CE_NAME"},
+                    "not a valid code": {"hits": 99, "sample": "SECRET_BAD_CODE"},
+                },
+                "missing_assets": {
+                    "MISSING_PICTURE_ASSET": {"hits": 3, "sample": "/home/secret_user/Pic.png"}
+                },
+                "boot_invariant_counts": {
+                    "raw_control_code_leaks": 1,
+                    "unrecognized_key": 42,
+                },
+                "stress_ok": True,
+                "stress_hard_invariant_counts": {"cutscene_input_leaks": 0},
+                "stress_flickers": 2,
+                "frame_warnings": [
+                    {
+                        "warning_kind": "black_frame",
+                        "detail": "SECRET_FRAME_DETAIL",
+                        "frame_path": "/tmp/secret_frames/000.png",
+                    },
+                    {
+                        "warning_kind": "render_warning",
+                        "detail": "SECRET_RENDER_WARNING",
+                        "frame_path": "/tmp/secret_frames/000.png",
+                    },
+                ],
+                "perf_metrics": {
+                    "vfs_mount_ms": 2.5,
+                    "font_load_ms": 1.1,
+                    "db_parse_ms": 3.2,
+                    "vm_tick_us": {
+                        "count": 300,
+                        "mean_us": 90.0,
+                        "p50_us": 85,
+                        "p95_us": 120,
+                        "p99_us": 140,
+                        "max_us": 160,
+                    },
+                    "frame_dump_render_ms": 12.0,
+                    "resource_peaks": {
+                        "vfs_decoded_bytes": 100_000,
+                        "max_active_fibers": 4,
+                        "max_picture_entries": 10,
+                        "max_quad_count": 40,
+                        "peak_rss_bytes": 33_554_432,
+                    },
+                },
+                "browser_metrics": {
+                    "ok": True,
+                    "cold_start_to_first_frame_ms": 400.0,
+                    "backend": "WebGL2",
+                    "audio_underrun_count": 0,
+                    "video_peak_resident_bytes": 4_194_304,
+                    "secret_url": "https://user:pass@example.com/SECRET_URL",
+                },
+                "boot_error": "SECRET_BOOT_TRACEBACK",
+                "waivers_notes": "SECRET_WAIVER_NOTE",
+            }
+        ]
+        baseline = cb.build_sanitized_baseline(
+            games,
+            {
+                "ticks": 300,
+                "mode": "compat",
+                "corpus_dirs": ["/home/secret_user/games"],
+                "font": "/usr/share/fonts/secret.ttf",
+                "anonymized": True,
+            },
+        )
+        serialized = json.dumps(baseline, ensure_ascii=False)
+
+        self.assertEqual(baseline["schema_version"], cb.BASELINE_SCHEMA_VERSION)
+        self.assertNotIn("corpus_dirs", baseline)
+        self.assertNotIn("corpus_dirs", baseline["options"])
+        for forbidden in (
+            "/home/secret_user",
+            "/tmp/secret_frames",
+            "SecretTitle",
+            "SECRET_SAMPLE_DIAG_TEXT",
+            "SECRET_CE_NAME",
+            "SECRET_BAD_CODE",
+            "SECRET_AUDIT_STACK_TRACE",
+            "SECRET_MEDIA_LEAK",
+            "SECRET_FRAME_DETAIL",
+            "SECRET_RENDER_WARNING",
+            "SECRET_BOOT_TRACEBACK",
+            "SECRET_WAIVER_NOTE",
+            "SECRET_URL",
+            "frame_path",
+            "unrecognized_key",
+        ):
+            self.assertNotIn(forbidden, serialized, f"privacy leak detected: {forbidden}")
+
+        rec = baseline["games"]["g-abcdef123456"]
+        self.assertEqual(rec["audit_failures"], 1)
+        self.assertEqual(rec["logic_hazard_counts"], {"DB_250_OOB_READ": 2, "MISSING_COMMON_EVENT": 1})
+        self.assertEqual(rec["unwaived_logic_hazard_counts"], {"MISSING_COMMON_EVENT": 1})
+        self.assertEqual(rec["blank_screen_warnings"], ["black_frame"])
+        self.assertEqual(baseline["bucket_summary"]["G4-WolfCrypt35"]["games_total"], 1)
+        self.assertEqual(baseline["bucket_summary"]["HeavyMedia"]["games_total"], 1)
+        self.assertEqual(baseline["bucket_summary"]["G4-WolfCrypt35"]["median_p95_tick_us"], 120)
+
+    def test_baseline_diff_compat_dual_thresholds_backend_waivers_and_canary_subset(self) -> None:
+        def make_entry(
+            game_id: str,
+            *,
+            p95_us: int = 100,
+            vfs_bytes: int = 10_485_760,
+            rss_bytes: int = 52_428_800,
+            video_peak: int = 10_485_760,
+            backend: str = "WebGL2",
+            underruns: int = 0,
+            boot_ok: bool = True,
+            clean: bool = True,
+            audit_failures: int = 0,
+            stuck: int = 0,
+            logic_hazards: dict[str, int] | None = None,
+            boot_invs: dict[str, int] | None = None,
+            stress_invs: dict[str, int] | None = None,
+            blank: list[str] | None = None,
+            expected_map_id: int | None = None,
+            active_map_id: int | None = 1,
+        ) -> dict[str, object]:
+            return {
+                "game_id": game_id,
+                "label": f"{game_id}.zip",
+                "generation_bucket": "G4-WolfCrypt35",
+                "has_heavy_media": False,
+                "inferred_encoding": "utf8",
+                "boot_ok": boot_ok,
+                "completed_cleanly": clean,
+                "audit_ok": audit_failures == 0,
+                "audit_failures": [f"err{i}" for i in range(audit_failures)],
+                "expected_map_id": expected_map_id,
+                "active_map_id": active_map_id,
+                "stuck_reports_count": stuck,
+                "logic_hazards": {k: {"hits": v, "sample": ""} for k, v in (logic_hazards or {}).items()},
+                "boot_invariant_counts": boot_invs or {},
+                "stress_ok": sum((stress_invs or {}).values()) == 0,
+                "stress_hard_invariant_counts": stress_invs or {},
+                "stress_flickers": 0,
+                "frame_warnings": [{"warning_kind": w} for w in (blank or [])],
+                "perf_metrics": {
+                    "vfs_mount_ms": 1.0,
+                    "font_load_ms": 0.5,
+                    "db_parse_ms": 0.5,
+                    "vm_tick_us": {"count": 100, "mean_us": float(p95_us), "p50_us": p95_us, "p95_us": p95_us, "p99_us": p95_us, "max_us": p95_us},
+                    "frame_dump_render_ms": 0.0,
+                    "resource_peaks": {
+                        "vfs_decoded_bytes": vfs_bytes,
+                        "max_active_fibers": 1,
+                        "max_picture_entries": 1,
+                        "max_quad_count": 1,
+                        "peak_rss_bytes": rss_bytes,
+                    },
+                },
+                "browser_metrics": {
+                    "ok": True,
+                    "cold_start_to_first_frame_ms": 200.0,
+                    "backend": backend,
+                    "audio_underrun_count": underruns,
+                    "video_peak_resident_bytes": video_peak,
+                },
+            }
+
+        saved = cb.build_sanitized_baseline(
+            [
+                make_entry("micro_noise", p95_us=10, vfs_bytes=4096, rss_bytes=4096, video_peak=4096, backend="Software2D"),
+                make_entry("perf_spike", p95_us=200, vfs_bytes=10 * 1024 * 1024, rss_bytes=10 * 1024 * 1024, video_peak=10 * 1024 * 1024),
+                make_entry("compat_reg", backend="WebGPU", expected_map_id=1, active_map_id=1),
+                make_entry("waived_game"),
+                make_entry("omitted_in_canary"),
+            ],
+            {"ticks": 100, "mode": "compat", "run_audit": True, "run_stress": True, "run_browser_canaries": True},
+        )
+
+        # Current canary run:
+        # - `micro_noise`: 10us -> 15us (+50%, delta 5<=50) & 4KiB -> 6KiB (+50%, delta 2KiB<=1MiB) + backend UPGRADE Software2D->WebGL2 => ZERO regressions!
+        # - `perf_spike`: 200us -> 320us (+60%, delta 120>50) & 10MiB -> 15MiB (+50%, delta 5MiB>1MiB) => 4 PERF_REGRESSION alerts!
+        # - `compat_reg`: boot fail, expected_map mismatch, audit_failures 0->1, stuck 0->1, unwaived LH, boot inv, stress inv, blank screen, WebGPU->WebGL2 downgrade, underrun 0->2!
+        # - `waived_game`: LH + boot inv + stress inv increased, ALL explicitly waived => ZERO compat regressions!
+        # - `omitted_in_canary`: skipped cleanly!
+        # - `brand_new_game`: recorded in new_games!
+        current = cb.build_sanitized_baseline(
+            [
+                make_entry("micro_noise", p95_us=15, vfs_bytes=6144, rss_bytes=6144, video_peak=6144, backend="WebGL2"),
+                make_entry("perf_spike", p95_us=320, vfs_bytes=15 * 1024 * 1024, rss_bytes=15 * 1024 * 1024, video_peak=15 * 1024 * 1024),
+                make_entry(
+                    "compat_reg",
+                    boot_ok=False,
+                    clean=False,
+                    audit_failures=1,
+                    stuck=1,
+                    logic_hazards={"MISSING_COMMON_EVENT": 2},
+                    boot_invs={"fatal_vm_aborts": 1},
+                    stress_invs={"depth_order_violations": 1},
+                    blank=["black_frame"],
+                    backend="WebGL2",
+                    underruns=2,
+                    expected_map_id=1,
+                    active_map_id=9,
+                ),
+                make_entry(
+                    "waived_game",
+                    logic_hazards={"DB_250_OOB_READ": 3},
+                    boot_invs={"raw_control_code_leaks": 2},
+                    stress_invs={"cutscene_input_leaks": 1},
+                ),
+                make_entry("brand_new_game"),
+            ],
+            {"ticks": 100, "mode": "compat", "run_audit": True, "run_stress": True, "run_browser_canaries": True},
+        )
+
+        diff = cb.diff_against_baseline(
+            current,
+            saved,
+            waivers_by_game={
+                "waived_game": {
+                    "allowed_logic_hazards": ["DB_250_OOB_READ"],
+                    "allowed_invariants": ["raw_control_code_leaks", "cutscene_input_leaks"],
+                }
+            },
+        )
+        self.assertEqual(diff["skipped_from_baseline"], ["omitted_in_canary"])
+        self.assertEqual(diff["new_games"], ["brand_new_game"])
+        self.assertEqual(diff["compared_games"], 4)
+
+        # micro_noise and waived_game must have ZERO compat and ZERO perf regressions!
+        self.assertEqual([r for r in diff["compat_regressions"] if r["game_id"] in {"micro_noise", "waived_game"}], [])
+        self.assertEqual([r for r in diff["perf_regressions"] if r["game_id"] in {"micro_noise", "waived_game"}], [])
+
+        # perf_spike must trigger all 4 dual-threshold PERF_REGRESSION alerts.
+        perf_metrics_flagged = {r["metric"] for r in diff["perf_regressions"] if r["game_id"] == "perf_spike"}
+        self.assertEqual(
+            perf_metrics_flagged,
+            {
+                "vm_tick_us.p95_us",
+                "resource_peaks.vfs_decoded_bytes",
+                "resource_peaks.peak_rss_bytes",
+                "browser.video.peakResidentBytes",
+            },
+        )
+
+        # compat_reg must flag every single compat regression category.
+        compat_kinds = {r["kind"] for r in diff["compat_regressions"] if r["game_id"] == "compat_reg"}
+        self.assertEqual(
+            compat_kinds,
+            {
+                "boot_regression",
+                "clean_completion_regression",
+                "expected_map_mismatch",
+                "audit_regression",
+                "stuck_regression",
+                "logic_hazard_regression",
+                "boot_invariant_regression",
+                "stress_invariant_regression",
+                "blank_screen_regression",
+                "browser_backend_downgrade",
+                "browser_audio_underrun_regression",
+            },
+        )
+
+        # Verify Markdown diff renderer includes both tables cleanly.
+        diff_md = "\n".join(cb.render_baseline_diff_markdown(diff))
+        self.assertIn("PERF_REGRESSION", diff_md)
+        self.assertIn("browser_backend_downgrade", diff_md)
+
+        # Verify CLI exit code behavior: perf-only regression exits 0 by default, 1 with --fail-on-perf-regression.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            (corpus / "FastGame.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            base_json = root / "baseline.json"
+            base_json.write_text(
+                json.dumps(
+                    cb.build_sanitized_baseline(
+                        [make_entry("FastGame", p95_us=200, vfs_bytes=10 * 1024 * 1024, rss_bytes=10 * 1024 * 1024)],
+                        {"ticks": 60, "mode": "compat"},
+                    )
+                ),
+                encoding="utf-8",
+            )
+            fake_cli = root / "perf_cli.py"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json\n"
+                "print(json.dumps({\n"
+                "    'label': 'FastGame.zip', 'boot_ok': True, 'ticks_requested': 60, 'ticks_completed': 60,\n"
+                "    'active_map_id': 1, 'dumped_frame': None, 'invariants': {},\n"
+                "    'perf_metrics': {'vfs_mount_ms': 1.0, 'font_load_ms': 0.5, 'db_parse_ms': 0.5,\n"
+                "        'vm_tick_us': {'count': 60, 'mean_us': 320.0, 'p50_us': 300, 'p95_us': 320, 'p99_us': 330, 'max_us': 340},\n"
+                "        'frame_dump_render_ms': 0.0,\n"
+                "        'resource_peaks': {'vfs_decoded_bytes': 15728640, 'max_active_fibers': 1, 'max_picture_entries': 1, 'max_quad_count': 1, 'peak_rss_bytes': 10485760}}\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+            out_dir = root / "out"
+            common_args = [
+                "--corpus-dir",
+                str(corpus),
+                "--wolf-cli",
+                str(fake_cli),
+                "--output-dir",
+                str(out_dir),
+                "--no-dump-frames",
+                "--ticks",
+                "60",
+                "--baseline",
+                str(base_json),
+            ]
+            self.assertEqual(cr.main(common_args), 0)
+            self.assertEqual(cr.main([*common_args, "--fail-on-perf-regression"]), 1)
+
+    def test_parser_format_help_succeeds(self) -> None:
+        help_text = cr.build_arg_parser().format_help()
+        self.assertIn("--perf-regression-pct", help_text)
+        self.assertIn("--mem-regression-pct", help_text)
 
 
 if __name__ == "__main__":

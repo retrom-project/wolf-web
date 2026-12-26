@@ -449,7 +449,16 @@ impl WebHostBridge {
 
     /// Record a non-fatal structured diagnostic when the browser `<video>` decoder fails to decode
     /// a video container/codec (e.g., unsupported `.wmv` or `.avi`).
+    ///
+    /// For decode/load errors, evicts any stale/opaque-black frame uploaded before `onerror` fired
+    /// (e.g., ANGLE EGL emitting `loadeddata` with a black frame prior to `PIPELINE_ERROR_DECODE`)
+    /// so subsequent scene passes fall back to the transparent `[0, 0, 0, 0]` placeholder.
     pub fn report_video_error(&mut self, picture_id: i32, code: &str, detail: &str) {
+        let keep_existing_frame = matches!(code, "VIDEO_AUDIO_ROUTE_ERROR" | "VIDEO_PLAY_FAILED");
+        if !keep_existing_frame {
+            self.renderer.remove_video_texture(picture_id);
+            self.gpu_video_textures.remove(&picture_id);
+        }
         self.push_diagnostic(Diagnostic::new(
             DiagnosticSeverity::Warning,
             if code.is_empty() {

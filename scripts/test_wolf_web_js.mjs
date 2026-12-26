@@ -5093,3 +5093,113 @@ test("issue #119: host command dispatch + session.exportNativeSave wire options 
   const workerSrc = await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8");
   assert.match(workerSrc, /case\s*"export-native-save":/);
 });
+
+test("wolf.mjs stops frame capture and cancels frame loop after HTML5 video decode error", async () => {
+  let mainWorker = null;
+  const videoFrames = [];
+  const videoErrors = [];
+  let createdVideo = null;
+  let cancelledVfc = [];
+  let vfcCallback = null;
+
+  await withMockHostEnv(
+    (worker, msg) => {
+      mainWorker = worker;
+      if (msg.type === "start") {
+        worker.emit({
+          type: "started",
+          backend: "software2d",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      } else if (msg.type === "video-frame") {
+        videoFrames.push(msg);
+      } else if (msg.type === "video-error") {
+        videoErrors.push(msg);
+      }
+    },
+    async ({makeCanvas}) => {
+      const canvas = makeCanvas();
+      canvas.ownerDocument.createElement = tag => {
+        if (tag === "video") {
+          createdVideo = {
+            playsInline: false,
+            preload: "",
+            loop: false,
+            muted: false,
+            src: "",
+            error: null,
+            readyState: 4,
+            videoWidth: 16,
+            videoHeight: 16,
+            currentTime: 0.0,
+            pausedCount: 0,
+            requestVideoFrameCallback(cb) {
+              vfcCallback = cb;
+              return 42;
+            },
+            cancelVideoFrameCallback(handle) {
+              cancelledVfc.push(handle);
+            },
+            play: () => Promise.resolve(),
+            pause() {
+              this.pausedCount += 1;
+            },
+            load() {},
+            removeAttribute() {},
+          };
+          return createdVideo;
+        }
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({
+            drawImage() {},
+            getImageData: (_x, _y, w, h) => ({data: new Uint8ClampedArray(w * h * 4)}),
+          }),
+        };
+      };
+
+      const session = await create({
+        canvas,
+        files: [],
+        readFile: async () => new Uint8Array(),
+      });
+      try {
+        mainWorker.emit({
+          type: "video-open",
+          pictureId: 801,
+          path: "Picture/suimen_loop.mp4",
+          looping: true,
+          buffer: new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70]).buffer,
+        });
+        await new Promise(r => setTimeout(r, 10));
+        // Simulate ANGLE EGL firing loadeddata (black frame) BEFORE onerror.
+        createdVideo.onloadeddata();
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(videoFrames.length, 1, "expected pre-error frame on loadeddata");
+
+        createdVideo.error = {code: 3, message: "PIPELINE_ERROR_DECODE"};
+        createdVideo.onerror();
+        await new Promise(r => setTimeout(r, 5));
+        assert.deepEqual(cancelledVfc, [42], "video.onerror must cancel pending vfc handle");
+        assert.equal(videoErrors.length, 1);
+        assert.equal(videoErrors[0].pictureId, 801);
+        assert.equal(videoErrors[0].code, "UNSUPPORTED_VIDEO_CODEC");
+
+        // Subsequent events or stale callbacks MUST NOT upload frames after video-error.
+        createdVideo.onseeked();
+        createdVideo.onloadeddata();
+        vfcCallback?.();
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(videoFrames.length, 1, "no frames may be uploaded after video.onerror");
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});

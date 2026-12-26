@@ -11,6 +11,7 @@ use wolf_vfs::WolfVfs;
 use crate::input_script::InputScriptSampler;
 use crate::mount::{MountedGame, mount_game_with_dxa_keys};
 
+mod captures;
 mod format;
 mod host;
 mod render;
@@ -19,6 +20,7 @@ mod tracker;
 mod types;
 mod video;
 
+pub(crate) use captures::CliCaptureHistory;
 pub use format::{format_boot_corpus_report_human, format_boot_report_human};
 pub use host::{DirSaveStore, VfsAssetHost};
 pub(crate) use render::evaluate_gameplay_render_samples;
@@ -64,6 +66,7 @@ struct BootRunState {
     active_map_id: Option<u32>,
     player_tile: Option<[i32; 2]>,
     final_scene: Option<RenderScene>,
+    captures: CliCaptureHistory,
     gameplay_samples: Vec<(u64, Option<u32>, RenderScene)>,
     ticks_since_map_change: u64,
     max_quad_count: usize,
@@ -89,6 +92,7 @@ impl BootRunState {
             active_map_id: initial_map_id,
             player_tile,
             final_scene: None,
+            captures: CliCaptureHistory::default(),
             gameplay_samples: Vec::new(),
             ticks_since_map_change: 0,
             max_quad_count: 0,
@@ -178,10 +182,13 @@ impl BootRunState {
         if options.enter_gameplay {
             self.record_gameplay_sample(options, &out);
         }
+        self.captures
+            .record_tick(self.final_scene.as_ref(), &out.render_scene);
         if options.dump_ticks.contains(&self.ticks_completed)
             && let Some(tick_path) = resolve_tick_dump_path(label, self.ticks_completed, options)
         {
-            let (dumped, non_black, warnings) = dump_scene_png(&tick_path, &out.render_scene, host);
+            let (dumped, non_black, warnings) =
+                dump_scene_png(&tick_path, &out.render_scene, host, &self.captures);
             self.tick_frames.push(TickFrameReport {
                 tick: self.ticks_completed,
                 active_map_id: out.active_map_id,
@@ -373,6 +380,8 @@ fn run_boot_tick_loop(
                 }
                 if return_to_title_requested {
                     state.return_to_title_count += 1;
+                    state.captures.clear();
+                    state.final_scene = None;
                     host.clear_videos();
                     if let Err(err) = engine.reset_to_title(host, saves) {
                         let err_str = err.to_string();
@@ -479,7 +488,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
 
     let (dumped_frame, mut frame_non_black_pixels, frame_render_warnings) =
         if let (Some(dump_path), Some(scene)) = (&options.dump_frame, &state.final_scene) {
-            dump_scene_png(dump_path, scene, &mut host)
+            dump_scene_png(dump_path, scene, &mut host, &state.captures)
         } else {
             (None, None, Vec::new())
         };
@@ -498,6 +507,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
         evaluate_gameplay_render_samples(
             &state.gameplay_samples,
             &mut host,
+            &state.captures,
             &mut invariants.report,
             &mut frame_non_black_pixels,
         );
@@ -723,5 +733,7 @@ pub(crate) fn synthetic_test_ttf_for_tests(family: &str, ch: char) -> Vec<u8> {
     tests::synthetic_test_ttf(family, ch)
 }
 
+#[cfg(test)]
+mod captures_tests;
 #[cfg(test)]
 mod tests;

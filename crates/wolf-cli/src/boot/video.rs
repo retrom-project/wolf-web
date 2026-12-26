@@ -123,9 +123,14 @@ impl HeadlessVideoStream {
     }
 }
 
+const MAX_RETAINED_CLOSED_VIDEO_STREAMS: usize = 16;
+
 #[derive(Default)]
 pub(super) struct HeadlessVideoManager {
     streams: BTreeMap<i32, HeadlessVideoStream>,
+    /// Retains recently closed streams so `<SCREENSHOT>` replays referencing a video closed on
+    /// the capture tick still resolve its last playback position cleanly.
+    closed_streams: BTreeMap<i32, HeadlessVideoStream>,
 }
 
 impl HeadlessVideoManager {
@@ -137,13 +142,19 @@ impl HeadlessVideoManager {
                     path,
                     looping,
                 } => {
+                    self.closed_streams.remove(picture_id);
                     self.streams.insert(
                         *picture_id,
                         HeadlessVideoStream::new(path.clone(), *looping),
                     );
                 }
                 VideoCommand::Close { picture_id } => {
-                    self.streams.remove(picture_id);
+                    if let Some(stream) = self.streams.remove(picture_id) {
+                        self.closed_streams.insert(*picture_id, stream);
+                        while self.closed_streams.len() > MAX_RETAINED_CLOSED_VIDEO_STREAMS {
+                            let _ = self.closed_streams.pop_first();
+                        }
+                    }
                 }
                 VideoCommand::SetPaused { picture_id, paused } => {
                     if let Some(stream) = self.streams.get_mut(picture_id) {
@@ -183,6 +194,7 @@ impl HeadlessVideoManager {
 
     pub(super) fn clear(&mut self) {
         self.streams.clear();
+        self.closed_streams.clear();
     }
 
     pub(super) fn resolve_texture(
@@ -190,9 +202,12 @@ impl HeadlessVideoManager {
         picture_id: i32,
         vfs: &WolfVfs,
     ) -> Result<SoftwareTexture, String> {
-        let Some(stream) = self.streams.get_mut(&picture_id) else {
-            return Err(format!("video picture {picture_id} has no open stream"));
-        };
-        stream.resolve_texture(vfs)
+        if let Some(stream) = self.streams.get_mut(&picture_id) {
+            return stream.resolve_texture(vfs);
+        }
+        if let Some(stream) = self.closed_streams.get_mut(&picture_id) {
+            return stream.resolve_texture(vfs);
+        }
+        Err(format!("video picture {picture_id} has no open stream"))
     }
 }

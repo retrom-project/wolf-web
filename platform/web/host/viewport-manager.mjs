@@ -344,6 +344,7 @@ export function createViewportManager(canvas, config = {}) {
   const hasCanvasStyle = Boolean(canvas?.style);
   const savedCanvasStyles = hasCanvasStyle
     ? {
+        aspectRatio: canvas.style.aspectRatio,
         objectFit: canvas.style.objectFit,
         objectPosition: canvas.style.objectPosition,
         imageRendering: canvas.style.imageRendering,
@@ -571,6 +572,7 @@ export function createViewportManager(canvas, config = {}) {
       for (const remove of bindings) remove();
       bindings.length = 0;
       if (hasCanvasStyle && savedCanvasStyles) {
+        canvas.style.aspectRatio = savedCanvasStyles.aspectRatio ?? "";
         canvas.style.objectFit = savedCanvasStyles.objectFit ?? "";
         canvas.style.objectPosition = savedCanvasStyles.objectPosition ?? "";
         canvas.style.imageRendering = savedCanvasStyles.imageRendering ?? "";

@@ -185,13 +185,6 @@ impl PictureSource {
     }
 }
 
-/// Pending framebuffer capture requested by `<SCREENSHOT>`, `161`, `162`, or `map_transition`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CaptureRequest {
-    pub capture_id: u64,
-    pub viewport: [u32; 2],
-}
-
 const fn default_true_bool() -> bool {
     true
 }

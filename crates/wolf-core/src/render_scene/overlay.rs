@@ -4,6 +4,18 @@ use super::TextureRef;
 use crate::rich_text::TextAlign;
 use serde::{Deserialize, Serialize};
 
+/// Pending framebuffer capture requested by `<SCREENSHOT>`, `<MAP_SCREENSHOT>`, `161`, `162`, or
+/// `map_transition`, emitted on [`super::RenderScene::capture_requests`] on the tick the capture
+/// is created (including `opacity == 0` or delayed pictures whose quad is not yet visible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureRequest {
+    pub capture_id: u64,
+    pub viewport: [u32; 2],
+    /// `true` for `<MAP_SCREENSHOT>` (pre-UI map-only capture), `false` for full framebuffer.
+    #[serde(default)]
+    pub map_only: bool,
+}
+
 /// Map-layer zoom configuration (`290` selector 2).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SceneZoom {

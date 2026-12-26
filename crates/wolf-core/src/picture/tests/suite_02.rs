@@ -660,7 +660,7 @@ fn wave10_delete_then_move_preserves_deleting_snaps_to_static_target_and_expires
     let del = [0x02, 19506, 5];
     mgr.execute(150, &del, &del, "", |_| unreachable!())
         .unwrap();
-    let mv = [0x01, 19506, 4, 0, 0, 0, 255, 320, 560, 100, 0];
+    let mv = [0x01, 19506, 4, 0, 0, -1_000_000, 255, 320, 560, 100, 0];
     mgr.execute(150, &mv, &mv, "", |_| unreachable!()).unwrap();
 
     // Every frame before expiration must stay statically at (320, 560) while fading linearly!
@@ -696,7 +696,7 @@ fn wave10_delete_then_move_preserves_deleting_snaps_to_static_target_and_expires
         .unwrap();
     mgr.execute(150, &del, &del, "", |_| unreachable!())
         .unwrap();
-    let mv_zero = [0x01, 19506, 0, 0, 0, 0, 255, 320, 560, 100, 0];
+    let mv_zero = [0x01, 19506, 0, 0, 0, -1_000_000, 255, 320, 560, 100, 0];
     mgr.execute(150, &mv_zero, &mv_zero, "", |_| unreachable!())
         .unwrap();
     assert_eq!(mgr.picture_dimensions(19506), None);

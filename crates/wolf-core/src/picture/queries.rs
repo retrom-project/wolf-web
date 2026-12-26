@@ -251,7 +251,7 @@ impl PictureManager {
         )
     }
 
-    /// Returns the current 1-based sprite sheet cell index of picture `id` (`1` if undivided).
+    /// Returns the current 1-based sprite sheet cell index of picture `id`.
     pub fn picture_pattern_cell(&self, id: i32) -> Option<i32> {
         let entry = self
             .pictures
@@ -261,7 +261,7 @@ impl PictureManager {
             entry
                 .frames
                 .as_ref()
-                .map_or(1, FrameAnimation::active_cell_one_based),
+                .map_or(entry.pattern, FrameAnimation::active_cell_one_based),
         )
     }
 
@@ -440,9 +440,10 @@ impl PictureManager {
         Some(entry.duration)
     }
 
-    /// Returns minimum remaining delay frames (`>= 1`) queued on active picture `id` (`124 0x4000 sel 34`), or `-1`.
+    /// Returns minimum remaining delay frames (`>= 1`) queued on existing picture `id`
+    /// (including pending delayed-Show slots per `GamePro.exe 3.73`, `124 0x4000 sel 34`), or `-1`.
     pub fn picture_min_delay_frames(&self, id: i32) -> i32 {
-        if !self.picture_exists_active(id) {
+        if !self.picture_exists(id) {
             return -1;
         }
         self.queued
@@ -453,9 +454,10 @@ impl PictureManager {
             .unwrap_or(-1)
     }
 
-    /// Returns maximum remaining delay frames (`>= 1`) queued on active picture `id` (`124 0x4000 sel 35`), or `-1`.
+    /// Returns maximum remaining delay frames (`>= 1`) queued on existing picture `id`
+    /// (including pending delayed-Show slots per `GamePro.exe 3.73`, `124 0x4000 sel 35`), or `-1`.
     pub fn picture_max_delay_frames(&self, id: i32) -> i32 {
-        if !self.picture_exists_active(id) {
+        if !self.picture_exists(id) {
             return -1;
         }
         self.queued

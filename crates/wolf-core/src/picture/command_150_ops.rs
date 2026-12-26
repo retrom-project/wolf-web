@@ -234,6 +234,7 @@ impl PictureManager {
             PictureEntry {
                 source: src.clone(),
                 frames,
+                pattern: 1,
                 text_reveal: None,
                 path: cmd.source_text.to_owned(),
                 anchor: 0,
@@ -396,17 +397,23 @@ impl PictureManager {
             entry.to_corners = Some(next_corners);
         }
         entry.to = to;
-        // Native WOLF `op=150` Move (`operation == 1`): `args[5]` selects a 1-based sprite-sheet cell.
+        // Native WOLF (`GamePro.exe 3.73`) `op=150` Move (`operation == 1`): `args[5]` updates
+        // the picture pattern immediately (even when `duration > 0`) unless `-1_000_000` ("keep").
+        // `0` hides File pictures (divided & undivided); `< 0` resolves to the last cell (`total`).
         let move_pattern = args[5];
-        if move_pattern > 0
-            && move_pattern != -1_000_000
-            && let Some(frames) = entry.frames.as_mut()
-        {
-            let total = frames.columns.saturating_mul(frames.rows).max(1);
-            let cell = move_pattern.clamp(1, total);
-            if frames.duration == 0 || cell != frames.base {
-                frames.base = cell;
-                frames.current = cell;
+        if move_pattern != -1_000_000 {
+            entry.pattern = move_pattern;
+            if let Some(frames) = entry.frames.as_mut() {
+                let cell = if move_pattern > 0 {
+                    let total = frames.columns.saturating_mul(frames.rows).max(1);
+                    move_pattern.clamp(1, total)
+                } else {
+                    move_pattern
+                };
+                if frames.duration == 0 || cell != frames.base {
+                    frames.base = cell;
+                    frames.current = cell;
+                }
             }
         }
         if let Some(b) = BlendMode::from_wolf_code(cmd.blend_raw) {
@@ -507,6 +514,7 @@ impl PictureManager {
         let entry = PictureEntry {
             source,
             frames,
+            pattern: cmd.init_cell,
             text_reveal: if cmd.text_picture {
                 self.pending_text_reveal.clone()
             } else {

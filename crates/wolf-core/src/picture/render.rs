@@ -271,7 +271,11 @@ impl PictureManager {
         if matches!(&entry.source, PictureSource::Gradient(spec) if spec.is_empty()) {
             return Ok(None);
         }
-        if entry.frames.as_ref().is_some_and(|f| !f.is_cell_visible()) {
+        if let Some(frames) = entry.frames.as_ref() {
+            if !frames.is_cell_visible() {
+                return Ok(None);
+            }
+        } else if entry.pattern == 0 && entry.source.hides_on_zero_pattern() {
             return Ok(None);
         }
         current.rotation = current

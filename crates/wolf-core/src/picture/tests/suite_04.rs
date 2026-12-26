@@ -1146,12 +1146,13 @@ fn divided_picture_out_of_range_pattern_renders_transparent() {
     .unwrap();
     assert_eq!(mgr.picture_pattern_cell(52), Some(1));
 
-    // Undivided (1x1) picture with pattern = 0 STILL renders normally.
+    // Undivided (1x1) File picture with pattern = 0 ALSO hides in native GamePro.exe 3.73.
     let show_single = [0, 53, 0, 1, 1, 0, 255, 400, 100, 100, 0];
     mgr.execute(150, &show_single, &show_single, "Picture/plain.png", |_| {
         Ok([64, 64])
     })
     .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(53), Some(0));
 
     let scene = mgr.emit_render_scene(Vec::new()).unwrap();
     let layers: Vec<RenderLayer> = scene.quads.iter().map(|q| q.layer).collect();
@@ -1168,8 +1169,8 @@ fn divided_picture_out_of_range_pattern_renders_transparent() {
         "divided picture with pattern=-1_000_000 must default to cell 1 and render"
     );
     assert!(
-        layers.contains(&RenderLayer::for_picture_id(53)),
-        "undivided 1x1 picture with pattern=0 must still render"
+        !layers.contains(&RenderLayer::for_picture_id(53)),
+        "undivided 1x1 file picture with pattern=0 must hide like native GamePro.exe 3.73"
     );
 
     // Moving picture 50 to valid pattern 2 makes it visible!
@@ -1185,4 +1186,186 @@ fn divided_picture_out_of_range_pattern_renders_transparent() {
             .any(|q| q.layer == RenderLayer::for_picture_id(50)),
         "moving pattern to valid cell 2 must make divided picture visible"
     );
+}
+
+#[test]
+fn issue_121_pattern_zero_and_negative_show_move_file_text_shape_parity() {
+    let mut mgr = PictureManager::new(320, 240).unwrap();
+
+    // 1. Divided 2x2 File picture: Show(1) -> Move(2) -> Move(0 hides!) -> Move(-1..-6 renders
+    //    cell 4 bottom-right UV `[0.5..1.0, 0.5..1.0]` with raw `sel=4`) -> Move(3) -> keep.
+    let show_div = [0, 10, 0, 2, 2, 1, 255, 10, 10, 100, 0];
+    mgr.execute(150, &show_div, &show_div, "Picture/grid2x2.png", |_| {
+        Ok([64, 64])
+    })
+    .unwrap();
+    let mv = |pid: i32, dur: i32, pat: i32| [1, pid, dur, 0, 0, pat, 255, 10, 10, 100, 0];
+    mgr.execute(150, &mv(10, 0, 2), &mv(10, 0, 2), "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(10), Some(2));
+
+    // Move pattern = 0 hides immediately while picture still exists!
+    mgr.execute(150, &mv(10, 0, 0), &mv(10, 0, 0), "", |_| unreachable!())
+        .unwrap();
+    assert!(mgr.picture_exists(10));
+    assert_eq!(mgr.picture_pattern_cell(10), Some(0));
+    assert!(mgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
+
+    // Negative patterns -1..-6 render the LAST cell (cell 4: u=[0.5,1.0], v=[0.5,1.0]) and report raw pat.
+    for neg in [-1, -2, -3, -6] {
+        mgr.execute(
+            150,
+            &mv(10, 0, neg),
+            &mv(10, 0, neg),
+            "",
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(mgr.picture_pattern_cell(10), Some(neg));
+        let sc = mgr.emit_render_scene(vec![]).unwrap();
+        assert_eq!(sc.quads.len(), 1, "pattern {neg} must render last cell");
+        let uv = sc.quads[0].uv;
+        assert!((uv.u_min - 0.5).abs() < 1e-5 && (uv.u_max - 1.0).abs() < 1e-5);
+        assert!((uv.v_min - 0.5).abs() < 1e-5 && (uv.v_max - 1.0).abs() < 1e-5);
+    }
+
+    // Recover to cell 3 and preserve with `-1_000_000`.
+    mgr.execute(150, &mv(10, 0, 3), &mv(10, 0, 3), "", |_| unreachable!())
+        .unwrap();
+    mgr.execute(
+        150,
+        &mv(10, 0, -1_000_000),
+        &mv(10, 0, -1_000_000),
+        "",
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(10), Some(3));
+
+    // Move with duration=10 & pattern=0 hides IMMEDIATELY at t=0 (not after duration).
+    mgr.execute(150, &mv(10, 10, 0), &mv(10, 10, 0), "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(10), Some(0));
+    assert!(mgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
+
+    // 2. Undivided File pictures (both 1x1 and 0x0): pat=0 hides, pat=-1/-2 visible, Move pat=0 hides!
+    let show_div00 = [0, 20, 0, 0, 0, 0, 255, 10, 10, 100, 0];
+    mgr.execute(150, &show_div00, &show_div00, "Picture/solid.png", |_| {
+        Ok([32, 32])
+    })
+    .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(20), Some(0));
+    assert!(mgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
+
+    mgr.execute(150, &mv(20, 0, -1), &mv(20, 0, -1), "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(20), Some(-1));
+    assert_eq!(mgr.emit_render_scene(vec![]).unwrap().quads.len(), 1);
+
+    mgr.execute(150, &mv(20, 0, 0), &mv(20, 0, 0), "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(20), Some(0));
+    assert!(mgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
+
+    // 3. Text (variant=2) & Generated Shape (variant=3) STAY VISIBLE on Show/Move pat=0!
+    let show_txt = [0x20, 30, 0, 0, 0, 0, 255, 10, 10, 100, 0];
+    mgr.execute(150, &show_txt, &show_txt, "HELLO", |_| Ok([40, 16]))
+        .unwrap();
+    let show_shape = [0x30, 31, 0, 32, 32, 0, 255, 50, 10, 100, 0];
+    mgr.execute(
+        150,
+        &show_shape,
+        &show_shape,
+        "<SQUARE>",
+        |_| unreachable!(),
+    )
+    .unwrap();
+    mgr.execute(150, &mv(31, 0, 0), &mv(31, 0, 0), "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(mgr.picture_pattern_cell(30), Some(0));
+    assert_eq!(mgr.picture_pattern_cell(31), Some(0));
+    let sc_non_file = mgr.emit_render_scene(vec![]).unwrap();
+    let non_file_layers: Vec<RenderLayer> = sc_non_file.quads.iter().map(|q| q.layer).collect();
+    assert!(non_file_layers.contains(&RenderLayer::for_picture_id(30)));
+    assert!(non_file_layers.contains(&RenderLayer::for_picture_id(31)));
+
+    // 4. Legacy serde compatibility: PictureManager JSON without `pattern` defaults to `1`.
+    let mut val = serde_json::to_value(&mgr).unwrap();
+    val["pictures"]["20"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pattern");
+    let restored: PictureManager = serde_json::from_value(val).unwrap();
+    assert_eq!(restored.picture_pattern_cell(20), Some(1));
+}
+
+#[test]
+fn issue_122_delayed_show_queue_clear_matches_native_gamepro_373() {
+    let mut mgr = PictureManager::new(320, 240).unwrap();
+
+    // 1. Delayed Show (delay=10) allocates pending slot with exists=true, dims=[0,0], min/max delay=10.
+    let delayed_20 = [0, 20, 0, 1, 1, 1, 255, 10, 100, 100, 0, 0, 0, 10];
+    mgr.execute(150, &delayed_20, &delayed_20, "Picture/solid.png", |_| {
+        Ok([32, 32])
+    })
+    .unwrap();
+    assert!(mgr.picture_exists(20));
+    assert!(!mgr.picture_exists_active(20));
+    assert_eq!(mgr.picture_dimensions(20), Some([0, 0]));
+    assert_eq!(mgr.picture_min_delay_frames(20), 10);
+    assert_eq!(mgr.picture_max_delay_frames(20), 10);
+
+    // 2. Single queue-clear `[3, 20]` clears delay (`d == -1`) and cancels draw, while preserving
+    //    `exists == true` until Erase (`[2, 20, 0]`) — verified on real Windows GamePro.exe 3.73.
+    let qclr_20 = [3, 20];
+    mgr.execute(150, &qclr_20, &qclr_20, "", |_| unreachable!())
+        .unwrap();
+    assert!(mgr.picture_exists(20));
+    assert_eq!(mgr.picture_min_delay_frames(20), -1);
+    assert_eq!(mgr.picture_max_delay_frames(20), -1);
+    for _ in 0..13 {
+        mgr.tick(1).unwrap();
+    }
+    assert!(mgr.picture_exists(20));
+    assert_eq!(mgr.picture_dimensions(20), Some([0, 0]));
+    assert!(mgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
+
+    let erase_20 = [2, 20, 0];
+    mgr.execute(150, &erase_20, &erase_20, "", |_| unreachable!())
+        .unwrap();
+    assert!(!mgr.picture_exists(20));
+    assert_eq!(mgr.picture_dimensions(20), None);
+
+    // 3. Direct Erase without queue-clear clears `exists` immediately, yet delayed Show fires at t=11.
+    let delayed_21 = [0, 21, 0, 1, 1, 1, 255, 10, 100, 100, 0, 0, 0, 10];
+    mgr.execute(150, &delayed_21, &delayed_21, "Picture/solid.png", |_| {
+        Ok([32, 32])
+    })
+    .unwrap();
+    let erase_21 = [2, 21, 0];
+    mgr.execute(150, &erase_21, &erase_21, "", |_| unreachable!())
+        .unwrap();
+    assert!(!mgr.picture_exists(21));
+    for _ in 0..13 {
+        mgr.tick(1).unwrap();
+    }
+    assert!(mgr.picture_exists(21));
+    assert_eq!(mgr.picture_dimensions(21), Some([32, 32]));
+
+    // 4. Range queue-clear `[0x0100_0003, 22, 23]` cancels delay and keeps `exists == true`.
+    let delayed_22 = [0, 22, 0, 1, 1, 1, 255, 10, 100, 100, 0, 0, 0, 10];
+    mgr.execute(150, &delayed_22, &delayed_22, "Picture/solid.png", |_| {
+        Ok([32, 32])
+    })
+    .unwrap();
+    let qclr_range = [0x0100_0003, 22, 23];
+    mgr.execute(150, &qclr_range, &qclr_range, "", |_| unreachable!())
+        .unwrap();
+    assert!(mgr.picture_exists(22));
+    assert_eq!(mgr.picture_min_delay_frames(22), -1);
+    for _ in 0..13 {
+        mgr.tick(1).unwrap();
+    }
+    assert!(mgr.picture_exists(22));
+    assert_eq!(mgr.picture_dimensions(22), Some([0, 0]));
 }

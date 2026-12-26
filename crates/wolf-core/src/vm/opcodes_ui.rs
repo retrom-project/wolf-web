@@ -158,6 +158,7 @@ impl Vm {
         step.world.systems.set_number(7, 0);
         let latched_sys_pos = Some([step.world.systems.number(3), step.world.systems.number(4)]);
         let attached_message = self.fibers[frame.fiber_idx].attached_message.take();
+        self.tick_resolved_choice_cursor = None;
         self.fibers[frame.fiber_idx].wait = FiberWait::Choice(ChoiceState {
             options: resolved.options,
             targets: resolved.targets,
@@ -181,15 +182,19 @@ impl Vm {
 
     /// `104`: ForceStopChoice (`kalwud_372` `sub_9F10F0` / `0x962deb`, #32) — immediately
     /// dismisses any active `102` choice window, taking its force-exit branch if configured.
+    /// Per `Game.exe` `0x6accff..0x6acd2a`, `ForceStopChoice` closes the window without
+    /// overwriting `Sys[20]` until end-of-tick resets it to `-1`.
     pub(super) fn exec_force_stop_choice_104(&mut self, frame: &StepFrame<'_>) {
         for fiber in &mut self.fibers {
             if let FiberWait::Choice(choice) = &fiber.wait {
+                let preserved_cursor = choice.cursor as i32;
                 let target_pc = choice.force_exit_target.unwrap_or(choice.exit_pc);
                 if let Some(call_frame) = fiber.stack.last_mut() {
                     call_frame.pc = target_pc;
                 }
                 fiber.attached_message = None;
                 fiber.wait = FiberWait::Ready;
+                self.tick_resolved_choice_cursor = Some(preserved_cursor);
             }
         }
         self.set_frame_pc(frame.fiber_idx, frame.pc + 1);

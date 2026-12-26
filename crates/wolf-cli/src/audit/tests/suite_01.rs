@@ -464,9 +464,14 @@ fn wave11_static_bug_class_counters_track_all_four_patterns() {
         ..GameAuditContext::default()
     };
     let cmds_2x = [
-        // 101 immediately followed by 102 (attached choice)
+        // 101 immediately followed by 102 (attached choice) + Sys[20] read inside ChoiceCase (#124)
         cmd(101, vec![], vec!["Question?"], None),
         cmd(102, vec![0x02], vec!["Yes", "No"], None),
+        cmd(401, vec![1], vec![], None),
+        cmd(121, vec![1_600_023, 9_000_020, 0, 0], vec![], None),
+        cmd(499, vec![], vec![], None),
+        // Sys[20] read OUTSIDE 102 block must NOT be counted as choice_sys20_in_branch
+        cmd(121, vec![1_600_024, 9_000_020, 0, 0], vec![], None),
         // 122 source_mode=2 indirect string-var pointer read
         cmd(122, vec![1_600_009, 2, 1_600_019], vec![], None),
         // 150 Create String (variant 2 = 0x20) with non-zero angle 450 in pre-230 game
@@ -534,6 +539,7 @@ fn wave11_static_bug_class_counters_track_all_four_patterns() {
 
     let pa = &r.param_domain_audit;
     assert_eq!(pa.attached_choice_101_102.hits, 1);
+    assert_eq!(pa.choice_sys20_in_branch.hits, 1);
     assert_eq!(pa.indirect_str_122_mode2.hits, 1);
     assert_eq!(pa.suppressed_pic_rotation_150["string_pre230"].hits, 1);
     assert_eq!(

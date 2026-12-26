@@ -275,6 +275,11 @@ pub struct ParamDomainAudit {
     /// (native attached-choice lookahead per `fe2.exe 0x452c56..0x452ce9`).
     #[serde(default)]
     pub attached_choice_101_102: UsageEntry,
+    /// Commands inside an `op=102` choice branch (`401`/`421`/`402`..`499`) that read `Sys[20]`
+    /// (`9_000_020` or `\sys[20]`), relying on native `Game.exe` (`0x6ac8c0..0x6ad108`) keeping
+    /// the resolved choice cursor live until end-of-tick (#124).
+    #[serde(default)]
+    pub choice_sys20_in_branch: UsageEntry,
     /// `op=122` with `source_mode == 2` (`flags & 0x0F == 2`: indirect string-var pointer read
     /// returning `"<<ERROR>>"` on numeric/non-string targets per `Thicc Rogue.exe 0x45632e..0x47060b`).
     #[serde(default)]
@@ -331,6 +336,8 @@ impl ParamDomainAudit {
         self.return_to_title_174.merge(&other.return_to_title_174);
         self.attached_choice_101_102
             .merge(&other.attached_choice_101_102);
+        self.choice_sys20_in_branch
+            .merge(&other.choice_sys20_in_branch);
         self.indirect_str_122_mode2
             .merge(&other.indirect_str_122_mode2);
         merge_usage_map(

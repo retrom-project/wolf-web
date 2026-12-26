@@ -4,11 +4,14 @@
 //! without ever mutating WOLF databases (`UDB`/`CDB`/`SDB`) or script string variables
 //! (`S[n]`/`cself[n]`).
 
+mod template;
+
 use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
 use crate::world::find_matching_closing_bracket;
+use template::TemplateIndex;
 
 pub const TEXT_HOOK_MAGIC: &[u8; 8] = b"RTXTTHK1";
 pub const TEXT_HOOK_VERSION: u32 = 1;
@@ -37,6 +40,7 @@ pub struct TextHook {
     by_id_scoped: HashMap<String, String>,
     by_id_basename: HashMap<String, Option<String>>,
     by_text: HashMap<String, String>,
+    templates: TemplateIndex,
     translated_values: HashSet<String>,
 }
 
@@ -75,6 +79,7 @@ impl TextHook {
 
         let active = !speakers.is_empty() || !by_id.is_empty() || !by_text.is_empty();
         let (by_id_scoped, by_id_basename) = build_scoped_id_index(&by_id);
+        let templates = TemplateIndex::build(&by_text);
         let translated_values = collect_translated_values(&speakers, &by_id, &by_text);
         Ok(Self {
             active,
@@ -84,6 +89,7 @@ impl TextHook {
             by_id_scoped,
             by_id_basename,
             by_text,
+            templates,
             translated_values,
         })
     }
@@ -213,8 +219,9 @@ impl TextHook {
     /// 2. Trimmed match (preserving leading/trailing whitespace)
     /// 3. Speaker prefix `【...】` (standalone or `【speaker】body`)
     /// 4. `\r[base,ruby]` ruby-stripped fallback
-    /// 5. Multi-line per-line fallback (when `text` contains `\n`)
-    /// 6. WOLF display control-code segmented fallback (`\c[...]`, `\f[...]`, `\img[...]`, etc.)
+    /// 5. Anchored variable-placeholder template fallback (handles `op=122` pre-expanded text)
+    /// 6. Multi-line per-line fallback (when `text` contains `\n`)
+    /// 7. WOLF display control-code segmented fallback (`\c[...]`, `\f[...]`, `\img[...]`, etc.)
     pub fn resolve_text(&self, text: &str) -> Option<String> {
         if !self.active || text.is_empty() {
             return None;
@@ -244,12 +251,23 @@ impl TextHook {
         if let Some(mapped) = self.resolve_ruby_stripped(trimmed) {
             return Some(format!("{leading}{mapped}{trailing}"));
         }
+        if let Some(mapped) = self.resolve_template(trimmed, depth) {
+            return Some(format!("{leading}{mapped}{trailing}"));
+        }
         if text.contains('\n')
             && let Some(mapped) = self.resolve_multiline(text, depth)
         {
             return Some(mapped);
         }
         self.resolve_control_segmented(text, depth)
+    }
+
+    fn resolve_template(&self, trimmed: &str, depth: usize) -> Option<String> {
+        if self.templates.is_empty() || depth >= MAX_RESOLVE_DEPTH {
+            return None;
+        }
+        self.templates
+            .resolve(trimmed, |cap| self.resolve_text_depth(cap, depth + 1))
     }
 
     fn lookup_direct(&self, text: &str) -> Option<String> {
@@ -442,18 +460,7 @@ const WOLF_VAR_PREFIXES: &[&str] = &[
     "\\v[", "\\s[",
 ];
 
-fn match_non_control_atomic_len(tail: &str) -> Option<usize> {
-    if tail.starts_with("\\\\") || tail.starts_with("\\n") {
-        return Some(2);
-    }
-    if let Some(after) = tail.strip_prefix("\\r[")
-        && let Some(rel_end) = after.find(']')
-        && !after[..rel_end].contains(['\n', '\r'])
-    {
-        return Some(3 + rel_end + 1);
-    }
-    // Keep WOLF variable expansion tokens (`\s[...]`, `\cdb[...]`, etc.) inside text segments
-    // as atomic spans so nested brackets or paths inside `[...]` are never split.
+pub(super) fn match_wolf_var_token_len(tail: &str) -> Option<usize> {
     for &prefix in WOLF_VAR_PREFIXES {
         if let Some(after) = tail.strip_prefix(prefix)
             && let Some(rel_end) = find_matching_closing_bracket(after)
@@ -472,6 +479,21 @@ fn match_non_control_atomic_len(tail: &str) -> Option<usize> {
         return Some(4 + rel_end + 1);
     }
     None
+}
+
+fn match_non_control_atomic_len(tail: &str) -> Option<usize> {
+    if tail.starts_with("\\\\") || tail.starts_with("\\n") {
+        return Some(2);
+    }
+    if let Some(after) = tail.strip_prefix("\\r[")
+        && let Some(rel_end) = after.find(']')
+        && !after[..rel_end].contains(['\n', '\r'])
+    {
+        return Some(3 + rel_end + 1);
+    }
+    // Keep WOLF variable expansion tokens (`\s[...]`, `\cdb[...]`, etc.) inside text segments
+    // as atomic spans so nested brackets or paths inside `[...]` are never split.
+    match_wolf_var_token_len(tail)
 }
 
 fn tokenize_wolf_display_controls(text: &str) -> Vec<TextSegment<'_>> {

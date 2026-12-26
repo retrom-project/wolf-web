@@ -254,7 +254,7 @@ impl TickAssetHost<'_> {
                     let _ =
                         sw.upload_rgba_texture(tex_ref.clone(), tex.width, tex.height, &tex.rgba);
                 } else {
-                    let _ = sw.upload_rgba_texture(tex_ref.clone(), 1, 1, &[0, 0, 0, 255]);
+                    let _ = sw.upload_rgba_texture(tex_ref.clone(), 1, 1, &[0, 0, 0, 0]);
                 }
             }
             TextureRef::DynamicText { .. } if !sw.has_texture(tex_ref) => {

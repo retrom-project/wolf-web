@@ -529,19 +529,34 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
     return pendingInit;
   };
 
+  const cancelFrameLoop = entry => {
+    if (entry.vfcHandle && typeof entry.video?.cancelVideoFrameCallback === "function") {
+      try {
+        entry.video.cancelVideoFrameCallback(entry.vfcHandle);
+      } catch {}
+    }
+    entry.vfcHandle = 0;
+    if (entry.rafHandle && typeof win.cancelAnimationFrame === "function") {
+      win.cancelAnimationFrame(entry.rafHandle);
+    }
+    entry.rafHandle = 0;
+  };
+
   const tryPlay = entry => {
-    if (closed || globalPaused || entry.paused || entry.closed) return;
+    if (closed || globalPaused || entry.paused || entry.closed || entry.errored || entry.video?.error) {
+      return;
+    }
     const result = entry.video.play?.();
     if (result && typeof result.catch === "function") {
       result.catch(err => {
-        if (entry.closed || closed) return;
+        if (entry.closed || entry.errored || closed) return;
         if (err?.name === "NotAllowedError" && !entry.video.muted) {
           entry.autoplayMuted = true;
           entry.video.muted = true;
           const retry = entry.video.play?.();
           if (retry && typeof retry.catch === "function") {
             retry.catch(retryErr => {
-              if (entry.closed || closed || retryErr?.name === "AbortError") return;
+              if (entry.closed || entry.errored || closed || retryErr?.name === "AbortError") return;
               onError(
                 entry.pictureId,
                 "VIDEO_PLAY_FAILED",
@@ -562,9 +577,9 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
   };
 
   const captureFrame = entry => {
-    if (closed || entry.closed) return;
+    if (closed || entry.closed || entry.errored) return;
     const video = entry.video;
-    if (!video || video.readyState < 2) return;
+    if (!video || video.error || video.readyState < 2) return;
     const rawW = video.videoWidth | 0;
     const rawH = video.videoHeight | 0;
     if (rawW <= 0 || rawH <= 0) return;
@@ -603,7 +618,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
   };
 
   const scheduleNextFrame = entry => {
-    if (closed || entry.closed) return;
+    if (closed || entry.closed || entry.errored || entry.video?.error) return;
     const video = entry.video;
     if (typeof video.requestVideoFrameCallback === "function") {
       entry.vfcHandle = video.requestVideoFrameCallback(() => {
@@ -642,14 +657,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
       }
       return;
     }
-    if (entry.vfcHandle && typeof entry.video?.cancelVideoFrameCallback === "function") {
-      try {
-        entry.video.cancelVideoFrameCallback(entry.vfcHandle);
-      } catch {}
-    }
-    if (entry.rafHandle && typeof win.cancelAnimationFrame === "function") {
-      win.cancelAnimationFrame(entry.rafHandle);
-    }
+    cancelFrameLoop(entry);
     try {
       entry.video?.pause?.();
     } catch {}
@@ -790,6 +798,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
         pendingSeekSec: null,
         paused: false,
         autoplayMuted: false,
+        errored: false,
         closed: false,
       };
       const applyPendingMediaProps = () => {
@@ -808,21 +817,26 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
         }
       };
       video.onloadedmetadata = () => {
-        if (entry.closed || closed) return;
+        if (entry.closed || entry.errored || closed || video.error) return;
         applyPendingMediaProps();
       };
       video.onloadeddata = () => {
-        if (entry.closed || closed) return;
+        if (entry.closed || entry.errored || closed || video.error) return;
         applyPendingMediaProps();
         captureFrame(entry);
         tryPlay(entry);
       };
       video.onseeked = () => {
-        if (entry.closed || closed) return;
+        if (entry.closed || entry.errored || closed || video.error) return;
         captureFrame(entry);
       };
       video.onerror = () => {
-        if (entry.closed || closed) return;
+        if (entry.closed || entry.errored || closed) return;
+        entry.errored = true;
+        cancelFrameLoop(entry);
+        try {
+          video.pause?.();
+        } catch {}
         const code = video.error?.code ?? 0;
         const msg = video.error?.message || `media error code ${code}`;
         onError(pictureId, "UNSUPPORTED_VIDEO_CODEC", `failed to decode ${path}: ${msg}`);

@@ -210,3 +210,175 @@ fn infer_native_sav_version_and_mode_covers_wolf_2x_through_373_conservatively()
         );
     }
 }
+
+#[test]
+fn undecoded_video_overlay_uses_transparent_placeholder_until_first_frame_arrives() {
+    // Regression: decorative overlay MP4s (e.g. water shimmer drawn above the title screen) that
+    // fail `<video>` decode or have not produced frame 0 yet must upload transparent `[0, 0, 0, 0]`
+    // rather than opaque black `[0, 0, 0, 255]`, so background art remains visible across Normal,
+    // Add, and Multiply blends until a real decoded frame arrives.
+    for blend in [BlendMode::Normal, BlendMode::Add, BlendMode::Multiply] {
+        let mut bridge = WebHostBridge::new("scope:undecoded-video-transparent", 44100).unwrap();
+        let bg_color = [40u8, 120, 240, 255];
+        let mut scene = RenderScene::new(16, 16);
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(1),
+            texture: TextureRef::SolidWhite,
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            uv: UvRect::FULL,
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [
+                i16::from(bg_color[0]) - 255,
+                i16::from(bg_color[1]) - 255,
+                i16::from(bg_color[2]) - 255,
+            ],
+            blend: BlendMode::Normal,
+            masked: false,
+        });
+        scene.quads.push(DrawQuad {
+            layer: RenderLayer::UiPicture(801),
+            texture: TextureRef::Video {
+                picture_id: 801,
+                frame_index: 0,
+            },
+            geometry: QuadGeometry::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            uv: UvRect::FULL,
+            rotation: 0.0,
+            opacity: 255,
+            rgb_tint: [0, 0, 0],
+            blend,
+            masked: false,
+        });
+
+        bridge.render_scene(scene.clone()).unwrap();
+        assert_eq!(
+            bridge.screen_pixel_rgb(8, 8),
+            Some([bg_color[0], bg_color[1], bg_color[2]]),
+            "undecoded video overlay with {blend:?} must stay transparent in pixel readout"
+        );
+        let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+        assert_eq!(
+            shot.pixel(8, 8),
+            Some(bg_color),
+            "undecoded video overlay with {blend:?} must stay transparent and never black out scene"
+        );
+
+        // Once a real video frame is uploaded (Normal blend), it replaces the transparent placeholder.
+        if blend == BlendMode::Normal {
+            let green = [20u8, 220, 40, 255];
+            bridge
+                .renderer
+                .upload_rgba_texture(
+                    TextureRef::Video {
+                        picture_id: 801,
+                        frame_index: 1,
+                    },
+                    1,
+                    1,
+                    &green,
+                )
+                .unwrap();
+            scene.quads[1].texture = TextureRef::Video {
+                picture_id: 801,
+                frame_index: 1,
+            };
+            bridge.render_scene(scene).unwrap();
+            let shot2 = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+            assert_eq!(
+                shot2.pixel(8, 8),
+                Some(green),
+                "decoded video frame must render once uploaded"
+            );
+        }
+    }
+}
+
+#[test]
+fn report_video_error_evicts_pre_error_opaque_black_frame_and_restores_transparent_fallback() {
+    // Regression (ANGLE EGL): Chromium `<video>` may fire `loadeddata` with a solid opaque-black
+    // `[0, 0, 0, 255]` frame before `onerror` (`PIPELINE_ERROR_DECODE`). `report_video_error` must
+    // evict the stale texture from both the renderer and `gpu_video_textures` so the next render
+    // pass restores the transparent `[0, 0, 0, 0]` placeholder and background artwork stays visible.
+    let mut bridge = WebHostBridge::new("scope:video-error-evict", 44100).unwrap();
+    let bg_color = [40u8, 120, 240, 255];
+    let opaque_black = [0u8, 0, 0, 255];
+    let mut scene = RenderScene::new(16, 16);
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(1),
+        texture: TextureRef::SolidWhite,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        uv: UvRect::FULL,
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [
+            i16::from(bg_color[0]) - 255,
+            i16::from(bg_color[1]) - 255,
+            i16::from(bg_color[2]) - 255,
+        ],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(801),
+        texture: TextureRef::Video {
+            picture_id: 801,
+            frame_index: 1,
+        },
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        },
+        uv: UvRect::FULL,
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+
+    // Simulate Chromium uploading a solid opaque black frame on `loadeddata` before `onerror`.
+    bridge
+        .seed_video_texture_for_test(801, 1, 1, 1, &opaque_black)
+        .unwrap();
+    bridge.render_scene(scene.clone()).unwrap();
+    assert_eq!(bridge.screen_pixel_rgb(8, 8), Some([0, 0, 0]));
+
+    // Non-decode audio routing warning keeps existing video texture intact.
+    bridge.report_video_error(801, "VIDEO_AUDIO_ROUTE_ERROR", "audio route failed");
+    bridge.render_scene(scene.clone()).unwrap();
+    assert_eq!(bridge.screen_pixel_rgb(8, 8), Some([0, 0, 0]));
+
+    // Decode failure evicts the stale black frame so transparent placeholder restores background!
+    bridge.report_video_error(801, "UNSUPPORTED_VIDEO_CODEC", "PIPELINE_ERROR_DECODE");
+    assert!(!bridge.gpu_video_textures.contains_key(&801));
+    bridge.render_scene(scene).unwrap();
+    assert_eq!(
+        bridge.screen_pixel_rgb(8, 8),
+        Some([bg_color[0], bg_color[1], bg_color[2]]),
+        "pixel readout must show restored background after video decode error eviction"
+    );
+    let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    assert_eq!(
+        shot.pixel(8, 8),
+        Some(bg_color),
+        "screenshot must show restored background after video decode error eviction"
+    );
+}

@@ -383,7 +383,7 @@ pub(super) fn populate_scene_textures<T: TextureUploadTarget>(
         ctx.diagnostics,
     )?;
     for video_key in missing.video_keys {
-        target.upload_tex(video_key, 1, 1, &[0, 0, 0, 255])?;
+        target.upload_tex(video_key, 1, 1, &[0, 0, 0, 0])?;
     }
     upload_missing_image_paths(missing.missing_paths, target, ctx)?;
     populate_scene_text_overlays(scene, target, ctx)?;

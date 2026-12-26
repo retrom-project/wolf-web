@@ -270,7 +270,7 @@ fn populate_quad_textures(scene: &RenderScene, ctx: &mut ScenePopulateCtx<'_, '_
             } => insert_video_texture(
                 ctx.store,
                 ctx.host,
-                ctx.fallback_black,
+                ctx.fallback_blank,
                 ctx.warnings,
                 "video picture",
                 *picture_id,

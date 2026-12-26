@@ -857,3 +857,130 @@ fn window_title_and_native_sav_text_picture_import_apply_read_only_translation()
     assert!(engine.world.text_hook().is_some());
     assert_eq!(engine.display_window_title(), "汉化测试标题");
 }
+
+#[test]
+fn opcode_150_variant_2_handles_unexpanded_and_op122_pre_expanded_cself_templates() {
+    let hook = Arc::new(
+        TextHook::parse(&build_rthk(
+            TEXT_HOOK_FLAG_FONT_PRIORITY,
+            &[],
+            &[],
+            &[
+                ("フェイネスト", "费内斯特"),
+                (
+                    "\\sp[\\cself[31]]ここは精霊達の力でつくられた\n精霊の国「\\cself[8]」",
+                    "\\sp[\\cself[31]]这里是由精灵之力缔造的\n精灵之国「\\cself[8]」",
+                ),
+                (
+                    "\\s[0]は\\v[1]ダメージを受けた！",
+                    "受到了\\v[1]点伤害（\\s[0]）！",
+                ),
+                // Control-only placeholder entry MUST NOT become a wildcard template.
+                ("\\c[1]\\cself[5]\\c[0]", "\\c[2]\\cself[5]\\c[0]"),
+            ],
+        ))
+        .unwrap(),
+    );
+
+    let mut world = WorldState::new();
+    world.set_text_hook(Some(hook));
+    let ce_id = 785u32;
+    let ce_base = (ce_id * 100) as i32;
+    let ctx = VarContext {
+        common_event: Some(ce_id),
+        ..VarContext::default()
+    };
+    world.commons.set_number(ce_base + 31, 2);
+    world
+        .commons
+        .set_string(ce_base + 8, "フェイネスト".to_owned())
+        .unwrap();
+
+    // Pre-expand template into `cself[5]` just like WOLF `op=122` mode 0 does before `op=150`.
+    let pre_expanded = world
+        .expand_text(
+            "\\sp[\\cself[31]]ここは精霊達の力でつくられた\n精霊の国「\\cself[8]」",
+            ctx,
+        )
+        .unwrap();
+    assert_eq!(
+        pre_expanded,
+        "\\sp[2]ここは精霊達の力でつくられた\n精霊の国「フェイネスト」"
+    );
+    world
+        .commons
+        .set_string(ce_base + 5, pre_expanded.clone())
+        .unwrap();
+
+    let mut pictures = PictureManager::new(800, 600).unwrap();
+    let mut lib = ProgramLibrary::new();
+    let prog = ProgramId::Common(ce_id);
+    let pic_args = |pic_id: i32| vec![0x20, pic_id, 0, 1, 1, 1, 255, 16, 16, 100, 0, 0];
+    lib.register_program(
+        prog.clone(),
+        "ce785",
+        vec![
+            // 1. Direct unexpanded `op=150` variant 2 template containing `\cself[31]` + `\cself[8]`
+            raw_cmd(
+                150,
+                0,
+                &pic_args(10),
+                &["\\sp[\\cself[31]]ここは精霊達の力でつくられた\n精霊の国「\\cself[8]」"],
+            ),
+            // 2. Indirect `op=150` variant 2 displaying `op=122`-pre-expanded `\cself[5]`
+            raw_cmd(150, 0, &pic_args(11), &["\\f[20]\\cself[5]"]),
+        ],
+    );
+
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn_main_if_idle(prog, ctx, &lib).unwrap();
+    vm.tick(
+        &lib,
+        &mut world,
+        &InputState::default(),
+        &mut VmSubsystems {
+            pictures: Some(&mut pictures),
+            ..VmSubsystems::default()
+        },
+    )
+    .unwrap();
+
+    let scene = pictures.emit_render_scene(Vec::new()).unwrap();
+    let ov_direct = scene
+        .text_overlays
+        .iter()
+        .find(|ov| ov.picture_id == 10)
+        .expect("direct template text picture 10");
+    assert_eq!(
+        ov_direct.text,
+        "这里是由精灵之力缔造的\n精灵之国「费内斯特」"
+    );
+
+    let ov_indirect = scene
+        .text_overlays
+        .iter()
+        .find(|ov| ov.picture_id == 11)
+        .expect("pre-expanded text picture 11");
+    assert_eq!(
+        ov_indirect.text,
+        "这里是由精灵之力缔造的\n精灵之国「费内斯特」"
+    );
+
+    // Original `cself[5]` and `cself[8]` remain completely unmutated!
+    assert_eq!(world.commons.string(ce_base + 5), pre_expanded);
+    assert_eq!(world.commons.string(ce_base + 8), "フェイネスト");
+
+    // 3. Reordered placeholders (`\s[0]` & `\v[1]`) + control-only wildcard rejection.
+    let hook_ref = world.text_hook().unwrap();
+    assert_eq!(
+        hook_ref
+            .resolve_text("フェイネストは120ダメージを受けた！")
+            .as_deref(),
+        Some("受到了120点伤害（费内斯特）！")
+    );
+    assert_eq!(
+        hook_ref.resolve_text("\\c[1]未知の未翻訳テキスト\\c[0]"),
+        None,
+        "control-only placeholder entry must never rewrite arbitrary colored strings"
+    );
+}

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use wolf_core::engine::{EngineConfig, TickOutput, WolfEngine};
 use wolf_core::host::{ExecutionMode, InMemorySaveStore, InputState};
 use wolf_core::render_scene::RenderScene;
+use wolf_data::TextEncoding;
 
 use crate::boot::{
     CliCaptureHistory, DirSaveStore, EnterGameplayDriver, InvariantReport, InvariantViolation,
@@ -41,6 +42,8 @@ pub struct StressOptions {
     pub enter_gameplay: bool,
     /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
     pub dxa_keys: Vec<String>,
+    /// Explicit text encoding override for parsing project data (`--encoding`).
+    pub encoding: TextEncoding,
 }
 
 impl Default for StressOptions {
@@ -56,6 +59,7 @@ impl Default for StressOptions {
             check_picture_flicker: true,
             enter_gameplay: false,
             dxa_keys: Vec::new(),
+            encoding: TextEncoding::Auto,
         }
     }
 }
@@ -432,9 +436,11 @@ fn boot_stress_engine(
     dir_saves: &mut Option<DirSaveStore>,
     mem_saves: &mut InMemorySaveStore,
     mode: ExecutionMode,
+    encoding: TextEncoding,
 ) -> Result<WolfEngine, wolf_core::engine::EngineError> {
     let cfg = EngineConfig {
         execution_mode: mode,
+        text_encoding: encoding,
         ..EngineConfig::default()
     };
     if let Some(ds) = dir_saves.as_mut() {
@@ -459,23 +465,28 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
         None => None,
     };
     let mut mem_saves = InMemorySaveStore::new();
-    let mut engine =
-        match boot_stress_engine(&mut host, &mut dir_saves, &mut mem_saves, options.mode) {
-            Ok(e) => e,
-            Err(err) => {
-                return Ok(StressGameReport {
-                    label,
-                    boot_ok: false,
-                    ticks_requested: options.ticks,
-                    ticks_completed: 0,
-                    final_map_id: None,
-                    final_player_tile: None,
-                    exit_requested: false,
-                    error: Some(err.to_string()),
-                    stress: StressInvariantReport::default(),
-                });
-            }
-        };
+    let mut engine = match boot_stress_engine(
+        &mut host,
+        &mut dir_saves,
+        &mut mem_saves,
+        options.mode,
+        options.encoding,
+    ) {
+        Ok(e) => e,
+        Err(err) => {
+            return Ok(StressGameReport {
+                label,
+                boot_ok: false,
+                ticks_requested: options.ticks,
+                ticks_completed: 0,
+                final_map_id: None,
+                final_player_tile: None,
+                exit_requested: false,
+                error: Some(err.to_string()),
+                stress: StressInvariantReport::default(),
+            });
+        }
+    };
 
     host.bind_game_font_slots(&engine.game_config);
     let initial_map_id = engine.scene.as_ref().map(|s| s.map_id);

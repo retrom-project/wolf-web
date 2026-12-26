@@ -40,51 +40,21 @@ enum Command {
     },
     StressGame {
         path: PathBuf,
-        ticks: u64,
-        mode: ExecutionMode,
-        input_script: InputScript,
-        fallback_font: Option<PathBuf>,
-        save_dir: Option<PathBuf>,
+        options: Box<StressOptions>,
         strict_flicker: bool,
-        enter_gameplay: bool,
     },
     StressCorpus {
         dir: PathBuf,
-        ticks: u64,
-        mode: ExecutionMode,
-        input_script: InputScript,
-        fallback_font: Option<PathBuf>,
+        options: Box<StressOptions>,
         strict_flicker: bool,
-        enter_gameplay: bool,
     },
     BootGame {
         path: PathBuf,
-        ticks: u64,
-        mode: ExecutionMode,
-        dump_frame: Option<PathBuf>,
-        dump_dir: Option<PathBuf>,
-        dump_ticks: BTreeSet<u64>,
-        input_script: InputScript,
-        fallback_font: Option<PathBuf>,
-        save_dir: Option<PathBuf>,
-        check_invariants: bool,
-        enter_gameplay: bool,
-        trace_waits: bool,
-        stuck_ticks: u64,
-        stuck_dump: Option<PathBuf>,
+        options: Box<BootOptions>,
     },
     BootCorpus {
         dir: PathBuf,
-        ticks: u64,
-        mode: ExecutionMode,
-        dump_dir: Option<PathBuf>,
-        dump_ticks: BTreeSet<u64>,
-        input_script: InputScript,
-        fallback_font: Option<PathBuf>,
-        check_invariants: bool,
-        enter_gameplay: bool,
-        trace_waits: bool,
-        stuck_ticks: u64,
+        options: Box<BootCorpusOptions>,
     },
     BuildSynthGame {
         output: PathBuf,
@@ -316,13 +286,17 @@ fn build_command(subcmd: &str, path: PathBuf, flags: ParsedFlags) -> Result<Comm
         "stress-game" | "boot-game" if subcmd == "stress-game" || stress_invariants => {
             Ok(Command::StressGame {
                 path,
-                ticks,
-                mode,
-                input_script,
-                fallback_font,
-                save_dir,
+                options: Box::new(StressOptions {
+                    ticks,
+                    mode,
+                    encoding,
+                    input_script,
+                    fallback_font,
+                    save_dir,
+                    enter_gameplay,
+                    ..StressOptions::default()
+                }),
                 strict_flicker: check_invariants,
-                enter_gameplay,
             })
         }
         "stress-corpus" | "boot-corpus" if subcmd == "stress-corpus" || stress_invariants => {
@@ -331,29 +305,37 @@ fn build_command(subcmd: &str, path: PathBuf, flags: ParsedFlags) -> Result<Comm
             }
             Ok(Command::StressCorpus {
                 dir: path,
-                ticks,
-                mode,
-                input_script,
-                fallback_font,
+                options: Box::new(StressOptions {
+                    ticks,
+                    mode,
+                    encoding,
+                    input_script,
+                    fallback_font,
+                    enter_gameplay,
+                    ..StressOptions::default()
+                }),
                 strict_flicker: check_invariants,
-                enter_gameplay,
             })
         }
         "boot-game" => Ok(Command::BootGame {
             path,
-            ticks,
-            mode,
-            dump_frame,
-            dump_dir,
-            dump_ticks,
-            input_script,
-            fallback_font,
-            save_dir,
-            check_invariants,
-            enter_gameplay,
-            trace_waits,
-            stuck_ticks,
-            stuck_dump,
+            options: Box::new(BootOptions {
+                ticks,
+                mode,
+                dump_frame,
+                dump_dir,
+                dump_ticks,
+                input_script,
+                fallback_font,
+                save_dir,
+                check_invariants,
+                enter_gameplay,
+                trace_waits,
+                stuck_ticks,
+                stuck_dump,
+                dxa_keys: Vec::new(),
+                encoding,
+            }),
         }),
         "boot-corpus" => {
             if save_dir.is_some() {
@@ -361,16 +343,20 @@ fn build_command(subcmd: &str, path: PathBuf, flags: ParsedFlags) -> Result<Comm
             }
             Ok(Command::BootCorpus {
                 dir: path,
-                ticks,
-                mode,
-                dump_dir,
-                dump_ticks,
-                input_script,
-                fallback_font,
-                check_invariants,
-                enter_gameplay,
-                trace_waits,
-                stuck_ticks,
+                options: Box::new(BootCorpusOptions {
+                    ticks,
+                    mode,
+                    dump_dir,
+                    dump_ticks,
+                    input_script,
+                    fallback_font,
+                    check_invariants,
+                    enter_gameplay,
+                    trace_waits,
+                    stuck_ticks,
+                    dxa_keys: Vec::new(),
+                    encoding,
+                }),
             })
         }
         other => Err(format!("unknown subcommand: {other}\n\n{}", usage())),
@@ -446,10 +432,10 @@ fn usage() -> String {
      wolf-cli inspect-corpus <dir-of-zips> [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
      wolf-cli audit-game <dir-or-zip> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
      wolf-cli audit-corpus <dir-of-zips> [--check-invariants] [--json] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--dxa-key <str>]\n  \
-     wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
-     wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
-     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--stuck-dump <path.json>] [--check-invariants] [--stress-invariants] [--json]\n  \
-     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--check-invariants] [--stress-invariants] [--json]\n  \
+     wolf-cli stress-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
+     wolf-cli stress-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--font <path.ttf>] [--dxa-key <str>] [--check-invariants] [--json]\n  \
+     wolf-cli boot-game <dir-or-zip> [--ticks 300] [--mode strict|compat] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-frame <path.png>] [--dump-dir <dir>] [--font <path.ttf>] [--save-dir <dir>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--stuck-dump <path.json>] [--check-invariants] [--stress-invariants] [--json]\n  \
+     wolf-cli boot-corpus <dir-of-zips> [--ticks 300] [--mode strict|compat] [--encoding auto|utf8|cp932|gbk|big5|cp1252] [--enter-gameplay] [--input-script <tick:action:hold,...>] [--dump-ticks <t1,t2,...>] [--dump-dir <dir>] [--font <path.ttf>] [--dxa-key <str>] [--trace-waits] [--stuck-ticks <N>] [--check-invariants] [--stress-invariants] [--json]\n  \
      wolf-cli build-synth-game --output <path.zip> [--bgm-seconds 4] [--json]\n\n\
      Modes:\n  \
      --mode compat (default): native-tolerant execution; degrades dangling DB/CE references and aggregates repeated diagnostics.\n  \
@@ -519,107 +505,29 @@ fn execute_command(args: CliArgs) -> ExitCode {
         } => run_audit_corpus(&dir, encoding, &dxa_keys, json, check_invariants),
         Command::StressGame {
             path,
-            ticks,
-            mode,
-            input_script,
-            fallback_font,
-            save_dir,
+            mut options,
             strict_flicker,
-            enter_gameplay,
         } => {
-            let opts = StressOptions {
-                ticks,
-                mode,
-                input_script,
-                fallback_font,
-                save_dir,
-                enter_gameplay,
-                dxa_keys,
-                ..StressOptions::default()
-            };
-            run_stress_game(&path, &opts, json, strict_flicker)
+            options.dxa_keys = dxa_keys;
+            run_stress_game(&path, &options, json, strict_flicker)
         }
         Command::StressCorpus {
             dir,
-            ticks,
-            mode,
-            input_script,
-            fallback_font,
+            mut options,
             strict_flicker,
-            enter_gameplay,
         } => {
-            let opts = StressOptions {
-                ticks,
-                mode,
-                input_script,
-                fallback_font,
-                enter_gameplay,
-                dxa_keys,
-                ..StressOptions::default()
-            };
-            run_stress_corpus(&dir, &opts, json, strict_flicker)
+            options.dxa_keys = dxa_keys;
+            run_stress_corpus(&dir, &options, json, strict_flicker)
         }
-        Command::BootGame {
-            path,
-            ticks,
-            mode,
-            dump_frame,
-            dump_dir,
-            dump_ticks,
-            input_script,
-            fallback_font,
-            save_dir,
-            check_invariants,
-            enter_gameplay,
-            trace_waits,
-            stuck_ticks,
-            stuck_dump,
-        } => {
-            let opts = BootOptions {
-                ticks,
-                mode,
-                dump_frame,
-                dump_dir,
-                dump_ticks,
-                input_script,
-                fallback_font,
-                save_dir,
-                check_invariants,
-                enter_gameplay,
-                trace_waits,
-                stuck_ticks,
-                stuck_dump,
-                dxa_keys,
-            };
-            run_boot_game(&path, &opts, json, check_invariants)
+        Command::BootGame { path, mut options } => {
+            options.dxa_keys = dxa_keys;
+            let check_invariants = options.check_invariants;
+            run_boot_game(&path, &options, json, check_invariants)
         }
-        Command::BootCorpus {
-            dir,
-            ticks,
-            mode,
-            dump_dir,
-            dump_ticks,
-            input_script,
-            fallback_font,
-            check_invariants,
-            enter_gameplay,
-            trace_waits,
-            stuck_ticks,
-        } => {
-            let opts = BootCorpusOptions {
-                ticks,
-                mode,
-                dump_dir,
-                dump_ticks,
-                input_script,
-                fallback_font,
-                check_invariants,
-                enter_gameplay,
-                trace_waits,
-                stuck_ticks,
-                dxa_keys,
-            };
-            run_boot_corpus(&dir, &opts, json, check_invariants)
+        Command::BootCorpus { dir, mut options } => {
+            options.dxa_keys = dxa_keys;
+            let check_invariants = options.check_invariants;
+            run_boot_corpus(&dir, &options, json, check_invariants)
         }
         Command::BuildSynthGame {
             output,

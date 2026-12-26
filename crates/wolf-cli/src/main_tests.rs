@@ -10,10 +10,7 @@ fn parse_args_supports_check_invariants_on_boot_subcommands() {
     .expect("parse boot-game");
     assert!(matches!(
         game.command,
-        Command::BootGame {
-            check_invariants: true,
-            ..
-        }
+        Command::BootGame { ref options, .. } if options.check_invariants
     ));
 
     let audit = parse_args(
@@ -33,7 +30,7 @@ fn parse_args_supports_check_invariants_on_boot_subcommands() {
     .expect("parse stress-corpus");
     assert!(matches!(
         stress.command,
-        Command::StressCorpus { ticks: 60, .. }
+        Command::StressCorpus { ref options, .. } if options.ticks == 60
     ));
 
     let boot_stress = parse_args(
@@ -59,11 +56,8 @@ fn parse_args_supports_check_invariants_on_boot_subcommands() {
     .expect("parse boot-corpus");
     assert!(matches!(
         corpus.command,
-        Command::BootCorpus {
-            ticks: 120,
-            check_invariants: true,
-            ..
-        }
+        Command::BootCorpus { ref options, .. }
+            if options.ticks == 120 && options.check_invariants
     ));
 
     assert!(
@@ -103,12 +97,10 @@ fn parse_args_supports_check_invariants_on_boot_subcommands() {
     .expect("parse boot-corpus --enter-gameplay");
     assert!(matches!(
         gp_default.command,
-        Command::BootCorpus {
-            ticks: DEFAULT_ENTER_GAMEPLAY_TICKS,
-            enter_gameplay: true,
-            check_invariants: true,
-            ..
-        }
+        Command::BootCorpus { ref options, .. }
+            if options.ticks == DEFAULT_ENTER_GAMEPLAY_TICKS
+                && options.enter_gameplay
+                && options.check_invariants
     ));
 
     let gp_custom = parse_args(
@@ -126,11 +118,8 @@ fn parse_args_supports_check_invariants_on_boot_subcommands() {
     .expect("parse stress-game --enter-gameplay --ticks 600");
     assert!(matches!(
         gp_custom.command,
-        Command::StressGame {
-            ticks: 600,
-            enter_gameplay: true,
-            ..
-        }
+        Command::StressGame { ref options, .. }
+            if options.ticks == 600 && options.enter_gameplay
     ));
 
     assert!(
@@ -229,4 +218,63 @@ fn parse_args_supports_build_synth_game() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn parse_args_wires_encoding_into_boot_and_stress_subcommands() {
+    let boot_game = parse_args(
+        ["wolf-cli", "boot-game", "game.zip", "--encoding", "gbk"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .expect("parse boot-game --encoding gbk");
+    assert!(matches!(
+        boot_game.command,
+        Command::BootGame { ref options, .. } if options.encoding == TextEncoding::Gbk
+    ));
+
+    let boot_corpus = parse_args(
+        [
+            "wolf-cli",
+            "boot-corpus",
+            "/tmp/corpus",
+            "--encoding",
+            "big5",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )
+    .expect("parse boot-corpus --encoding big5");
+    assert!(matches!(
+        boot_corpus.command,
+        Command::BootCorpus { ref options, .. } if options.encoding == TextEncoding::Big5
+    ));
+
+    let stress_game = parse_args(
+        ["wolf-cli", "stress-game", "game.zip", "--encoding", "cp932"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .expect("parse stress-game --encoding cp932");
+    assert!(matches!(
+        stress_game.command,
+        Command::StressGame { ref options, .. } if options.encoding == TextEncoding::Cp932
+    ));
+
+    let stress_corpus = parse_args(
+        [
+            "wolf-cli",
+            "stress-corpus",
+            "/tmp/corpus",
+            "--encoding",
+            "cp1252",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )
+    .expect("parse stress-corpus --encoding cp1252");
+    assert!(matches!(
+        stress_corpus.command,
+        Command::StressCorpus { ref options, .. } if options.encoding == TextEncoding::Cp1252
+    ));
 }

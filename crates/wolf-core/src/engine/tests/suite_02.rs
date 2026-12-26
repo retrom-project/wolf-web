@@ -1017,3 +1017,63 @@ fn detect_project_cjk_hint_respects_chinese_game_header_and_cp932_keeps_jp_ui_la
     .unwrap();
     assert!(world_zh.ascii_ui_labels);
 }
+
+#[test]
+fn engine_config_text_encoding_defaults_for_serde_and_overrides_boot_decoding() {
+    use wolf_data::TextEncoding;
+
+    // 1. Backward-compatible serde deserialization when `text_encoding` is absent.
+    let legacy_json = r#"{
+        "execution_mode": "Compat",
+        "instruction_budget_per_tick": 10000,
+        "initial_rng_seed": 1,
+        "fallback_viewport": [640, 480],
+        "window_skin_path": null
+    }"#;
+    let decoded_cfg: EngineConfig =
+        serde_json::from_str(legacy_json).expect("deserialize legacy EngineConfig JSON");
+    assert_eq!(decoded_cfg.text_encoding, TextEncoding::Auto);
+
+    // 2. Explicit `text_encoding` overrides legacy non-UTF-8 `Game.dat` decoding on boot.
+    //    `0xBA 0xBA 0xD7 0xD6` is valid GBK ("汉字") and valid CP932 ("ｺｺﾗﾖ").
+    let mut cfg_bytes = vec![0u8; 42];
+    cfg_bytes[0] = 16;
+    cfg_bytes[4] = 60;
+    let mut game_dat = build_game_dat(&cfg_bytes, "XXXX", 320, 240, 220);
+    // Flip header byte 9 (`0x55` -> `0x00`) to mark non-UTF-8 WOLF 2.x `Game.dat`.
+    game_dat[9] = 0x00;
+    let title_pos = game_dat
+        .windows(4)
+        .position(|w| w == b"XXXX")
+        .expect("locate title placeholder");
+    game_dat[title_pos..title_pos + 4].copy_from_slice(&[0xBA, 0xBA, 0xD7, 0xD6]);
+
+    let files = build_minimal_boot_files(game_dat);
+    let mut saves = InMemorySaveStore::default();
+
+    let mut assets_gbk = MiniAssets::new(files.clone());
+    let eng_gbk = WolfEngine::boot(
+        &mut assets_gbk,
+        &mut saves,
+        EngineConfig {
+            text_encoding: TextEncoding::Gbk,
+            ..EngineConfig::default()
+        },
+    )
+    .expect("boot with explicit GBK");
+    assert_eq!(eng_gbk.inferred_encoding(), TextEncoding::Gbk);
+    assert_eq!(eng_gbk.game_config.title.as_str(), "汉字");
+
+    let mut assets_cp932 = MiniAssets::new(files);
+    let eng_cp932 = WolfEngine::boot(
+        &mut assets_cp932,
+        &mut saves,
+        EngineConfig {
+            text_encoding: TextEncoding::Cp932,
+            ..EngineConfig::default()
+        },
+    )
+    .expect("boot with explicit CP932");
+    assert_eq!(eng_cp932.inferred_encoding(), TextEncoding::Cp932);
+    assert_eq!(eng_cp932.game_config.title.as_str(), "ｺｺﾗﾖ");
+}

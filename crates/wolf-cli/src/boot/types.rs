@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use wolf_core::host::ExecutionMode;
 use wolf_core::stuck::{DEFAULT_STUCK_DETECT_TICKS, StuckReport};
+use wolf_data::TextEncoding;
 
 use crate::input_script::InputScript;
 
@@ -34,6 +35,8 @@ pub struct BootOptions {
     pub stuck_dump: Option<PathBuf>,
     /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
     pub dxa_keys: Vec<String>,
+    /// Explicit text encoding override for parsing project data (`--encoding`).
+    pub encoding: TextEncoding,
 }
 
 impl Default for BootOptions {
@@ -53,6 +56,7 @@ impl Default for BootOptions {
             stuck_ticks: DEFAULT_STUCK_DETECT_TICKS,
             stuck_dump: None,
             dxa_keys: Vec::new(),
+            encoding: TextEncoding::Auto,
         }
     }
 }
@@ -75,6 +79,8 @@ pub struct BootCorpusOptions {
     pub stuck_ticks: u64,
     /// Optional caller-supplied custom DXA v8 key strings (`--dxa-key`).
     pub dxa_keys: Vec<String>,
+    /// Explicit text encoding override for parsing project data (`--encoding`).
+    pub encoding: TextEncoding,
 }
 
 impl Default for BootCorpusOptions {
@@ -91,6 +97,7 @@ impl Default for BootCorpusOptions {
             trace_waits: false,
             stuck_ticks: DEFAULT_STUCK_DETECT_TICKS,
             dxa_keys: Vec::new(),
+            encoding: TextEncoding::Auto,
         }
     }
 }

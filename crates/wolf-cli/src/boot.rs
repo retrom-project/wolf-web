@@ -432,6 +432,7 @@ pub fn boot_game(path: &Path, options: &BootOptions) -> Result<BootReport, Strin
     let engine_cfg = EngineConfig {
         execution_mode: options.mode,
         stuck_detect_ticks: options.stuck_ticks,
+        text_encoding: options.encoding,
         ..EngineConfig::default()
     };
 
@@ -657,6 +658,7 @@ pub fn boot_corpus_with_options(
             stuck_ticks: options.stuck_ticks,
             stuck_dump: None,
             dxa_keys: options.dxa_keys.clone(),
+            encoding: options.encoding,
         };
         let passive_boot = options.input_script.events.is_empty() && !options.enter_gameplay;
         let report = match boot_game(target, &opts) {

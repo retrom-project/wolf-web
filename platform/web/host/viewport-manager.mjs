@@ -322,6 +322,7 @@ const PSEUDO_FS_STYLES = {
 export function createViewportManager(canvas, config = {}) {
   const doc = canvas?.ownerDocument || globalThis.document || null;
   const win = doc?.defaultView || globalThis;
+  let explicitScalingMode = config.scalingMode !== undefined && config.scalingMode !== null;
   let scalingMode = normalizeScalingMode(config.scalingMode);
   const maxDevicePixelRatio =
     Number.isFinite(config.maxDevicePixelRatio) && config.maxDevicePixelRatio > 0
@@ -391,34 +392,33 @@ export function createViewportManager(canvas, config = {}) {
       maxDevicePixelRatio,
     });
     if (hasCanvasStyle) {
+      const inFullscreen = isFullscreen();
       canvas.style.aspectRatio = `${logicalSize.width} / ${logicalSize.height}`;
-      if (scalingMode === "stretch") {
-        canvas.style.objectFit = "fill";
-        canvas.style.objectPosition = "50% 50%";
-        canvas.style.imageRendering = savedCanvasStyles?.imageRendering ?? "";
-        if (pseudoFullscreen || isNativeFullscreen()) {
-          canvas.style.width = "100%";
-          canvas.style.height = "100%";
-        }
+      if (!explicitScalingMode && !inFullscreen) {
+        canvas.style.objectFit = savedCanvasStyles.objectFit ?? "";
+        canvas.style.objectPosition = savedCanvasStyles.objectPosition ?? "";
+        canvas.style.imageRendering = savedCanvasStyles.imageRendering ?? "";
+        canvas.style.width = savedCanvasStyles.width ?? "";
+        canvas.style.height = savedCanvasStyles.height ?? "";
       } else if (scalingMode === "integer") {
         canvas.style.objectFit = "contain";
         canvas.style.objectPosition = "50% 50%";
-        canvas.style.imageRendering = layout.pixelated ? "pixelated" : savedCanvasStyles?.imageRendering ?? "";
+        canvas.style.imageRendering = layout.pixelated
+          ? "pixelated"
+          : savedCanvasStyles.imageRendering ?? "";
         if (layout.effectiveMode === "integer") {
           canvas.style.width = `${layout.cssWidth}px`;
           canvas.style.height = `${layout.cssHeight}px`;
         } else {
-          canvas.style.width = "100%";
-          canvas.style.height = "100%";
+          canvas.style.width = inFullscreen ? "100%" : savedCanvasStyles.width ?? "";
+          canvas.style.height = inFullscreen ? "100%" : savedCanvasStyles.height ?? "";
         }
       } else {
-        canvas.style.objectFit = "contain";
+        canvas.style.objectFit = scalingMode === "stretch" ? "fill" : "contain";
         canvas.style.objectPosition = "50% 50%";
-        canvas.style.imageRendering = savedCanvasStyles?.imageRendering ?? "";
-        if (pseudoFullscreen || isNativeFullscreen()) {
-          canvas.style.width = "100%";
-          canvas.style.height = "100%";
-        }
+        canvas.style.imageRendering = savedCanvasStyles.imageRendering ?? "";
+        canvas.style.width = inFullscreen ? "100%" : savedCanvasStyles.width ?? "";
+        canvas.style.height = inFullscreen ? "100%" : savedCanvasStyles.height ?? "";
       }
     }
     config.onLayout?.(layout);
@@ -524,10 +524,6 @@ export function createViewportManager(canvas, config = {}) {
       }
     }
     deactivatePseudoFullscreen();
-    if (hasCanvasStyle && savedCanvasStyles && scalingMode !== "integer") {
-      canvas.style.width = savedCanvasStyles.width ?? "";
-      canvas.style.height = savedCanvasStyles.height ?? "";
-    }
     applyLayout();
     return false;
   }
@@ -559,6 +555,7 @@ export function createViewportManager(canvas, config = {}) {
     getEffectiveDpr,
     getScalingMode: () => scalingMode,
     setScalingMode(next) {
+      explicitScalingMode = next !== undefined && next !== null;
       scalingMode = normalizeScalingMode(next);
       return applyLayout();
     },

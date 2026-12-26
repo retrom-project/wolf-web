@@ -51,8 +51,10 @@ import {
   createHostCommandDispatcher,
 } from "../platform/web/worker/host-command-dispatch.mjs";
 import {
+  applyViewportLayout,
   createLazyAssetBridge,
   negotiateRendererPreference,
+  resolveBootViewport,
 } from "../platform/web/worker/asset-bootstrap.mjs";
 import {
   createAssetLoader,
@@ -3745,4 +3747,483 @@ test("Batch C (3 & 4): safe-area-inset avoidance on virtual keys & dialogs, sess
     const lines = src.split("\n").length;
     assert.ok(lines <= 600, `${rel} exceeded 600 lines (${lines})`);
   }
+});
+
+test("Batch C audit fixes: subpixel integer pointer mapping, maxDevicePixelRatio boot/worker wire, Escape & mode-switch style restoration, and concurrent cache.put streaming", async () => {
+  const vm = await import("node:vm");
+
+  // 1. Subpixel rounding & border-box pointer mapping in "integer" mode via wolf.mjs create() (no double-boxing).
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") {
+        worker.emit({type: "size", width: 320, height: 240});
+        worker.emit({
+          type: "started",
+          backend: "webgl2",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      }
+    },
+    async ({makeCanvas, postedToWorker}) => {
+      const canvasListeners = new Map();
+      const c = makeCanvas();
+      c.parentElement = {
+        style: {position: ""},
+        dataset: {},
+        getBoundingClientRect: () => ({width: 800, height: 600}),
+      };
+      let rect = {left: 80.0078125, top: 60.00390625, width: 639.984375, height: 479.98828125};
+      let computedStyle = {
+        objectFit: "contain",
+        objectPosition: "50% 50%",
+        borderLeftWidth: "0px",
+        borderRightWidth: "0px",
+        borderTopWidth: "0px",
+        borderBottomWidth: "0px",
+        paddingLeft: "0px",
+        paddingRight: "0px",
+        paddingTop: "0px",
+        paddingBottom: "0px",
+      };
+      c.ownerDocument.defaultView.devicePixelRatio = 3;
+      c.ownerDocument.defaultView.getComputedStyle = () => computedStyle;
+      c.getBoundingClientRect = () => rect;
+      c.addEventListener = (name, fn) => {
+        if (!canvasListeners.has(name)) canvasListeners.set(name, []);
+        canvasListeners.get(name).push(fn);
+      };
+      c.removeEventListener = (name, fn) => {
+        const list = canvasListeners.get(name);
+        if (list) canvasListeners.set(name, list.filter(f => f !== fn));
+      };
+
+      const layoutCallbacks = [];
+      const session = await create({
+        canvas: c,
+        files: [],
+        readFile: async () => new Uint8Array(),
+        scalingMode: "integer",
+        maxDevicePixelRatio: 2,
+        virtualKeys: false,
+        onLayout: layout => layoutCallbacks.push(layout),
+      });
+      try {
+        assert.equal(c.style.width, "640px");
+        assert.equal(c.style.height, "480px");
+        assert.equal(c.style.imageRendering, "pixelated");
+        const startMsg = postedToWorker.find(p => p.msg.type === "start")?.msg;
+        assert.equal(startMsg.devicePixelRatio, 3);
+        assert.equal(startMsg.maxDevicePixelRatio, 2);
+        assert.ok(layoutCallbacks.length >= 1 && layoutCallbacks[0].effectiveDpr === 2);
+        assert.ok(
+          postedToWorker.some(
+            p => p.msg.type === "viewport-layout" && p.msg.effectiveDpr === 2 && p.msg.backingWidth === 1280,
+          ),
+          "viewport layout updates must be forwarded to worker with clamped DPR",
+        );
+
+        const fireDown = (clientX, clientY) => {
+          for (const fn of canvasListeners.get("pointerdown") || []) {
+            fn({
+              pointerType: "mouse",
+              pointerId: 1,
+              clientX,
+              clientY,
+              buttons: 1,
+              button: 0,
+              isTrusted: false,
+              preventDefault() {},
+            });
+          }
+          return postedToWorker.filter(p => p.msg.type === "input" && p.msg.input?.kind === "pointer").at(-1)?.msg.input;
+        };
+
+        // Top-left, center, and bottom-right on subpixel 639.984375x479.98828125 canvas must all map inside edge-to-edge.
+        const tl = fireDown(rect.left + 0.5, rect.top + 0.5);
+        assert.equal(tl.inside, true);
+        assert.ok(tl.x >= 0 && tl.x < 1 && tl.y >= 0 && tl.y < 1, `bad top-left mapping: ${JSON.stringify(tl)}`);
+        const mid = fireDown(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        assert.equal(mid.inside, true);
+        assert.ok(Math.abs(mid.x - 160) < 0.5 && Math.abs(mid.y - 120) < 0.5, `bad center mapping: ${JSON.stringify(mid)}`);
+        const br = fireDown(rect.left + rect.width - 0.5, rect.top + rect.height - 0.5);
+        assert.equal(br.inside, true);
+        assert.ok(br.x > 318 && br.y > 238, `bad bottom-right mapping: ${JSON.stringify(br)}`);
+
+        // Border-box 2px border reduces content box to 636x476 (drawn 634.67x476 centered at 82.67, 62) -> must NOT drop to 1x (320x240)!
+        rect = {left: 80, top: 60, width: 640, height: 480};
+        computedStyle = {...computedStyle, borderLeftWidth: "2px", borderRightWidth: "2px", borderTopWidth: "2px", borderBottomWidth: "2px"};
+        const bordered = fireDown(83, 62.5);
+        assert.equal(bordered.inside, true);
+        assert.ok(bordered.x >= 0 && bordered.x < 1 && bordered.y >= 0 && bordered.y < 1);
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
+  // 2. resolveBootViewport + full wolf-worker.mjs start & viewport-layout wire honors maxDevicePixelRatio.
+  const sess320 = {
+    viewport_width: () => 320,
+    viewport_height: () => 240,
+    backing_width: () => 640,
+    backing_height: () => 480,
+  };
+  assert.deepEqual(resolveBootViewport(sess320, {}), {initialWidth: 640, initialHeight: 480});
+  assert.deepEqual(resolveBootViewport(sess320, {devicePixelRatio: 3, maxDevicePixelRatio: 1}), {
+    initialWidth: 320,
+    initialHeight: 240,
+  });
+  assert.deepEqual(resolveBootViewport(sess320, {devicePixelRatio: 1.5, maxDevicePixelRatio: 2}), {
+    initialWidth: 480,
+    initialHeight: 360,
+  });
+  assert.deepEqual(
+    resolveBootViewport(
+      {...sess320, backing_width: () => 960, backing_height: () => 720},
+      {devicePixelRatio: 3, maxDevicePixelRatio: 2},
+    ),
+    {initialWidth: 640, initialHeight: 480},
+  );
+  const layoutCalls = [];
+  assert.deepEqual(
+    applyViewportLayout(
+      {set_viewport_layout: (w, h, dpr) => layoutCalls.push({w, h, dpr})},
+      {backingWidth: 640.4, backingHeight: 480.2, effectiveDpr: 2},
+    ),
+    {effectiveDpr: 2, backingWidth: 640, backingHeight: 480},
+  );
+  assert.deepEqual(layoutCalls, [{w: 640, h: 480, dpr: 2}]);
+
+  const workerSrc = await loadInlinedWorkerSource("file:///wolf-worker.mjs");
+  const runWorkerBoot = async extraStart => {
+    const attachArgs = [];
+    const workerLayouts = [];
+    const posted = [];
+    class BootSession {
+      mount_sab_files() { return "{}"; }
+      has_game_dat() { return true; }
+      autoload_vfs_fonts() {}
+      font_face_count() { return 1; }
+      boot_game() { return "{}"; }
+      target_fps() { return 60; }
+      viewport_width() { return 320; }
+      viewport_height() { return 240; }
+      backing_width() { return 640; }
+      backing_height() { return 480; }
+      async attach_canvas(_c, w, h, pref) {
+        attachArgs.push({w, h, pref});
+        return "software2d";
+      }
+      set_viewport_layout(w, h, dpr) {
+        workerLayouts.push({w, h, dpr});
+      }
+      step_frame() { return 1; }
+      render_audio(out) { out.fill(0); }
+      cursor_visible() { return true; }
+      poll_text_input_json() { return ""; }
+      take_video_commands_json() { return ""; }
+      take_stuck_reports_json() { return ""; }
+      needs_fallback_font() { return false; }
+      needs_soundfont() { return false; }
+      exit_requested() { return false; }
+      save_status_json() { return '{"progress":false,"revision":"0","changed":false}'; }
+      is_fallback_font_registered() { return false; }
+      close() {}
+      free() {}
+    }
+    const sandbox = {
+      SharedArrayBuffer,
+      Int32Array,
+      Uint8Array,
+      Float32Array,
+      Atomics,
+      Map,
+      Number,
+      Math,
+      String,
+      Boolean,
+      Array,
+      JSON,
+      Error,
+      Promise,
+      performance,
+      console,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      postMessage: m => posted.push(m),
+      onmessage: null,
+      __wolfBundledWasmInit: async () => {},
+      __wolfBundledWolfWebSession: BootSession,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(workerSrc, sandbox);
+    await sandbox.onmessage({
+      data: {
+        type: "start",
+        files: [],
+        canvas: {},
+        shared: new SharedArrayBuffer(16 + 1024),
+        audioSab: new SharedArrayBuffer(64 * 1024),
+        audioPort: {set onmessage(_) {}, close() {}},
+        wasmURL: "wolf.wasm",
+        renderer: "software2d",
+        ...extraStart,
+      },
+    });
+    await sandbox.onmessage({
+      data: {type: "viewport-layout", effectiveDpr: 1, backingWidth: 320, backingHeight: 240},
+    });
+    await sandbox.onmessage({data: {type: "close"}});
+    assert.equal(posted.some(m => m.type === "failure"), false);
+    return {attachArgs, workerLayouts};
+  };
+  const defaultBoot = await runWorkerBoot({});
+  assert.deepEqual(defaultBoot.attachArgs, [{w: 640, h: 480, pref: "software2d"}]);
+  const cappedBoot = await runWorkerBoot({devicePixelRatio: 3, maxDevicePixelRatio: 1});
+  assert.deepEqual(cappedBoot.attachArgs, [{w: 320, h: 240, pref: "software2d"}]);
+  assert.deepEqual(cappedBoot.workerLayouts, [{w: 320, h: 240, dpr: 1}]);
+
+  // 3. Escape/fullscreenchange style restoration, scaling-mode switching, and omitted scalingMode preservation.
+  const docListeners = new Map();
+  let fsEl = null;
+  let unlocks = 0;
+  const fsDoc = {
+    get fullscreenElement() { return fsEl; },
+    async exitFullscreen() { fsEl = null; },
+    addEventListener(name, fn) {
+      if (!docListeners.has(name)) docListeners.set(name, []);
+      docListeners.get(name).push(fn);
+    },
+    removeEventListener(name, fn) {
+      const list = docListeners.get(name);
+      if (list) docListeners.set(name, list.filter(f => f !== fn));
+    },
+    defaultView: {
+      devicePixelRatio: 2,
+      innerWidth: 1280,
+      innerHeight: 720,
+      screen: {orientation: {async lock() {}, unlock() { unlocks += 1; }}},
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  };
+  const fsParent = {
+    style: {position: ""},
+    dataset: {},
+    getBoundingClientRect: () => ({width: 800, height: 600}),
+    async requestFullscreen() { fsEl = fsParent; },
+  };
+
+  // (a) Escape (native fullscreenchange) restores saved canvas.style.width/height & unlocks orientation.
+  const escCanvas = {
+    width: 320,
+    height: 240,
+    parentElement: fsParent,
+    ownerDocument: fsDoc,
+    style: {aspectRatio: "", objectFit: "", objectPosition: "", imageRendering: "", width: "400px", height: "300px"},
+    getBoundingClientRect: () => ({width: 400, height: 300}),
+  };
+  const vmEsc = createViewportManager(escCanvas, {scalingMode: "fit", lockLandscapeOnFullscreen: true});
+  await vmEsc.enterFullscreen();
+  assert.equal(escCanvas.style.width, "100%");
+  assert.equal(escCanvas.style.height, "100%");
+  fsEl = null;
+  for (const fn of docListeners.get("fullscreenchange") || []) fn();
+  assert.equal(escCanvas.style.width, "400px", "Escape fullscreen exit must restore canvas.style.width");
+  assert.equal(escCanvas.style.height, "300px", "Escape fullscreen exit must restore canvas.style.height");
+  assert.equal(unlocks, 1);
+
+  // (b) Switching integer -> fit -> integer -> stretch clears stale 640px/480px & pixelated.
+  vmEsc.setScalingMode("integer");
+  assert.equal(escCanvas.style.width, "640px");
+  assert.equal(escCanvas.style.height, "480px");
+  assert.equal(escCanvas.style.imageRendering, "pixelated");
+  vmEsc.setScalingMode("fit");
+  assert.equal(escCanvas.style.width, "400px");
+  assert.equal(escCanvas.style.height, "300px");
+  assert.equal(escCanvas.style.imageRendering, "");
+  assert.equal(escCanvas.style.objectFit, "contain");
+  vmEsc.setScalingMode("integer");
+  vmEsc.setScalingMode("stretch");
+  assert.equal(escCanvas.style.width, "400px");
+  assert.equal(escCanvas.style.height, "300px");
+  assert.equal(escCanvas.style.imageRendering, "");
+  assert.equal(escCanvas.style.objectFit, "fill");
+  vmEsc.dispose();
+
+  // (c) Omitted scalingMode preserves host objectFit ("cover") outside fullscreen and restores it after Escape.
+  const hostStyledCanvas = {
+    width: 320,
+    height: 240,
+    parentElement: fsParent,
+    ownerDocument: fsDoc,
+    style: {aspectRatio: "", objectFit: "cover", objectPosition: "0% 100%", imageRendering: "auto", width: "500px", height: "350px"},
+    getBoundingClientRect: () => ({width: 500, height: 350}),
+  };
+  const vmUnset = createViewportManager(hostStyledCanvas, {});
+  vmUnset.applyLayout({width: 320, height: 240});
+  assert.equal(hostStyledCanvas.style.aspectRatio, "320 / 240");
+  assert.equal(hostStyledCanvas.style.objectFit, "cover");
+  assert.equal(hostStyledCanvas.style.objectPosition, "0% 100%");
+  assert.equal(hostStyledCanvas.style.width, "500px");
+  assert.equal(hostStyledCanvas.style.height, "350px");
+  await vmUnset.enterFullscreen();
+  assert.equal(hostStyledCanvas.style.objectFit, "contain");
+  assert.equal(hostStyledCanvas.style.width, "100%");
+  fsEl = null;
+  for (const fn of docListeners.get("fullscreenchange") || []) fn();
+  assert.equal(hostStyledCanvas.style.objectFit, "cover");
+  assert.equal(hostStyledCanvas.style.objectPosition, "0% 100%");
+  assert.equal(hostStyledCanvas.style.width, "500px");
+  assert.equal(hostStyledCanvas.style.height, "350px");
+  vmUnset.dispose();
+
+  // 4. Concurrent cache.put + compileStreaming / onLoadProgress (no download serialization).
+  const minimalWasm = Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00);
+  const bucket = new Map();
+  let cachePutResolved = false;
+  let releaseCachePut = null;
+  const cacheGate = new Promise(resolve => {
+    releaseCachePut = resolve;
+  });
+  const deferredCaches = {
+    async open() {
+      return {
+        async match(key) {
+          const v = bucket.get(key);
+          return v ? v.clone() : undefined;
+        },
+        async put(key, resp) {
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          await cacheGate;
+          bucket.set(key, new Response(bytes, {status: 200, headers: resp.headers}));
+          cachePutResolved = true;
+        },
+      };
+    },
+  };
+  let fetchCount = 0;
+  const streamProgress = [];
+  let compileFinishedBeforeCache = false;
+  let signalCompileDone = null;
+  const compileDone = new Promise(resolve => {
+    signalCompileDone = resolve;
+  });
+  const concurrentLoader = createAssetLoader({
+    assetCache: "auto",
+    assetCacheVersion: "v-concurrent",
+    cachesImpl: deferredCaches,
+    onLoadProgress: ev => streamProgress.push({...ev, cachePutResolved}),
+    fetchImpl: async () => {
+      fetchCount += 1;
+      const headers = new Headers({
+        "content-type": "application/wasm",
+        "content-length": String(minimalWasm.byteLength),
+      });
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(minimalWasm.slice(0, 4));
+            controller.enqueue(minimalWasm.slice(4));
+            controller.close();
+          },
+        }),
+        {status: 200, headers},
+      );
+    },
+    wasmImpl: {
+      async compileStreaming(respPromise) {
+        const resp = await respPromise;
+        const buf = await resp.arrayBuffer();
+        const mod = await WebAssembly.compile(buf);
+        compileFinishedBeforeCache = !cachePutResolved;
+        signalCompileDone();
+        return mod;
+      },
+      compile: bytes => WebAssembly.compile(bytes),
+    },
+  });
+
+  let compileSettled = false;
+  const compilePromise = concurrentLoader
+    .compileWasm("https://cdn.example.test/concurrent.wasm", {asset: "concurrent.wasm"})
+    .then(res => {
+      compileSettled = true;
+      return res;
+    });
+  await compileDone;
+  assert.equal(compileFinishedBeforeCache, true, "compileStreaming must stream & compile while cache.put is still pending");
+  assert.ok(
+    streamProgress.length >= 2 && streamProgress.every(ev => ev.cachePutResolved === false),
+    "onLoadProgress must fire concurrently before cache.put completes",
+  );
+  assert.equal(compileSettled, false, "compileWasm must await cache.put commit before resolving");
+  releaseCachePut();
+  const res1 = await compilePromise;
+  assert.equal(res1.streamed, true);
+  assert.equal(cachePutResolved, true);
+
+  // Second load hits the committed Cache API entry without re-fetching.
+  const res2 = await concurrentLoader.compileWasm("https://cdn.example.test/concurrent.wasm", {asset: "concurrent.wasm"});
+  assert.equal(res2.streamed, true);
+  assert.equal(fetchCount, 1);
+
+  // Same concurrency guarantee for fetchArrayBuffer (progress fires before cache.put resolves).
+  let bufCacheResolved = false;
+  let releaseBufCache = null;
+  const bufCacheGate = new Promise(resolve => {
+    releaseBufCache = resolve;
+  });
+  let bufProgressBeforeCache = false;
+  let signalBufChunk = null;
+  const bufChunkSeen = new Promise(resolve => {
+    signalBufChunk = resolve;
+  });
+  const bufLoader = createAssetLoader({
+    assetCache: "auto",
+    assetCacheVersion: "v-concurrent-buf",
+    cachesImpl: {
+      async open() {
+        return {
+          async match() { return undefined; },
+          async put(_key, resp) {
+            await resp.arrayBuffer();
+            await bufCacheGate;
+            bufCacheResolved = true;
+          },
+        };
+      },
+    },
+    onLoadProgress: () => {
+      if (!bufCacheResolved) bufProgressBeforeCache = true;
+      signalBufChunk?.();
+    },
+    fetchImpl: async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(Uint8Array.of(10, 20));
+            controller.enqueue(Uint8Array.of(30, 40));
+            controller.close();
+          },
+        }),
+        {status: 200, headers: {"content-length": "4"}},
+      ),
+  });
+  let bufSettled = false;
+  const bufPromise = bufLoader.fetchArrayBuffer("https://cdn.example.test/font.ttf").then(b => {
+    bufSettled = true;
+    return b;
+  });
+  await bufChunkSeen;
+  assert.equal(bufProgressBeforeCache, true);
+  assert.equal(bufSettled, false);
+  releaseBufCache();
+  assert.deepEqual([...new Uint8Array(await bufPromise)], [10, 20, 30, 40]);
+  assert.equal(bufCacheResolved, true);
 });

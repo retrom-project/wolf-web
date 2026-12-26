@@ -118,18 +118,58 @@ export function resolveTargetFps(session, fallbackFps = 60) {
   return Number.isFinite(raw) && raw >= 15 && raw <= 60 ? raw : fallbackFps;
 }
 
-export function resolveBootViewport(session, message) {
-  const initialWidth =
-    (typeof session.backing_width === "function" ? session.backing_width() : 0) ||
-    session.viewport_width() ||
-    message.width ||
+export function resolveBootViewport(session, message = {}) {
+  const logicalWidth =
+    (typeof session?.viewport_width === "function" ? Number(session.viewport_width()) : 0) ||
+    Number(message?.width) ||
     640;
-  const initialHeight =
-    (typeof session.backing_height === "function" ? session.backing_height() : 0) ||
-    session.viewport_height() ||
-    message.height ||
+  const logicalHeight =
+    (typeof session?.viewport_height === "function" ? Number(session.viewport_height()) : 0) ||
+    Number(message?.height) ||
     480;
-  return {initialWidth, initialHeight};
+  const baseWidth =
+    (typeof session?.backing_width === "function" ? Number(session.backing_width()) : 0) ||
+    logicalWidth;
+  const baseHeight =
+    (typeof session?.backing_height === "function" ? Number(session.backing_height()) : 0) ||
+    logicalHeight;
+  const maxDpr = Number(message?.maxDevicePixelRatio);
+  if (!Number.isFinite(maxDpr) || maxDpr <= 0) {
+    return {initialWidth: baseWidth, initialHeight: baseHeight};
+  }
+  const rawDpr = Number(message?.devicePixelRatio);
+  const effectiveDpr =
+    Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(rawDpr, maxDpr) : maxDpr;
+  const maxWidth = Math.max(1, Math.round(logicalWidth * effectiveDpr));
+  const maxHeight = Math.max(1, Math.round(logicalHeight * effectiveDpr));
+  return {
+    initialWidth: Math.min(baseWidth, maxWidth),
+    initialHeight: Math.min(baseHeight, maxHeight),
+  };
+}
+
+export function applyViewportLayout(session, message) {
+  if (!session || !message) return null;
+  const backingWidth = Number(message.backingWidth);
+  const backingHeight = Number(message.backingHeight);
+  const effectiveDpr = Number(message.effectiveDpr);
+  if (
+    !Number.isFinite(backingWidth) ||
+    backingWidth <= 0 ||
+    !Number.isFinite(backingHeight) ||
+    backingHeight <= 0
+  ) {
+    return null;
+  }
+  const layout = {
+    effectiveDpr: Number.isFinite(effectiveDpr) && effectiveDpr > 0 ? effectiveDpr : 1,
+    backingWidth: Math.max(1, Math.round(backingWidth)),
+    backingHeight: Math.max(1, Math.round(backingHeight)),
+  };
+  if (typeof session.set_viewport_layout === "function") {
+    session.set_viewport_layout(layout.backingWidth, layout.backingHeight, layout.effectiveDpr);
+  }
+  return layout;
 }
 
 export async function negotiateRendererPreference(rawRenderer, emitDiagnostic) {

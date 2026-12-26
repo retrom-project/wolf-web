@@ -1119,11 +1119,23 @@ export async function create(config) {
     onLoadProgress: config.onLoadProgress,
     onDiagnostic: emitDiagnosticEvent,
   });
+  const readDevicePixelRatio = () =>
+    Number(canvas.ownerDocument?.defaultView?.devicePixelRatio ?? globalThis.devicePixelRatio ?? 1) || 1;
   const viewportManager = createViewportManager(canvas, {
     scalingMode: config.scalingMode,
     maxDevicePixelRatio: config.maxDevicePixelRatio,
     lockLandscapeOnFullscreen: config.lockLandscapeOnFullscreen,
     fullscreenTarget: config.fullscreenTarget,
+    onLayout: layout => {
+      notify("viewport-layout", {
+        effectiveDpr: layout.effectiveDpr,
+        backingWidth: layout.backingWidth,
+        backingHeight: layout.backingHeight,
+      });
+      try {
+        config.onLayout?.(layout);
+      } catch {}
+    },
   });
   let closing = null;
   let stopped = false;
@@ -1169,7 +1181,7 @@ export async function create(config) {
   };
 
   const notify = (type, values = {}) => {
-    if (stopped) return false;
+    if (stopped || !worker) return false;
     if (type === "input") {
       if (!readyState || exited) return false;
       if (pausedState && values?.input?.kind !== "release") return false;
@@ -1544,9 +1556,12 @@ export async function create(config) {
         mapClientPointToLogical,
         createPointerMoveCoalescer,
         mergeConnectedGamepadsSources,
-        getPointerOptions: explicitScaling
-          ? () => ({scalingMode: viewportManager.getScalingMode()})
-          : null,
+        getPointerOptions: () => {
+          if (!explicitScaling && !viewportManager.isFullscreen()) return null;
+          return {
+            scalingMode: viewportManager.getScalingMode() === "stretch" ? "stretch" : "fit",
+          };
+        },
       },
     );
     virtualKeys = createVirtualKeyOverlay(
@@ -1577,6 +1592,7 @@ export async function create(config) {
         assetCache: config.assetCache,
         assetCacheVersion: config.assetCacheVersion,
         hasLoadProgress: typeof config.onLoadProgress === "function",
+        devicePixelRatio: readDevicePixelRatio(),
         maxDevicePixelRatio: config.maxDevicePixelRatio,
         identity: config.identity,
         restore: config.restore,

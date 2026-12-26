@@ -6,6 +6,7 @@ import {createSabContentIo} from "./worker/sab-content-io.mjs";
 import {createAudioRingPump} from "./worker/audio-ring-pump.mjs";
 import {createHostCommandDispatcher} from "./worker/host-command-dispatch.mjs";
 import {
+  applyViewportLayout,
   createLazyAssetBridge,
   mountAndValidateGameFiles,
   negotiateRendererPreference,
@@ -374,6 +375,9 @@ globalThis.onmessage = async event => {
         break;
       case "video-error":
         hostDispatch.handleVideoError(session, message, stopped);
+        break;
+      case "viewport-layout":
+        applyViewportLayout(session, message);
         break;
       case "video-chunk-req": hostDispatch.handleVideoChunkRequest(session, message, stopped); break;
       case "close":

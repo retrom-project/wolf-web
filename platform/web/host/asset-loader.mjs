@@ -192,7 +192,19 @@ export function createAssetLoader(options = {}) {
     }
   }
 
-  async function fetchCachedResponse(url) {
+  function startCacheWrite(cache, url, response) {
+    if (!cache || !response?.ok || typeof response.clone !== "function") {
+      return Promise.resolve();
+    }
+    try {
+      const cloned = response.clone();
+      return Promise.resolve(cache.put(url, cloned)).catch(() => {});
+    } catch {
+      return Promise.resolve();
+    }
+  }
+
+  async function fetchCachedEntry(url) {
     const canCache = assetCache !== "off" && isCacheableHttpUrl(url);
     const cache = canCache ? await tryOpenCache() : null;
     let cached = null;
@@ -206,7 +218,7 @@ export function createAssetLoader(options = {}) {
 
     if (cached) {
       if (assetCacheVersion !== null) {
-        return cached;
+        return {response: cached, cacheWritePromise: Promise.resolve()};
       }
       let cachedEtag = null;
       try {
@@ -215,42 +227,48 @@ export function createAssetLoader(options = {}) {
         cachedEtag = null;
       }
       if (!cachedEtag) {
-        return cached;
+        return {response: cached, cacheWritePromise: Promise.resolve()};
       }
       try {
         const revalidated = await fetchImpl(url, {headers: {"If-None-Match": cachedEtag}});
         if (revalidated.status === 304) {
-          return cached;
+          return {response: cached, cacheWritePromise: Promise.resolve()};
         }
         if (revalidated.ok) {
-          if (typeof revalidated.clone === "function") {
-            try {
-              await cache.put(url, revalidated.clone());
-            } catch {}
-          }
-          return revalidated;
+          return {
+            response: revalidated,
+            cacheWritePromise: startCacheWrite(cache, url, revalidated),
+          };
         }
-        return revalidated;
+        return {response: revalidated, cacheWritePromise: Promise.resolve()};
       } catch {
-        return cached;
+        return {response: cached, cacheWritePromise: Promise.resolve()};
       }
     }
 
     const response = await fetchImpl(url);
-    if (cache && response.ok && typeof response.clone === "function") {
-      try {
-        await cache.put(url, response.clone());
-      } catch {}
-    }
+    return {
+      response,
+      cacheWritePromise: startCacheWrite(cache, url, response),
+    };
+  }
+
+  async function fetchCachedResponse(url) {
+    const {response} = await fetchCachedEntry(url);
     return response;
   }
 
   async function fetchArrayBuffer(url, {phase = "download", asset = "", errorPrefix = "WOLF_ASSET"} = {}) {
-    const response = await fetchCachedResponse(url);
+    const {response, cacheWritePromise} = await fetchCachedEntry(url);
     if (!response.ok) {
+      await cacheWritePromise;
       throw new Error(`${errorPrefix}_HTTP_${response.status}`);
     }
-    return readResponseBytesWithProgress(response, {phase, asset: asset || url, onLoadProgress});
+    try {
+      return await readResponseBytesWithProgress(response, {phase, asset: asset || url, onLoadProgress});
+    } finally {
+      await cacheWritePromise;
+    }
   }
 
   function emitStreamingFallback(asset, reason) {
@@ -266,65 +284,78 @@ export function createAssetLoader(options = {}) {
     {mode, imports = {}, phase = "wasm", asset = "", errorPrefix = "WOLF_WASM"} = {},
   ) {
     const assetName = asset || url;
-    const response = await fetchCachedResponse(url);
+    const {response, cacheWritePromise} = await fetchCachedEntry(url);
     if (!response.ok) {
+      await cacheWritePromise;
       throw new Error(`${errorPrefix}_HTTP_${response.status}`);
     }
-    const wasm = getWasm();
-    const mime = parseMimeType(response);
-    const streamingFn =
-      mode === "instantiate" ? wasm?.instantiateStreaming : wasm?.compileStreaming;
+    let unusedFallbackClone = null;
+    try {
+      const wasm = getWasm();
+      const mime = parseMimeType(response);
+      const streamingFn =
+        mode === "instantiate" ? wasm?.instantiateStreaming : wasm?.compileStreaming;
 
-    if (typeof streamingFn === "function" && mime === "application/wasm") {
-      const fallbackClone = typeof response.clone === "function" ? response.clone() : null;
-      const streamingResponse = wrapResponseForStreamingProgress(response, {
-        phase,
-        asset: assetName,
-        onLoadProgress,
-      });
-      try {
-        if (mode === "instantiate") {
-          const result = await streamingFn.call(wasm, Promise.resolve(streamingResponse), imports);
-          return {module: result.module, instance: result.instance, streamed: true};
-        }
-        const module = await streamingFn.call(wasm, Promise.resolve(streamingResponse));
-        return {module, streamed: true};
-      } catch (streamErr) {
-        emitStreamingFallback(assetName, String(streamErr?.message || streamErr));
-        const fallbackResp = fallbackClone || (await fetchImpl(url));
-        if (!fallbackResp.ok) {
-          throw new Error(`${errorPrefix}_HTTP_${fallbackResp.status}`);
-        }
-        const bytes = await readResponseBytesWithProgress(fallbackResp, {
+      if (typeof streamingFn === "function" && mime === "application/wasm") {
+        const fallbackClone = typeof response.clone === "function" ? response.clone() : null;
+        unusedFallbackClone = fallbackClone;
+        const streamingResponse = wrapResponseForStreamingProgress(response, {
           phase,
           asset: assetName,
           onLoadProgress,
         });
-        if (mode === "instantiate") {
-          const result = await wasm.instantiate(bytes, imports);
-          return {module: result.module, instance: result.instance, streamed: false};
+        try {
+          if (mode === "instantiate") {
+            const result = await streamingFn.call(wasm, Promise.resolve(streamingResponse), imports);
+            return {module: result.module, instance: result.instance, streamed: true};
+          }
+          const module = await streamingFn.call(wasm, Promise.resolve(streamingResponse));
+          return {module, streamed: true};
+        } catch (streamErr) {
+          emitStreamingFallback(assetName, String(streamErr?.message || streamErr));
+          unusedFallbackClone = null;
+          const fallbackResp = fallbackClone || (await fetchImpl(url));
+          if (!fallbackResp.ok) {
+            throw new Error(`${errorPrefix}_HTTP_${fallbackResp.status}`);
+          }
+          const bytes = await readResponseBytesWithProgress(fallbackResp, {
+            phase,
+            asset: assetName,
+            onLoadProgress,
+          });
+          if (mode === "instantiate") {
+            const result = await wasm.instantiate(bytes, imports);
+            return {module: result.module, instance: result.instance, streamed: false};
+          }
+          const module = await wasm.compile(bytes);
+          return {module, streamed: false};
         }
-        const module = await wasm.compile(bytes);
-        return {module, streamed: false};
       }
-    }
 
-    const reason =
-      typeof streamingFn !== "function"
-        ? "WebAssembly streaming API unavailable"
-        : `MIME type "${mime || "missing"}" is not application/wasm`;
-    emitStreamingFallback(assetName, reason);
-    const bytes = await readResponseBytesWithProgress(response, {
-      phase,
-      asset: assetName,
-      onLoadProgress,
-    });
-    if (mode === "instantiate") {
-      const result = await wasm.instantiate(bytes, imports);
-      return {module: result.module, instance: result.instance, streamed: false};
+      const reason =
+        typeof streamingFn !== "function"
+          ? "WebAssembly streaming API unavailable"
+          : `MIME type "${mime || "missing"}" is not application/wasm`;
+      emitStreamingFallback(assetName, reason);
+      const bytes = await readResponseBytesWithProgress(response, {
+        phase,
+        asset: assetName,
+        onLoadProgress,
+      });
+      if (mode === "instantiate") {
+        const result = await wasm.instantiate(bytes, imports);
+        return {module: result.module, instance: result.instance, streamed: false};
+      }
+      const module = await wasm.compile(bytes);
+      return {module, streamed: false};
+    } finally {
+      if (unusedFallbackClone?.body && typeof unusedFallbackClone.body.cancel === "function") {
+        try {
+          await unusedFallbackClone.body.cancel();
+        } catch {}
+      }
+      await cacheWritePromise;
     }
-    const module = await wasm.compile(bytes);
-    return {module, streamed: false};
   }
 
   return {

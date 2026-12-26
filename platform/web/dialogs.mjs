@@ -32,13 +32,14 @@ export function createDialogController(canvas, submitAnswer) {
       "justify-content:center",
       "background:rgba(10,12,18,0.7)",
       "backdrop-filter:blur(2px)",
-      "padding:16px",
+      "padding:calc(16px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) calc(16px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px))",
       "box-sizing:border-box",
     ].join(";");
 
     const panel = doc.createElement("div");
     panel.style.cssText = [
       "width:min(92vw,420px)",
+      "max-width:100%",
       "background:#171a24",
       "color:#f2f5ff",
       "border:1px solid rgba(255,255,255,0.22)",

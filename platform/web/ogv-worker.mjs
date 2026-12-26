@@ -705,12 +705,12 @@ globalThis.onmessage = async event => {
 
   if (msg.type === "init") {
     try {
-      const wasmBytes = msg.wasmBytes;
-      if (!wasmBytes || wasmBytes.byteLength === 0) {
+      const wasmInput = msg.wasmModule || msg.wasmBytes;
+      if (!wasmInput || (!msg.wasmModule && wasmInput.byteLength === 0)) {
         throw new Error("empty wolf-ogv.wasm payload");
       }
-      const result = await WebAssembly.instantiate(wasmBytes, {});
-      ex = result.instance.exports;
+      const result = await WebAssembly.instantiate(wasmInput, {});
+      ex = (result.instance || result).exports;
       globalThis.postMessage({type: "ready"});
     } catch (error) {
       globalThis.postMessage({

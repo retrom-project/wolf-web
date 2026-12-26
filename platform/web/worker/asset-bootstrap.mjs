@@ -113,6 +113,11 @@ export function mountAndValidateGameFiles(session, message) {
   return JSON.parse(mountSummaryJson);
 }
 
+export function resolveTargetFps(session, fallbackFps = 60) {
+  const raw = typeof session?.target_fps === "function" ? Number(session.target_fps()) : fallbackFps;
+  return Number.isFinite(raw) && raw >= 15 && raw <= 60 ? raw : fallbackFps;
+}
+
 export function resolveBootViewport(session, message) {
   const initialWidth =
     (typeof session.backing_width === "function" ? session.backing_width() : 0) ||

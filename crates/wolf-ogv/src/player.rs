@@ -381,20 +381,15 @@ impl OgvPlayer {
     pub fn seek_video_ms(&mut self, target_ms: f64) -> Result<bool, String> {
         let target_frame = self.ms_to_frame_index(target_ms);
 
-        // Locate the latest keyframe at or before `target_frame`.
-        let kf = if self.index.video_keyframes.is_empty() {
-            None
-        } else {
-            let pos = self
-                .index
-                .video_keyframes
-                .partition_point(|entry| entry.frame_index <= target_frame);
-            if pos > 0 {
-                Some(self.index.video_keyframes[pos - 1])
-            } else {
-                Some(self.index.video_keyframes[0])
-            }
-        };
+        // Locate the latest keyframe at or before `target_frame`; when none precedes
+        // `target_frame`, rewind to page 0 and decode forward instead of overshooting.
+        let pos = self
+            .index
+            .video_keyframes
+            .partition_point(|entry| entry.frame_index <= target_frame);
+        let kf = pos
+            .checked_sub(1)
+            .map(|idx| self.index.video_keyframes[idx]);
 
         if let Some(kf) = kf {
             self.video_cursor

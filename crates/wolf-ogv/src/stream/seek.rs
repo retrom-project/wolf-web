@@ -30,6 +30,7 @@ pub(super) struct PendingAudioSeek {
 pub(super) struct PendingSeekReload {
     pub(super) target_byte_offset: u64,
     pub(super) acknowledged: bool,
+    pub(super) accept_video_after_seek: bool,
     pub(super) was_video_seek: bool,
     pub(super) video: Option<PendingVideoSeek>,
     pub(super) audio: Option<PendingAudioSeek>,
@@ -49,7 +50,7 @@ impl StreamingOgvPlayer {
             return true;
         };
         let Some(video) = reload.video.as_mut() else {
-            return reload.was_video_seek;
+            return reload.accept_video_after_seek;
         };
         if page.byte_offset < video.min_byte_offset {
             return false;
@@ -120,6 +121,7 @@ impl StreamingOgvPlayer {
         self.seek_reload = Some(PendingSeekReload {
             target_byte_offset: anchor.byte_offset,
             acknowledged: false,
+            accept_video_after_seek: true,
             was_video_seek: true,
             video: Some(PendingVideoSeek {
                 min_byte_offset: anchor.byte_offset,
@@ -170,6 +172,7 @@ impl StreamingOgvPlayer {
             if combined != reload.target_byte_offset {
                 reload.target_byte_offset = combined;
                 self.parser.reset_at_offset(combined);
+                self.vorbis_queue.clear(combined > 0);
                 if let Some(video) = reload.video.as_mut()
                     && video.min_byte_offset > combined
                 {
@@ -185,18 +188,92 @@ impl StreamingOgvPlayer {
             return Ok(());
         }
 
-        self.parser.reset_at_offset(audio_offset);
-        self.vorbis_queue.clear(audio_offset > 0);
+        self.begin_standalone_audio_seek(audio_offset, audio_seek);
+        Ok(())
+    }
+
+    fn begin_standalone_audio_seek(
+        &mut self,
+        audio_offset: u64,
+        audio_seek: Option<PendingAudioSeek>,
+    ) {
+        // Re-anchor video in lockstep with the single shared byte stream so video never drops
+        // pages or skips a frame once audio reload completes. Preserve an in-flight target frame
+        // if an earlier reload was interrupted mid-fast-forward.
+        let target_video_frame = self
+            .seek_reload
+            .as_ref()
+            .and_then(|r| r.video.as_ref())
+            .map(|v| v.target_frame)
+            .or_else(|| self.next_frame_index.checked_sub(1));
+
+        let Some(target_video_frame) = target_video_frame else {
+            self.parser.reset_at_offset(0);
+            self.theora_queue.clear(false);
+            self.vorbis_queue.clear(false);
+            self.eof_reached = false;
+            self.backpressure_active = false;
+            let audio = audio_seek.map(|mut a_seek| {
+                a_seek.accepted_first_page = a_seek.min_byte_offset == 0;
+                a_seek
+            });
+            self.seek_reload = Some(PendingSeekReload {
+                target_byte_offset: 0,
+                acknowledged: false,
+                accept_video_after_seek: true,
+                was_video_seek: false,
+                video: None,
+                audio,
+            });
+            return;
+        };
+
+        let video_anchor = if target_video_frame == 0 {
+            KeyframeAnchor {
+                frame_index: 0,
+                byte_offset: 0,
+                skip_packets: 0,
+            }
+        } else {
+            self.theora_indexer
+                .keyframes
+                .find_nearest_before(target_video_frame)
+                .unwrap_or(KeyframeAnchor {
+                    frame_index: 0,
+                    byte_offset: 0,
+                    skip_packets: 0,
+                })
+        };
+        let combined = video_anchor.byte_offset.min(audio_offset);
+        self.parser.reset_at_offset(combined);
+        self.theora_queue.clear(combined > 0);
+        self.vorbis_queue.clear(combined > 0);
         self.eof_reached = false;
         self.backpressure_active = false;
-        self.seek_reload = Some(PendingSeekReload {
-            target_byte_offset: audio_offset,
-            acknowledged: false,
-            was_video_seek: false,
-            video: None,
-            audio: audio_seek,
+        self.has_rgba_frame = false;
+        self.next_frame_index = video_anchor.frame_index;
+        if let Some(decoder) = self.video_decoder.as_mut() {
+            decoder.frame_available = false;
+        }
+        let audio = audio_seek.map(|mut a_seek| {
+            a_seek.accepted_first_page = a_seek.min_byte_offset == combined && combined == 0;
+            a_seek
         });
-        Ok(())
+        self.seek_reload = Some(PendingSeekReload {
+            target_byte_offset: combined,
+            acknowledged: false,
+            accept_video_after_seek: true,
+            was_video_seek: false,
+            video: Some(PendingVideoSeek {
+                min_byte_offset: video_anchor.byte_offset,
+                target_frame: target_video_frame,
+                remaining_skip: video_anchor.skip_packets,
+                accepted_first_page: video_anchor.byte_offset == combined && combined == 0,
+                decoded_any: false,
+                converted_target: false,
+            }),
+            audio,
+        });
     }
 
     pub(super) fn advance_seek_reload(&mut self) -> Result<StreamPushOutcome, String> {

@@ -382,3 +382,43 @@ fn registry_staging_quota_restored_after_open_buf_failure() {
     assert!(reg.close_player(handle));
     assert_eq!(reg.active_players_resident_bytes(), 0);
 }
+
+#[test]
+fn ogg_stream_cursor_resets_skip_leading_continuation_after_all_255_continued_page() {
+    let mut data = Vec::new();
+    // Page 0: BOS Theora marker so scan_ogg recognizes the serial.
+    let mut bos = b"\x80theora".to_vec();
+    bos.resize(42, 0);
+    data.extend_from_slice(&ogg_page(7, 0, 0x02, 0, &[&bos]));
+
+    // Page 1: all-255 is_continued page (header_type = 0x01) with NO terminating segment (< 255).
+    let mut page1 = Vec::new();
+    page1.extend_from_slice(b"OggS");
+    page1.push(0); // version
+    page1.push(0x01); // is_continued
+    page1.extend_from_slice(&(-1i64).to_le_bytes());
+    page1.extend_from_slice(&7u32.to_le_bytes());
+    page1.extend_from_slice(&1u32.to_le_bytes());
+    page1.extend_from_slice(&0u32.to_le_bytes());
+    page1.push(2); // 2 segments of 255 each
+    page1.extend_from_slice(&[255, 255]);
+    page1.extend_from_slice(&[0xAA; 510]);
+    data.extend_from_slice(&page1);
+
+    // Page 2: fresh !is_continued multi-255-segment packet (520 bytes).
+    let mut fresh = vec![0x42u8; 520];
+    fresh[0] = 0x00;
+    fresh[519] = 0x77;
+    data.extend_from_slice(&ogg_page(7, 2, 0x00, 0, &[&fresh]));
+
+    let index = ogg::scan_ogg(&data).expect("scan_ogg");
+    assert_eq!(index.theora_pages.len(), 3);
+
+    let mut cursor = ogg::OggStreamCursor::new();
+    cursor.seek_to_page(1, &index.theora_pages);
+    let pkt = cursor
+        .next_packet(&data, &index.theora_pages)
+        .expect("fresh !is_continued packet on page 2 must not be swallowed");
+    assert_eq!(pkt.data, fresh);
+    assert!(cursor.next_packet(&data, &index.theora_pages).is_none());
+}

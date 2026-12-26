@@ -301,12 +301,15 @@ impl OggStreamCursor {
             let seg_count = usize::from(page.seg_count);
             let segs = &data[page.seg_start..page.seg_start + seg_count];
 
-            if self.seg_idx == 0 && !page.is_continued() && self.packet_started {
-                // Previous page ended mid-packet, but this page doesn't continue it; discard
-                // the broken partial packet cleanly.
-                self.pending.clear();
-                self.packet_started = false;
-                self.packet_bos = false;
+            if self.seg_idx == 0 && !page.is_continued() {
+                self.skip_leading_continuation = false;
+                if self.packet_started {
+                    // Previous page ended mid-packet, but this page doesn't continue it; discard
+                    // the broken partial packet cleanly.
+                    self.pending.clear();
+                    self.packet_started = false;
+                    self.packet_bos = false;
+                }
             }
 
             while self.seg_idx < seg_count {
@@ -611,13 +614,14 @@ impl StreamingPacketQueue {
 
     #[inline]
     pub fn resident_bytes(&self) -> usize {
+        let unused_slot_bytes = self
+            .pages
+            .capacity()
+            .saturating_sub(self.pages.len())
+            .saturating_mul(size_of::<OwnedOggPage>());
         self.queued_page_bytes
             .saturating_add(self.pending.capacity())
-            .saturating_add(
-                self.pages
-                    .capacity()
-                    .saturating_mul(size_of::<OwnedOggPage>()),
-            )
+            .saturating_add(unused_slot_bytes)
     }
 
     #[inline]
@@ -669,7 +673,7 @@ impl StreamingPacketQueue {
     pub fn has_complete_packet(&self) -> bool {
         let mut skip_cont = self.skip_leading_continuation;
         for (idx, page) in self.pages.iter().enumerate() {
-            if idx > 0 && !page.is_continued() {
+            if (idx > 0 || self.seg_idx == 0) && !page.is_continued() {
                 skip_cont = false;
             }
             let start_seg = if idx == 0 { self.seg_idx } else { 0 };
@@ -739,10 +743,13 @@ impl StreamingPacketQueue {
         while !self.pages.is_empty() {
             if self.seg_idx == 0 {
                 let is_continued = self.pages.front().is_some_and(OwnedOggPage::is_continued);
-                if !is_continued && self.packet_started {
-                    self.pending.clear();
-                    self.packet_started = false;
-                    self.packet_bos = false;
+                if !is_continued {
+                    self.skip_leading_continuation = false;
+                    if self.packet_started {
+                        self.pending.clear();
+                        self.packet_started = false;
+                        self.packet_bos = false;
+                    }
                 }
             }
 

@@ -927,3 +927,392 @@ fn registry_ledger_resident_bytes_and_active_players_track_lifecycle_and_reset_o
     assert_eq!(reg.active_players_u32(), 0);
     assert_eq!(reg.resident_bytes_u32(), 0);
 }
+
+#[test]
+fn streaming_packet_queue_resets_skip_leading_continuation_after_all_255_continued_page() {
+    use crate::ogg::{OwnedOggPage, StreamingPacketQueue};
+
+    let make_all_255_continued = |byte_offset: u64| OwnedOggPage {
+        byte_offset,
+        header_type: 0x01, // is_continued = true, all-255 segments (no terminating segment)
+        granulepos: -1,
+        serial: 1,
+        segments: vec![255, 255],
+        body: vec![0xAA; 510],
+    };
+    let make_fresh_keyframe_page = |byte_offset: u64| {
+        // Fresh (!is_continued) multi-255-segment packet (255 + 255 + 10 = 520 bytes).
+        let mut body = vec![0x55; 520];
+        body[0] = 0x00;
+        body[519] = 0x99;
+        OwnedOggPage {
+            byte_offset,
+            header_type: 0x00, // !is_continued
+            granulepos: 0,
+            serial: 1,
+            segments: vec![255, 255, 10],
+            body,
+        }
+    };
+
+    // Case 1: Both pages pushed into queue together before reading.
+    let mut q_together = StreamingPacketQueue::new();
+    q_together.clear(true);
+    q_together.push_page(make_all_255_continued(100));
+    q_together.push_page(make_fresh_keyframe_page(700));
+    assert!(
+        q_together.has_complete_packet(),
+        "fresh !is_continued page after all-255 continued page must report a complete packet"
+    );
+    let pkt1 = q_together
+        .next_packet()
+        .expect("fresh multi-255-segment packet must not be swallowed (in-queue)");
+    assert_eq!(pkt1.data.len(), 520);
+    assert_eq!(pkt1.data[0], 0x00);
+    assert_eq!(pkt1.data[519], 0x99);
+    assert!(q_together.next_packet().is_none());
+
+    // Case 2: Separated across push_page -> next_packet() pop -> push_page.
+    let mut q_split = StreamingPacketQueue::new();
+    q_split.clear(true);
+    q_split.push_page(make_all_255_continued(100));
+    assert!(!q_split.has_complete_packet());
+    assert!(q_split.next_packet().is_none()); // pops the all-255 continued page
+    assert_eq!(q_split.queued_page_count(), 0);
+
+    // Push the fresh !is_continued page as the new idx == 0 front page.
+    q_split.push_page(make_fresh_keyframe_page(700));
+    assert!(
+        q_split.has_complete_packet(),
+        "has_complete_packet must reset skip_cont at idx==0 && seg_idx==0 when !is_continued"
+    );
+    let pkt2 = q_split
+        .next_packet()
+        .expect("fresh multi-255-segment packet must not be swallowed (split push)");
+    assert_eq!(pkt2.data.len(), 520);
+    assert_eq!(pkt2.data[0], 0x00);
+    assert_eq!(pkt2.data[519], 0x99);
+    assert!(q_split.next_packet().is_none());
+}
+
+#[test]
+fn streaming_packet_queue_resident_bytes_does_not_double_count_owned_ogg_page() {
+    use std::mem::size_of;
+
+    use crate::ogg::{OwnedOggPage, StreamingPacketQueue};
+
+    let mut q = StreamingPacketQueue::new();
+    assert_eq!(q.resident_bytes(), 0);
+
+    let segs = vec![4u8];
+    let body = vec![1u8, 2, 3, 4];
+    let seg_cap = segs.capacity();
+    let body_cap = body.capacity();
+    let page = OwnedOggPage {
+        byte_offset: 0,
+        header_type: 0,
+        granulepos: 0,
+        serial: 1,
+        segments: segs,
+        body,
+    };
+    q.push_page(page);
+
+    // Push 3 more identical pages so we can measure exact delta per pushed page without
+    // reallocating the VecDeque backing buffer (initial VecDeque grows to >= 4 slots on 1st push).
+    let before = q.resident_bytes();
+    let segs2 = vec![4u8];
+    let body2 = vec![5u8, 6, 7, 8];
+    let payload_cap = segs2.capacity() + body2.capacity();
+    q.push_page(OwnedOggPage {
+        byte_offset: 32,
+        header_type: 0,
+        granulepos: 1,
+        serial: 1,
+        segments: segs2,
+        body: body2,
+    });
+    let after = q.resident_bytes();
+
+    // Since the VecDeque already had free slot capacity, pushing a 2nd page MUST increase
+    // resident_bytes() by ONLY the page's heap payload (segments + body), NOT by another
+    // `size_of::<OwnedOggPage>()` (which was double-counted before the fix).
+    assert_eq!(
+        after - before,
+        payload_cap,
+        "resident_bytes() double-counted OwnedOggPage ({} bytes)",
+        size_of::<OwnedOggPage>()
+    );
+    // Also verify first page's resident_bytes includes payload + backing VecDeque slots once.
+    assert!(before >= seg_cap + body_cap + size_of::<OwnedOggPage>());
+}
+
+#[test]
+fn streaming_seek_landing_on_multi_segment_non_continued_keyframe_matches_buffered_bit_exact() {
+    let multi_444 = build_multi_gop_ogv(TINY_444_OGV, 6);
+    let idx = scan_ogg(&multi_444).expect("scan multi_444");
+
+    // Verify GOP 3's keyframe lands on a !is_continued multi-segment (leading 255) Ogg page.
+    let mut ref_player = OgvPlayer::open(multi_444.clone()).expect("open ref");
+    let _ = decode_all_buffered_video(&mut ref_player);
+
+    let (mut stream, _, _) = stream_decode_video_and_audio_interleaved(&multi_444, 513);
+
+    // Seek directly onto GOP 3's keyframe (frame 12 -> 1200ms @ 10fps).
+    let target_ms = 1200.0;
+    assert!(ref_player.seek_video_ms(target_ms).expect("ref seek"));
+    stream.seek_video_ms(target_ms).expect("stream seek");
+    assert_eq!(stream.buffer_state(), StreamBufferState::NeedSeekReload);
+    let reload_offset = stream.target_byte_offset() as usize;
+    assert!(reload_offset > 0);
+
+    // Confirm the landed page is !is_continued and multi-segment (first lacing byte == 255).
+    let landed_page = idx
+        .theora_pages
+        .iter()
+        .find(|p| p.seg_start - 27 == reload_offset)
+        .expect("reload_offset must match an exact Ogg page start");
+    assert!(!landed_page.is_continued());
+    let segs = &multi_444
+        [landed_page.seg_start..landed_page.seg_start + usize::from(landed_page.seg_count)];
+    assert!(
+        segs.len() >= 2 && segs[0] == 255,
+        "expected multi-255-segment keyframe page, got segs={segs:?}"
+    );
+
+    let outcome = push_range_chunked(&mut stream, &multi_444, reload_offset, 513);
+    assert_eq!(outcome, StreamPushOutcome::SeekFrameReady);
+    assert_eq!(stream.rgba_frame(), ref_player.rgba_frame());
+    assert_eq!(stream.last_video_pts_ms(), ref_player.last_video_pts_ms());
+
+    for _ in 0..4 {
+        let r_ref = ref_player.decode_video_frame(false).expect("ref next");
+        let r_str = stream.decode_video_frame(false).expect("stream next");
+        assert_eq!(r_str, StreamDecodeVideoResult::from(r_ref));
+        assert_eq!(stream.rgba_frame(), ref_player.rgba_frame());
+    }
+}
+
+#[test]
+fn seek_before_first_keyframe_rewinds_cleanly_without_overshoot_or_seek_eof() {
+    // 1. Direct SparseKeyframeTable unit check: pos == 0 returns None instead of overshooting.
+    let mut table = SparseKeyframeTable::new();
+    table.record(KeyframeAnchor {
+        frame_index: 2,
+        byte_offset: 4096,
+        skip_packets: 0,
+    });
+    assert_eq!(table.find_nearest_before(0), None);
+    assert_eq!(table.find_nearest_before(1), None);
+    assert_eq!(table.find_nearest_before(2).map(|a| a.frame_index), Some(2));
+
+    // 2. Build a real Ogg Theora stream whose first keyframe starts at frame_index == 1
+    //    (a valid coded P-frame packet from TINY_444_OGV precedes the keyframe packet).
+    let base_idx = scan_ogg(TINY_444_OGV).expect("scan base");
+    let mut cursor = OggStreamCursor::new();
+    let mut packets = Vec::new();
+    while let Some(pkt) = cursor.next_packet(TINY_444_OGV, &base_idx.theora_pages) {
+        packets.push(pkt);
+    }
+    // Packets: [0..3] headers, [3] keyframe (0x00..), [4] inter-frame (0x40..), [5] inter-frame.
+    assert!(packets.len() >= 6);
+    assert_eq!(packets[3].data[0] & 0xC0, 0x00, "pkt 3 is keyframe");
+    assert_eq!(packets[4].data[0] & 0xC0, 0x40, "pkt 4 is inter-frame");
+
+    let serial = base_idx.theora_pages[0].serial;
+    let make_page = |seqno: u32, header_type: u8, granulepos: i64, pkts: &[&[u8]]| -> Vec<u8> {
+        let mut segs = Vec::new();
+        let mut body = Vec::new();
+        for pkt in pkts {
+            let mut rem = pkt.len();
+            if rem == 0 {
+                segs.push(0u8);
+            } else {
+                while rem >= 255 {
+                    segs.push(255u8);
+                    rem -= 255;
+                }
+                segs.push(rem as u8);
+            }
+            body.extend_from_slice(pkt);
+        }
+        let mut out = Vec::with_capacity(27 + segs.len() + body.len());
+        out.extend_from_slice(b"OggS");
+        out.push(0);
+        out.push(header_type);
+        out.extend_from_slice(&granulepos.to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&seqno.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(segs.len() as u8);
+        out.extend_from_slice(&segs);
+        out.extend_from_slice(&body);
+        out
+    };
+
+    let mut delayed_kf_ogv = Vec::new();
+    delayed_kf_ogv.extend_from_slice(&make_page(0, 0x02, 0, &[&packets[0].data]));
+    delayed_kf_ogv.extend_from_slice(&make_page(
+        1,
+        0x00,
+        0,
+        &[&packets[1].data, &packets[2].data],
+    ));
+    // Frames 0 & 1: coded inter-frames (NOT keyframes!) so first keyframe has frame_index == 2.
+    // Seeking to target_frame == 1 (100ms) exercises `0 < target_frame < first_keyframe` (`pos == 0`).
+    delayed_kf_ogv.extend_from_slice(&make_page(2, 0x00, -1, &[&packets[4].data]));
+    delayed_kf_ogv.extend_from_slice(&make_page(3, 0x00, -1, &[&packets[5].data]));
+    // Frame 2: keyframe; Frame 3: inter-frame.
+    delayed_kf_ogv.extend_from_slice(&make_page(4, 0x00, -1, &[&packets[3].data]));
+    delayed_kf_ogv.extend_from_slice(&make_page(5, 0x04, -1, &[&packets[5].data]));
+
+    let mut ref_player = OgvPlayer::open(delayed_kf_ogv.clone()).expect("open delayed_kf_ogv");
+    assert_eq!(ref_player.keyframe_count(), 1);
+    let ref_frames = decode_all_buffered_video(&mut ref_player);
+    assert_eq!(ref_frames.len(), 4);
+
+    let (mut stream, stream_frames, _) =
+        stream_decode_video_and_audio_interleaved(&delayed_kf_ogv, 513);
+    assert_eq!(stream_frames, ref_frames);
+
+    // Seeking to frames 0 (0ms) and 1 (100ms) — BOTH strictly before first keyframe at index 2 —
+    // must rewind cleanly to byte 0 and produce matching decoded RGBA without SeekEof/overshoot.
+    for (ms, expected_pts, expected_next_pts) in [(0.0, 0.0, 100.0), (100.0, 100.0, 200.0)] {
+        assert!(
+            ref_player.seek_video_ms(ms).expect("buffered seek"),
+            "buffered seek before first keyframe at {ms}ms must succeed"
+        );
+        stream
+            .seek_video_ms(ms)
+            .expect("stream seek before first kf");
+        assert_eq!(stream.buffer_state(), StreamBufferState::NeedSeekReload);
+        assert_eq!(stream.target_byte_offset(), 0);
+        let outcome = push_range_chunked(&mut stream, &delayed_kf_ogv, 0, 513);
+        assert_eq!(
+            outcome,
+            StreamPushOutcome::SeekFrameReady,
+            "seek before first keyframe at {ms}ms must not return SeekEof"
+        );
+        assert_eq!(stream.rgba_frame(), ref_player.rgba_frame());
+        assert_eq!(stream.last_video_pts_ms(), expected_pts);
+        assert_eq!(stream.next_video_pts_ms(), expected_next_pts);
+    }
+
+    // Seeking to frame 2 (200ms, the first keyframe) uses the non-zero keyframe anchor and
+    // reproduces ref_frames[2] pixel-for-pixel.
+    assert!(ref_player.seek_video_ms(200.0).expect("buffered seek kf"));
+    stream.seek_video_ms(200.0).expect("stream seek kf");
+    let kf_offset = stream.target_byte_offset() as usize;
+    assert!(kf_offset > 0);
+    assert_eq!(
+        push_range_chunked(&mut stream, &delayed_kf_ogv, kf_offset, 513),
+        StreamPushOutcome::SeekFrameReady
+    );
+    assert_eq!(stream.rgba_frame(), ref_frames[2].1.as_slice());
+    assert_eq!(stream.rgba_frame(), ref_player.rgba_frame());
+}
+
+#[test]
+fn standalone_seek_audio_ms_preserves_video_cursor_and_continuous_frames() {
+    let multi_av = build_multi_gop_ogv(TINY_420_VORBIS_OGV, 12);
+    let mut ref_player = OgvPlayer::open(multi_av.clone()).expect("open ref");
+    let ref_video = decode_all_buffered_video(&mut ref_player);
+    assert_eq!(ref_video.len(), 36); // 12 GOPs * 3 coded packets
+
+    // Subcase 1: standalone seek_audio_ms when next_frame_index == 0.
+    let mut s0 = StreamingOgvPlayer::new(multi_av.len() as u64);
+    assert_eq!(
+        push_range_chunked(&mut s0, &multi_av, 0, 513),
+        StreamPushOutcome::Ok
+    );
+    assert!(s0.headers_ready());
+    s0.seek_audio_ms(1200.0)
+        .expect("standalone audio seek at frame 0");
+    assert_eq!(s0.buffer_state(), StreamBufferState::NeedSeekReload);
+    assert_eq!(s0.target_byte_offset(), 0);
+    assert_eq!(
+        push_range_chunked(&mut s0, &multi_av, 0, 513),
+        StreamPushOutcome::Ok
+    );
+    ref_player
+        .seek_audio_ms(1200.0)
+        .expect("ref audio seek 1200");
+    let ref_a0 = ref_player.decode_audio(1024).expect("ref a0");
+    let got_a0 = match s0.decode_audio(1024).expect("s0 a0") {
+        StreamDecodeAudioResult::Frames(n) => n,
+        StreamDecodeAudioResult::NeedMoreData => panic!("unexpected NeedMoreData"),
+    };
+    assert_eq!(got_a0, ref_a0);
+    assert_eq!(s0.audio_pcm(), ref_player.audio_pcm());
+    let mut s0_video = Vec::new();
+    while let StreamDecodeVideoResult::DecodedFrame | StreamDecodeVideoResult::DuplicateFrame =
+        s0.decode_video_frame(false).expect("s0 video")
+    {
+        s0_video.push((s0.last_video_pts_ms(), s0.rgba_frame().to_vec()));
+    }
+    assert_eq!(s0_video, ref_video);
+
+    // Subcase 2: standalone seek_audio_ms mid-playback (next_frame_index > 0, landing on DUP_COUNT
+    // boundary) both when audio jumps AHEAD of video (video re-anchors early while audio keeps
+    // seeking -> exercises accept_video_after_seek) and when audio jumps BEHIND video.
+    for target_audio_ms in [2400.0, 200.0] {
+        let mut stream = StreamingOgvPlayer::new(multi_av.len() as u64);
+        assert_eq!(
+            push_range_chunked(&mut stream, &multi_av, 0, 513),
+            StreamPushOutcome::Ok
+        );
+        // Decode 5 coded packets (GOP 0: 3 pkts; GOP 1: KF + DUP_COUNT P-frame -> next_frame_index = 7).
+        for (expected_pts, expected_rgba) in ref_video.iter().take(5) {
+            assert_eq!(
+                stream.decode_video_frame(false).expect("pre-seek decode"),
+                StreamDecodeVideoResult::DecodedFrame
+            );
+            assert_eq!(stream.last_video_pts_ms(), *expected_pts);
+            assert_eq!(stream.rgba_frame(), expected_rgba.as_slice());
+        }
+        let pre_next_pts = stream.next_video_pts_ms();
+        let pre_rgba = stream.rgba_frame().to_vec();
+
+        stream
+            .seek_audio_ms(target_audio_ms)
+            .expect("standalone mid-playback seek_audio_ms");
+        assert_eq!(stream.buffer_state(), StreamBufferState::NeedSeekReload);
+        let reload_offset = stream.target_byte_offset() as usize;
+        // Outcome must remain Ok (not SeekFrameReady/SeekEof) because was_video_seek == false.
+        let outcome = push_range_chunked(&mut stream, &multi_av, reload_offset, 513);
+        assert_eq!(outcome, StreamPushOutcome::Ok);
+        assert!(!stream.is_seeking());
+        assert_eq!(
+            stream.next_video_pts_ms(),
+            pre_next_pts,
+            "standalone seek_audio_ms({target_audio_ms}) shifted video cursor"
+        );
+        assert_eq!(stream.rgba_frame(), pre_rgba.as_slice());
+
+        // Audio matches buffered seek bit-for-bit.
+        ref_player
+            .seek_audio_ms(target_audio_ms)
+            .expect("ref seek audio");
+        let ref_n = ref_player.decode_audio(1024).expect("ref decode audio");
+        let got_n = match stream.decode_audio(1024).expect("stream decode audio") {
+            StreamDecodeAudioResult::Frames(n) => n,
+            StreamDecodeAudioResult::NeedMoreData => panic!("unexpected NeedMoreData"),
+        };
+        assert_eq!(got_n, ref_n);
+        assert_eq!(stream.audio_pcm(), ref_player.audio_pcm());
+
+        // ALL remaining video frames (ref_video[5..]) decode continuously without a single dropped
+        // page or skipped frame!
+        let mut remaining_video = Vec::new();
+        while let StreamDecodeVideoResult::DecodedFrame | StreamDecodeVideoResult::DuplicateFrame =
+            stream.decode_video_frame(false).expect("post-seek video")
+        {
+            remaining_video.push((stream.last_video_pts_ms(), stream.rgba_frame().to_vec()));
+        }
+        assert_eq!(
+            remaining_video,
+            ref_video[5..],
+            "continuous post-seek video mismatch after standalone seek_audio_ms({target_audio_ms})"
+        );
+    }
+}

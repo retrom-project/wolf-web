@@ -98,17 +98,10 @@ impl SparseKeyframeTable {
 
     /// Binary-searches the latest recorded keyframe anchor with `frame_index <= target_frame`.
     pub fn find_nearest_before(&self, target_frame: u64) -> Option<KeyframeAnchor> {
-        if self.entries.is_empty() {
-            return None;
-        }
         let pos = self
             .entries
             .partition_point(|entry| entry.frame_index <= target_frame);
-        if pos > 0 {
-            Some(self.entries[pos - 1])
-        } else {
-            Some(self.entries[0])
-        }
+        pos.checked_sub(1).map(|idx| self.entries[idx])
     }
 }
 

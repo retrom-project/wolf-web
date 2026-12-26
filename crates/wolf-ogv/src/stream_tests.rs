@@ -733,3 +733,168 @@ fn streaming_rejects_non_theora_ogg_fail_fast_after_bos_phase() {
         .expect_err("non-Theora Ogg must fail fast");
     assert!(err.contains("no Ogg Theora"));
 }
+
+#[test]
+fn streaming_theora_vorbis_video_only_never_deadlocks_under_autoplay_suspended_audio() {
+    // Build a > 9 MiB Theora + Vorbis interleaved stream (~761 B per GOP -> 13,000 GOPs ~= 9.9 MiB).
+    let gop_count = 13_000usize;
+    let big_av_ogv = build_multi_gop_ogv(TINY_420_VORBIS_OGV, gop_count);
+    assert!(
+        big_av_ogv.len() > 9 * 1024 * 1024,
+        "expected > 9 MiB Theora+Vorbis stream, got {} bytes",
+        big_av_ogv.len()
+    );
+
+    let mut reg = Registry::new();
+    let total = big_av_ogv.len() as u64;
+    let handle = reg.stream_open(total as u32, (total >> 32) as u32);
+    assert_ne!(handle, 0);
+
+    let chunk_size = 128 * 1024;
+    let mut pos = 0usize;
+    let mut eof_sent = false;
+    let mut peak_resident = 0usize;
+    let mut decoded_frames = 0usize;
+    let mut saw_backpressure = false;
+
+    // Phase 1: push chunks until BackpressureFull triggers before any decoding (worst-case start).
+    while pos < big_av_ogv.len() {
+        if reg.stream_buffer_state(handle) == StreamBufferState::BackpressureFull as i32 {
+            saw_backpressure = true;
+            break;
+        }
+        let end = (pos + chunk_size).min(big_av_ogv.len());
+        let slice = &big_av_ogv[pos..end];
+        let buf_id = reg.buf_alloc(slice.len() as u32);
+        assert_ne!(buf_id, 0);
+        reg.buf_slice_mut(buf_id).unwrap().copy_from_slice(slice);
+        assert_eq!(reg.stream_push_chunk(handle, buf_id), 0);
+        pos = end;
+        peak_resident = peak_resident.max(reg.active_players_resident_bytes());
+    }
+    assert!(saw_backpressure, "expected BackpressureFull at 8 MiB");
+    assert!(reg.player(handle).expect("player").metadata().has_audio);
+
+    // Phase 2: simulate autoplay-suspended AudioContext (ZERO decode_audio calls!).
+    // Drive ONLY via stream_buffer_state() (strictly obeying BackpressureFull, exactly like
+    // ogv-worker.mjs!) — video MUST drain stale unconsumed Vorbis pages and play completely to EOF
+    // with zero deadlocks and peak resident <= 16 MiB.
+    let mut stall_guard = 0usize;
+    loop {
+        let state = reg.stream_buffer_state(handle);
+        if state == StreamBufferState::NeedMoreData as i32 {
+            if pos < big_av_ogv.len() {
+                let end = (pos + chunk_size).min(big_av_ogv.len());
+                let slice = &big_av_ogv[pos..end];
+                let buf_id = reg.buf_alloc(slice.len() as u32);
+                assert_ne!(buf_id, 0);
+                reg.buf_slice_mut(buf_id).unwrap().copy_from_slice(slice);
+                assert_eq!(reg.stream_push_chunk(handle, buf_id), 0);
+                pos = end;
+            } else if !eof_sent {
+                assert_eq!(reg.stream_set_eof(handle), 0);
+                eof_sent = true;
+            }
+        }
+        peak_resident = peak_resident.max(reg.active_players_resident_bytes());
+
+        let r = reg.decode_video_frame(handle, true);
+        if r == StreamDecodeVideoResult::Eof as i32 {
+            break;
+        }
+        if r == StreamDecodeVideoResult::NeedMoreData as i32 {
+            stall_guard += 1;
+            assert!(
+                stall_guard < 256,
+                "video deadlocked under autoplay-suspended audio (state={}, pos={}/{}, resident={})",
+                reg.stream_buffer_state(handle),
+                pos,
+                big_av_ogv.len(),
+                reg.active_players_resident_bytes()
+            );
+            continue;
+        }
+        assert!(r == 1 || r == 2, "unexpected decode video result {r}");
+        stall_guard = 0;
+        decoded_frames += 1;
+    }
+
+    assert_eq!(pos, big_av_ogv.len());
+    assert!(decoded_frames >= gop_count * 3);
+    assert!(
+        peak_resident <= 16 * 1024 * 1024,
+        "peak resident {peak_resident} exceeded 16 MiB bound"
+    );
+
+    // Verify that after autoplay-suspended video-only playback dropped stale Vorbis pages,
+    // a subsequent paired audio-sync seek (simulating user gesture unlocking AudioContext)
+    // reloads cleanly from sparse anchors and decodes valid audio PCM + video frame.
+    let unlock_ms = 2_000.0;
+    assert_eq!(
+        reg.seek_video_ms(handle, unlock_ms),
+        VIDEO_SEEK_RELOAD_REQUIRED
+    );
+    assert_eq!(reg.seek_audio_ms(handle, unlock_ms), 0);
+    assert_eq!(
+        reg.stream_buffer_state(handle),
+        StreamBufferState::NeedSeekReload as i32
+    );
+    let mut reload_pos = reg.stream_target_byte_offset(handle) as usize;
+    assert!(
+        reload_pos > 0,
+        "expected sparse anchor offset > 0 after unlock"
+    );
+    let mut seek_done = false;
+    while reload_pos < big_av_ogv.len() && !seek_done {
+        let end = (reload_pos + chunk_size).min(big_av_ogv.len());
+        let slice = &big_av_ogv[reload_pos..end];
+        let buf_id = reg.buf_alloc(slice.len() as u32);
+        assert_ne!(buf_id, 0);
+        reg.buf_slice_mut(buf_id).unwrap().copy_from_slice(slice);
+        let outcome = reg.stream_push_chunk(handle, buf_id);
+        assert!(outcome >= 0);
+        if outcome == StreamPushOutcome::SeekFrameReady as i32 {
+            seek_done = true;
+        }
+        reload_pos = end;
+    }
+    assert!(seek_done, "paired unlock seek must complete cleanly");
+    assert!(
+        reg.decode_audio(handle, 512) > 0,
+        "Vorbis audio must decode cleanly after unlock seek"
+    );
+
+    assert!(reg.close_player(handle));
+    assert_eq!(reg.total_memory_bytes(), 0);
+}
+
+#[test]
+fn streaming_cross_track_hysteresis_does_not_deadlock_starved_track() {
+    // Tight custom watermarks: high=256 KiB, low=64 KiB on multi-GOP Theora+Vorbis stream.
+    let av = build_multi_gop_ogv(TINY_420_VORBIS_OGV, 450);
+    assert!(av.len() > 300 * 1024);
+    let mut player = StreamingOgvPlayer::with_watermarks(av.len() as u64, 256 * 1024, 64 * 1024);
+
+    // Push past high-water (256 KiB) to engage backpressure_active.
+    let mut pos = 0usize;
+    while pos < av.len() && player.buffer_state() != StreamBufferState::BackpressureFull {
+        let end = (pos + 32 * 1024).min(av.len());
+        player
+            .push_chunk(&av[pos..end], usize::MAX)
+            .expect("push chunk");
+        pos = end;
+    }
+    assert_eq!(player.buffer_state(), StreamBufferState::BackpressureFull);
+
+    // Drain ONLY video packets until theora_queue empties while vorbis_queue retains data.
+    let mut drained_video = 0usize;
+    while matches!(
+        player.decode_video_frame(true).expect("decode"),
+        StreamDecodeVideoResult::DecodedFrame | StreamDecodeVideoResult::DuplicateFrame
+    ) {
+        drained_video += 1;
+    }
+    assert!(drained_video > 0);
+    // Once video is starved (0 packets), buffer_state MUST NOT stay deadlocked in BackpressureFull!
+    assert_eq!(player.buffer_state(), StreamBufferState::NeedMoreData);
+}

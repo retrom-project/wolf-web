@@ -294,6 +294,36 @@ impl StreamingOgvPlayer {
         }
     }
 
+    /// Trims stale unconsumed front Vorbis pages when video is advancing without audio consumption
+    /// (e.g., browser autoplay-suspended `AudioContext`), preventing unbounded `vorbis_queue`
+    /// growth from pinning `BackpressureFull` and deadlocking video decoding.
+    ///
+    /// Already-indexed Vorbis anchors remain intact so subsequent `audio-sync` / seek reloads
+    /// cleanly from the exact target timestamp once audio unlocks.
+    fn trim_stale_vorbis_for_video_progress(&mut self) {
+        if !self.headers_ready || self.seek_reload.is_some() || self.audio.is_none() {
+            return;
+        }
+        let stale_cap = (self.low_water_bytes / 2).max(64 * 1024);
+        if self.vorbis_queue.resident_bytes() <= stale_cap {
+            return;
+        }
+        let video_needs_headroom = !self.theora_queue.has_complete_packet()
+            || self.theora_queue.resident_bytes() <= stale_cap
+            || self.backpressure_active;
+        if !video_needs_headroom {
+            return;
+        }
+        let target = stale_cap / 2;
+        if self.vorbis_queue.drop_oldest_pages_until(target) > 0
+            && let Some(track) = self.audio.as_mut()
+        {
+            track.decoder.reset();
+            track.pending_stereo.clear();
+            track.pending_offset = 0;
+        }
+    }
+
     /// Current streaming readiness state for `ogv_stream_buffer_state`.
     pub fn buffer_state(&self) -> StreamBufferState {
         if let Some(reload) = &self.seek_reload {
@@ -303,11 +333,7 @@ impl StreamingOgvPlayer {
             if self.eof_reached {
                 return StreamBufferState::Eof;
             }
-            return if self.backpressure_active {
-                StreamBufferState::BackpressureFull
-            } else {
-                StreamBufferState::NeedMoreData
-            };
+            return StreamBufferState::NeedMoreData;
         }
 
         if !self.headers_ready {
@@ -321,12 +347,18 @@ impl StreamingOgvPlayer {
             };
         }
 
-        if self.backpressure_active {
-            return StreamBufferState::BackpressureFull;
-        }
-
         let has_video = self.theora_queue.has_complete_packet();
         let has_audio = self.audio.is_none() || self.vorbis_queue.has_complete_packet();
+        let compressed = self.compressed_buffer_bytes();
+        if self.backpressure_active {
+            // Never let hysteresis between low-water and high-water deadlock a starved track while
+            // compressed resident bytes are still strictly below the high-water ceiling.
+            let track_starved = !self.eof_reached && (!has_video || !has_audio);
+            if !(track_starved && compressed < self.high_water_bytes) {
+                return StreamBufferState::BackpressureFull;
+            }
+        }
+
         if self.eof_reached {
             let has_any =
                 has_video || (self.audio.is_some() && self.vorbis_queue.has_complete_packet());
@@ -337,7 +369,7 @@ impl StreamingOgvPlayer {
             };
         }
 
-        if !has_video || !has_audio || self.compressed_buffer_bytes() < self.low_water_bytes {
+        if !has_video || !has_audio || compressed < self.low_water_bytes {
             StreamBufferState::NeedMoreData
         } else {
             StreamBufferState::Ready
@@ -475,11 +507,24 @@ impl StreamingOgvPlayer {
         quota_headroom: usize,
     ) -> Result<(), String> {
         let serial = page.serial;
+        let seek_half_cap = (self.high_water_bytes / 2).max(64 * 1024);
         if Some(serial) == self.parser.theora_serial() {
             if let Some(info) = self.theora_info.as_ref() {
                 self.theora_indexer.index_page(&page, info);
             }
             if !self.should_accept_video_page(&page) {
+                return Ok(());
+            }
+            if self
+                .seek_reload
+                .as_ref()
+                .is_some_and(|r| r.video.is_none() && r.audio.is_some())
+                && self
+                    .theora_queue
+                    .resident_bytes()
+                    .saturating_add(page.resident_bytes())
+                    > seek_half_cap
+            {
                 return Ok(());
             }
             self.ensure_page_quota(&page, base_resident, quota_headroom)?;
@@ -489,6 +534,18 @@ impl StreamingOgvPlayer {
                 self.vorbis_indexer.index_page(&page);
             }
             if !self.should_accept_audio_page(&page) {
+                return Ok(());
+            }
+            if self
+                .seek_reload
+                .as_ref()
+                .is_some_and(|r| r.audio.is_none() && r.video.is_some())
+                && self
+                    .vorbis_queue
+                    .resident_bytes()
+                    .saturating_add(page.resident_bytes())
+                    > seek_half_cap
+            {
                 return Ok(());
             }
             self.ensure_page_quota(&page, base_resident, quota_headroom)?;
@@ -786,9 +843,11 @@ impl StreamingOgvPlayer {
                 continue;
             }
             let res = self.decode_one_video_packet(pkt, skip_rgba)?;
+            self.trim_stale_vorbis_for_video_progress();
             self.refresh_backpressure();
             return Ok(StreamDecodeVideoResult::from(res));
         }
+        self.trim_stale_vorbis_for_video_progress();
         self.refresh_backpressure();
         if self.eof_reached {
             Ok(StreamDecodeVideoResult::Eof)

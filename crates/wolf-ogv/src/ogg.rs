@@ -707,6 +707,32 @@ impl StreamingPacketQueue {
         }
     }
 
+    /// Drops the oldest queued front pages until `self.resident_bytes() <= target_bytes` (or empty),
+    /// resetting partial-packet reassembly to the new front page boundary. Returns pages dropped.
+    pub fn drop_oldest_pages_until(&mut self, target_bytes: usize) -> usize {
+        let mut dropped = 0usize;
+        while self.resident_bytes() > target_bytes && !self.pages.is_empty() {
+            self.pop_front_page();
+            dropped = dropped.saturating_add(1);
+        }
+        if dropped > 0 {
+            self.pending.clear();
+            if self.pending.capacity() > 16_384 {
+                self.pending.shrink_to(0);
+            }
+            self.packet_started = false;
+            self.packet_bos = false;
+            if let Some(front) = self.pages.front() {
+                self.skip_leading_continuation = front.is_continued();
+                self.discard_leading_continuation_on_first_page = false;
+            } else {
+                self.skip_leading_continuation = false;
+                self.discard_leading_continuation_on_first_page = true;
+            }
+        }
+        dropped
+    }
+
     /// Pops and returns the next complete packet, immediately freeing every front page once all
     /// of its segments have been consumed.
     pub fn next_packet(&mut self) -> Option<DemuxedPacket> {

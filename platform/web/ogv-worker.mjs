@@ -91,6 +91,9 @@ function closeStream(pictureId) {
   const s = streams.get(pictureId);
   if (!s) return;
   streams.delete(pictureId);
+  if (s.pendingAudioPulls) {
+    s.pendingAudioPulls.length = 0;
+  }
   if (ex && s.handle) {
     try {
       ex.ogv_close(s.handle);
@@ -131,7 +134,7 @@ function seekStream(s, rawTargetMs, now, emitAudioReset = true) {
     }
   }
   s.audioEnded = false;
-  s.pendingAudioPull = null;
+  s.pendingAudioPulls.length = 0;
   s.mediaAnchorMs = targetMs;
   s.wallAnchorMs = now;
   s.vmAnchorMs = lastVmClockMs;
@@ -227,20 +230,11 @@ function pushBytesToStream(s, bytes) {
   }
 }
 
-function fulfillAudioPull(s, generation, maxFrames) {
-  if (!s || !s.hasAudio || s.audioEnded || generation !== s.audioGeneration) return;
-  if (s.streaming && (!s.headersReady || s.seekReloading)) {
-    s.pendingAudioPull = {generation, maxFrames};
-    pumpStreamChunks(s);
-    return;
-  }
+function tryDeliverAudioPull(s, generation, maxFrames) {
   const frames = ex.ogv_decode_audio(s.handle, maxFrames);
   if (frames === AUDIO_DECODE_NEED_MORE_DATA && s.streaming) {
-    s.pendingAudioPull = {generation, maxFrames};
-    pumpStreamChunks(s);
-    return;
+    return "need-more-data";
   }
-  s.pendingAudioPull = null;
   if (frames > 0) {
     // Query PTS before pointer so zero WASM calls occur between `ogv_audio_pcm_ptr` and copy.
     const ptsMs = ex.ogv_audio_pts_ms(s.handle);
@@ -256,12 +250,13 @@ function fulfillAudioPull(s, generation, maxFrames) {
         detail: `OGV audio buffer out of bounds or unaligned (ptr=${ptr}, bytes=${byteLen}, mem=${memLen})`,
       });
       s.audioEnded = true;
+      s.pendingAudioPulls.length = 0;
       globalThis.postMessage({
         type: "audio-eof",
         pictureId: s.pictureId,
-        generation: s.audioGeneration,
+        generation,
       });
-      return;
+      return "ended";
     }
     const copy = new Float32Array(sampleCount);
     copy.set(new Float32Array(ex.memory.buffer, ptr, sampleCount));
@@ -269,7 +264,7 @@ function fulfillAudioPull(s, generation, maxFrames) {
       {
         type: "audio-chunk",
         pictureId: s.pictureId,
-        generation: s.audioGeneration,
+        generation,
         sampleRate: s.audioSampleRate,
         ptsMs,
         frames,
@@ -280,21 +275,50 @@ function fulfillAudioPull(s, generation, maxFrames) {
     if (s.streaming) {
       pumpStreamChunks(s);
     }
-  } else {
-    if (frames < 0) {
-      globalThis.postMessage({
-        type: "error",
-        pictureId: s.pictureId,
-        code: "OGV_AUDIO_DECODE_FAILED",
-        detail: lastWasmError(),
-      });
-    }
-    s.audioEnded = true;
+    return "delivered";
+  }
+  if (frames < 0) {
     globalThis.postMessage({
-      type: "audio-eof",
+      type: "error",
       pictureId: s.pictureId,
-      generation: s.audioGeneration,
+      code: "OGV_AUDIO_DECODE_FAILED",
+      detail: lastWasmError(),
     });
+  }
+  s.audioEnded = true;
+  s.pendingAudioPulls.length = 0;
+  globalThis.postMessage({
+    type: "audio-eof",
+    pictureId: s.pictureId,
+    generation,
+  });
+  return "ended";
+}
+
+function drainPendingAudioPulls(s) {
+  if (!s || !s.hasAudio || !s.pendingAudioPulls || s.pendingAudioPulls.length === 0) return;
+  if (s.streaming && (!s.headersReady || s.seekReloading)) {
+    pumpStreamChunks(s);
+    return;
+  }
+  while (s.pendingAudioPulls.length > 0) {
+    const req = s.pendingAudioPulls.shift();
+    if (req.generation !== s.audioGeneration) {
+      continue;
+    }
+    if (s.audioEnded) {
+      s.pendingAudioPulls.length = 0;
+      return;
+    }
+    const status = tryDeliverAudioPull(s, req.generation, req.maxFrames);
+    if (status === "need-more-data") {
+      s.pendingAudioPulls.unshift(req);
+      pumpStreamChunks(s);
+      return;
+    }
+    if (status === "ended") {
+      return;
+    }
   }
 }
 
@@ -522,10 +546,8 @@ function handleIncomingStreamChunk(s, buffer, eof, error) {
     }
   }
 
-  if (s.pendingAudioPull && s.headersReady && !s.seekReloading) {
-    const req = s.pendingAudioPull;
-    s.pendingAudioPull = null;
-    fulfillAudioPull(s, req.generation, req.maxFrames);
+  if (s.pendingAudioPulls.length > 0 && s.headersReady && !s.seekReloading) {
+    drainPendingAudioPulls(s);
   }
 
   pumpStreamChunks(s);
@@ -820,6 +842,7 @@ globalThis.onmessage = async event => {
         audioGeneration: 1,
         audioEnded: false,
         ended: false,
+        pendingAudioPulls: [],
         vmClockEnabled,
         vmAnchorMs: vmClockEnabled ? msg.vmTimeMs : 0,
         mediaAnchorMs: 0,
@@ -921,7 +944,7 @@ globalThis.onmessage = async event => {
           typeof msg.pendingSeekMs === "number" && msg.pendingSeekMs > 0
             ? msg.pendingSeekMs
             : null,
-        pendingAudioPull: null,
+        pendingAudioPulls: [],
         chunkOffset: 0,
         chunkGeneration: 1,
         chunkInFlight: false,
@@ -1037,6 +1060,7 @@ globalThis.onmessage = async event => {
         return;
       }
       s.audioEnded = false;
+      s.pendingAudioPulls.length = 0;
       s.audioGeneration += 1;
       globalThis.postMessage({
         type: "audio-reset",
@@ -1051,7 +1075,8 @@ globalThis.onmessage = async event => {
       if (!s || !s.hasAudio || s.audioEnded) return;
       if (msg.generation !== s.audioGeneration) return;
       const maxFrames = Math.max(256, Math.min(32768, Number(msg.maxFrames) | 0 || 8192));
-      fulfillAudioPull(s, msg.generation, maxFrames);
+      s.pendingAudioPulls.push({generation: msg.generation, maxFrames});
+      drainPendingAudioPulls(s);
       break;
     }
     default:

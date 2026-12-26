@@ -2,7 +2,7 @@
 
 This document is a **code-verified** compatibility matrix and `wolf-host-v1` host reference for `wolf-web` (targeting **WOLF RPG Editor 2.x & 3.x** across `wolf-vfs`, `wolf-data`, `wolf-core`, `wolf-media`, `wolf-ogv`, `wolf-render`, `wolf-web`, and `platform/web/`).
 
-> **v0.7 Integration Note**: Entries marked *(v0.7)* reflect the active v0.7 feature set (Batch A landed; Batch B streaming OGV, Batch C host loader/viewport/mobile UX, and Batch D.1/D.2 Diagnostics HUD & sanitized report are scheduled for final field-name cross-check upon branch integration).
+> **v0.7 Integration Note**: Entries marked *(v0.7)* reflect the active v0.7 feature set (Batch A, Batch C host loader/viewport/mobile UX, and Batch D.1/D.2 Diagnostics HUD & sanitized report are landed and field-verified; Batch B streaming OGV is completing final branch integration).
 
 ---
 
@@ -178,11 +178,13 @@ PC WOLF `Game.exe` `.sav` binaries have **no section for active VM call stacks o
 | `assetCache` *(v0.7)* | `"auto" \| "off"` | `"auto"` | Enables Cache API persistence for static heavy assets (`wolf_bg.wasm`, `wolf-ogv.wasm`, SoundFont, fallback font); silently falls back to `fetch` when `caches` is absent or throws (`SecurityError`/`QuotaExceededError`) |
 | `assetCacheVersion` *(v0.7)* | `string` | optional | Explicit cache key version tag (combined with asset URL / response `ETag` freshness validation) |
 | `onLoadProgress` *(v0.7)* | `({ phase, asset, loadedBytes, totalBytes }) => void` | optional | Reports download/init progress via `ReadableStream` chunk counting (graceful fallback when `response.body` or `Content-Length` is absent) |
-| `scalingMode` *(v0.7)* | `"fit" \| "integer" \| "stretch"` | `"fit"` | Canvas presentation scaling; `"integer"` picks the largest positive integer scale factor centered with `image-rendering: pixelated` (automatically falling back to `"fit"` when viewport < native size), keeping mouse & touch pointer mapping exact in all modes |
+| `scalingMode` *(v0.7)* | `"fit" \| "integer" \| "stretch"` | `"fit"` | Canvas presentation scaling; `"integer"` picks the largest positive integer scale factor centered with `image-rendering: pixelated` (automatically falling back to `"fit"` when viewport < native size), keeping mouse & touch pointer mapping exact in all modes (omitting `scalingMode` preserves host canvas styling outside fullscreen) |
 | `maxDevicePixelRatio` *(v0.7)* | `number` (`> 0`) | unclamped | Caps `window.devicePixelRatio` (e.g. `2.0` on mobile) for backing buffer & resize sizing |
 | `lockLandscapeOnFullscreen` *(v0.7)* | `boolean` | `false` | Calls `screen.orientation?.lock?.("landscape")` upon entering fullscreen and unlocks on exit, safely ignoring `NotSupportedError` / `SecurityError` / missing API |
-| `debugHud` *(v0.7)* | `boolean` | `false` | Enables the on-demand lightweight Diagnostics HUD overlay (`0` overhead when hidden) |
-| `debugHudShortcut` *(v0.7)* | `string \| false` | `"F9"` *(subject to Batch D.1 final check)* | Keyboard shortcut toggling the Diagnostics HUD overlay (`false` disables shortcut) |
+| `fullscreenTarget` *(v0.7)* | `HTMLElement` | `canvas.parentElement \|\| canvas` | Target element requested for Fullscreen API / CSS pseudo-fullscreen fallback |
+| `onLayout` *(v0.7)* | `(layout) => void` | optional | Notified when effective DPR, scaling mode, or backing buffer dimensions change |
+| `debugHud` *(v0.7)* | `boolean` | `false` | Enables the on-demand lightweight Diagnostics HUD overlay (`0` HUD DOM nodes and `0` worker telemetry pushes when hidden) |
+| `debugHudShortcut` *(v0.7)* | `string \| null \| false` | `null` (disabled) | Optional keyboard shortcut toggling the Diagnostics HUD overlay (e.g. `"Ctrl+Shift+D"`, `"F9"`; `null` / `false` disables shortcut) |
 
 ### 4.2 Returned Session Controller Methods
 
@@ -190,8 +192,7 @@ PC WOLF `Game.exe` `.sav` binaries have **no section for active VM call stacks o
 - **Fullscreen API *(v0.7 Batch C)***:
   - `enterFullscreen()` / `exitFullscreen()` / `toggleFullscreen()` / `isFullscreen()` — uses standard Fullscreen API with automatic viewport-filling CSS pseudo-fullscreen fallback when element fullscreen is unavailable (e.g. iOS Safari / embedded mobile WebViews), plus safe-area-inset (`env(safe-area-inset-*)`) padding on virtual keys and input dialogs.
 - **Diagnostics HUD & Sanitized Report *(v0.7 Batch D.1/D.2)***:
-  - `setDebugHudVisible(visible: boolean)` — programmatically toggles the on-demand HUD (FPS, active backend & device-loss recoveries, GPU texture/atlas cache bytes & hit/eviction counters, audio streaming & OGV memory ledger, recent diagnostic counts).
-  - `await session.exportDiagnosticReport()` — returns a structured, **privacy-sanitized JSON report** built strictly from an explicit allowlist:
-    - **Included**: runtime/ABI version, game identity hash/title metadata, selected renderer backend & recovery/fallback counts, texture/atlas/audio/OGV memory telemetry, VM tick/FPS/stuck-detector summary, and bounded sanitized diagnostic entries (codes, severities, counts, relative asset/opcode context).
-    - **Excluded (privacy allowlist guarantee)**: zero host OS filesystem paths, zero URLs containing query strings/tokens, zero cookies/auth headers/credentials, zero user-entered text input contents, and zero raw user save payloads.
-    - *(Note: Exact telemetry field names for `debugHudShortcut` and `exportDiagnosticReport()` will be cross-checked against final Batch C and Batch D.1/D.2 implementations prior to v0.7 merge.)*
+  - `setDebugHudVisible(visible: boolean)` / `isDebugHudVisible(): boolean` — programmatically toggles/queries the zero-overhead on-demand HUD (rolling FPS & avg/P95 tick+render ms, active backend `"WebGPU" | "WebGL2" | "Software2D"` & `deviceRecoveryCount`, GPU texture cache & dynamic atlas utilization & baked filter cache hit rate, SAB audio ring fill/underruns & SoundFont status, OGV active streams & resident bytes, graded Compat counts, `StuckDetector` state, and game binary metadata, plus **"Copy JSON"** and **"Download JSON"** actions).
+  - `await session.exportDiagnosticReport()` — works whether the HUD is hidden or visible and returns a `wolf-diagnostic-report/v1` JSON object constructed strictly through an explicit field-by-field allowlist:
+    - **Included (`wolf-diagnostic-report/v1`)**: `schemaVersion`, `generatedAt` (ISO-8601 UTC), `runtime` (`wolfWebVersion`, `abi`, `frames`, `targetFps`, `viewport`, `renderScale`), `renderer` (`backend`, `deviceRecoveryCount`, `textureCache`, `textureAtlas`, `bakedFilterCache`), `performance` (`fps`, `avgFrameMs`, `p95FrameMs`, `sampleCount`), `audio` (`ringFillFrames`, `ringCapacityFrames`, `ringFillRatio`, `underrunCount`, `soundfontStatus`), `video` (`activeStreams`, `residentBytes`), `compat` (`cosmetic`, `assetMissing`, `logicHazard`, up to `20` deduplicated `recent` entries with allowlisted `{ code, severity, risk, opcode?, count }` only), `stuckDetector` (numeric wait-stack / tick counters & severity enum only), `gameMetadata` (`binaryHeaderVersion`, `behaviorVersion`, `wolfGeneration`, `isUtf8`, `hadGuidelinesNotice`, `archiveFormat`, `encryptionProfiles`, `archiveCount`, `hasWolfxFiles`, `inferredEncoding`), and `capabilities` (boolean feature flags + numeric hints only).
+    - **Excluded (strict privacy allowlist guarantee)**: zero free-form game titles/dialogue, zero `op=122` player text input, zero save variable values or raw save payloads, zero host OS filesystem paths (`/home/...`, `/Users/...`, `C:\...`, `file://...`), zero URLs/query strings, zero cookies/auth headers/Bearer tokens, and zero raw User-Agent strings.

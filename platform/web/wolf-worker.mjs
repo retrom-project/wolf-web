@@ -5,14 +5,8 @@
 import {createSabContentIo} from "./worker/sab-content-io.mjs";
 import {createAudioRingPump} from "./worker/audio-ring-pump.mjs";
 import {createHostCommandDispatcher} from "./worker/host-command-dispatch.mjs";
-import {
-  applyViewportLayout,
-  createLazyAssetBridge,
-  mountAndValidateGameFiles,
-  negotiateRendererPreference,
-  resolveBootViewport,
-  resolveTargetFps,
-} from "./worker/asset-bootstrap.mjs";
+import {createWorkerTelemetry} from "./worker/telemetry.mjs";
+import {applyViewportLayout, createLazyAssetBridge, mountAndValidateGameFiles, negotiateRendererPreference, resolveBootViewport, resolveTargetFps} from "./worker/asset-bootstrap.mjs";
 import {createAssetLoader} from "./host/asset-loader.mjs";
 
 const DEFAULT_TARGET_FPS = 60;
@@ -34,10 +28,9 @@ const hostDispatch = createHostCommandDispatcher({post});
 const audioPump = createAudioRingPump({emitDiagnostic: hostDispatch.emitDiagnostic});
 const sabIo = createSabContentIo({post});
 const assetBridge = createLazyAssetBridge({post, emitDiagnostic: hostDispatch.emitDiagnostic});
+const telemetry = createWorkerTelemetry({post, getSession: () => session, getAudioStats: () => audioPump.getRingStats()});
 
-/**
- * Synchronous random-access byte reader called from `wolf_web::JsSabRangeReader`.
- */
+// Synchronous random-access byte reader called from `wolf_web::JsSabRangeReader`.
 globalThis.wolfReadAt = (fileId, offset, out) => sabIo.readAt(fileId, offset, out);
 
 function clearLoop() {
@@ -53,12 +46,7 @@ function clearLoop() {
 
 async function loadWasmModule(message) {
   let moduleOrPath = message.wasmURL;
-  if (
-    typeof globalThis.fetch === "function" &&
-    typeof globalThis.WebAssembly?.compile === "function" &&
-    typeof message.wasmURL === "string" &&
-    message.wasmURL.length > 0
-  ) {
+  if (typeof globalThis.fetch === "function" && typeof globalThis.WebAssembly?.compile === "function" && typeof message.wasmURL === "string" && message.wasmURL.length > 0) {
     const loader = createAssetLoader({
       assetCache: message.assetCache,
       assetCacheVersion: message.assetCacheVersion,
@@ -85,6 +73,7 @@ async function loadWasmModule(message) {
 function fail(error) {
   if (stopped) return;
   stopped = true;
+  telemetry.close();
   audioPump.setActive(false);
   clearLoop();
   sabIo.closeSyncReaders();
@@ -94,14 +83,9 @@ function fail(error) {
     session?.free();
   } catch {}
   session = null;
-  const panicText =
-    typeof globalThis.__wolfLastPanic === "string" && globalThis.__wolfLastPanic.length > 0
-      ? globalThis.__wolfLastPanic
-      : "";
+  const panicText = typeof globalThis.__wolfLastPanic === "string" ? globalThis.__wolfLastPanic : "";
   const baseText = String(error?.stack || error);
-  const fullError =
-    panicText && !baseText.includes(panicText) ? `${panicText}\n${baseText}` : baseText;
-  post({type: "failure", error: fullError});
+  post({type: "failure", error: panicText && !baseText.includes(panicText) ? `${panicText}\n${baseText}` : baseText});
 }
 
 function scheduleNextTick(now) {
@@ -126,6 +110,7 @@ function scheduleNextTick(now) {
 function handleExitRequested() {
   if (stopped) return;
   stopped = true;
+  telemetry.close();
   audioPump.setActive(false);
   clearLoop();
   sabIo.closeSyncReaders();
@@ -143,6 +128,7 @@ function postStatus() {
 }
 
 function stepAndDispatch(now, {pumpAudio = false} = {}) {
+  const startMs = performance.now();
   const nextFrames = Number(session.step_frame(now));
   frames = nextFrames > frames ? nextFrames : frames + 1;
   if (pumpAudio) {
@@ -150,6 +136,8 @@ function stepAndDispatch(now, {pumpAudio = false} = {}) {
   }
   hostDispatch.dispatchPostTick(session, Math.round(frames * frameMs));
   assetBridge.pollLazyRequests(session, stopped);
+  const endMs = performance.now();
+  telemetry.recordFrame(endMs, Math.max(0, endMs - startMs));
 }
 
 function tick(now) {
@@ -205,25 +193,14 @@ async function start(message) {
 
   const bootSummary = JSON.parse(session.boot_game(message.executionMode || "compat"));
   frameMs = 1000 / resolveTargetFps(session, DEFAULT_TARGET_FPS);
-  const fontFaceCount =
-    typeof session.font_face_count === "function" ? Number(session.font_face_count()) : -1;
+  const fontFaceCount = typeof session.font_face_count === "function" ? Number(session.font_face_count()) : -1;
   if (fontFaceCount === 0) {
-    console.warn(
-      "[wolf-web] MISSING_FONT: no fonts loaded (neither bundled VFS fonts nor host fallback font); UI text will render blank.",
-    );
+    console.warn("[wolf-web] MISSING_FONT: no fonts loaded (neither bundled VFS fonts nor host fallback font); UI text will render blank.");
   }
 
   const {initialWidth, initialHeight} = resolveBootViewport(session, message);
-  const requestedRenderer = await negotiateRendererPreference(
-    message.renderer,
-    hostDispatch.emitDiagnostic,
-  );
-  const backend = await session.attach_canvas(
-    canvas,
-    initialWidth,
-    initialHeight,
-    requestedRenderer,
-  );
+  const requestedRenderer = await negotiateRendererPreference(message.renderer, hostDispatch.emitDiagnostic);
+  const backend = await session.attach_canvas(canvas, initialWidth, initialHeight, requestedRenderer);
   hostDispatch.syncViewport(session);
 
   audioPump.attach({
@@ -266,6 +243,9 @@ async function start(message) {
     handleExitRequested();
     return;
   }
+  if (message.debugHud) {
+    telemetry.setEnabled(true);
+  }
   if (!stopped && !paused) {
     nextTickMs = performance.now() + frameMs;
     scheduleNextTick(performance.now());
@@ -301,6 +281,7 @@ function resumeSession() {
 
 function closeSession() {
   stopped = true;
+  telemetry.close();
   clearLoop();
   sabIo.closeSyncReaders();
   assetBridge.rejectPendingFontWaiter(new Error("WOLF_STOPPED"));
@@ -379,7 +360,16 @@ globalThis.onmessage = async event => {
       case "viewport-layout":
         applyViewportLayout(session, message);
         break;
-      case "video-chunk-req": hostDispatch.handleVideoChunkRequest(session, message, stopped); break;
+      case "video-chunk-req":
+        hostDispatch.handleVideoChunkRequest(session, message, stopped);
+        break;
+      case "set-debug-hud":
+        telemetry.setEnabled(Boolean(message.visible));
+        break;
+      case "export-diagnostic-report":
+        if (!session) throw new Error("WOLF_STOPPED");
+        value = telemetry.buildSnapshot(session);
+        break;
       case "close":
         closeSession();
         break;

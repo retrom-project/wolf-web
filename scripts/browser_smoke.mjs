@@ -713,6 +713,20 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
   });
 
   await new Promise(r => setTimeout(r, waitMs));
+  // Verify Batch D.1/D.2 zero-overhead hidden HUD + on-demand sanitized report + HUD toggle.
+  const hudHiddenCountBefore = document.querySelectorAll("[data-wolf-debug-hud]").length;
+  const hudVisibleBefore = session.isDebugHudVisible();
+  const diagReport = await session.exportDiagnosticReport();
+  session.setDebugHudVisible(true);
+  await new Promise(r => setTimeout(r, 80));
+  const hudVisibleDuring = session.isDebugHudVisible();
+  const hudShownCount = document.querySelectorAll("[data-wolf-debug-hud]").length;
+  const hudPerfText =
+    document.querySelector('[data-wolf-debug-hud] [data-wolf-hud-row="perf"]')?.textContent || "";
+  session.setDebugHudVisible(false);
+  const hudHiddenCountAfter = document.querySelectorAll("[data-wolf-debug-hud]").length;
+  const hudVisibleAfter = session.isDebugHudVisible();
+
   // Capture screenshot asynchronously between frames so WebGL2/WebGPU backbuffer-clearing
   // regressions are caught reliably by this gate.
   const shotBlob = await session.screenshot();
@@ -758,6 +772,16 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
     brightPixels,
     nonBlackRatio: Number((nonBlack / Math.max(bitmap.width * bitmap.height, 1)).toFixed(4)),
     shotBase64: btoa(Array.from(shotPngBytes, b => String.fromCharCode(b)).join("")),
+    hudHiddenCountBefore,
+    hudVisibleBefore,
+    hudVisibleDuring,
+    hudShownCount,
+    hudPerfText,
+    hudHiddenCountAfter,
+    hudVisibleAfter,
+    diagReportSchema: diagReport?.schemaVersion || null,
+    diagReportBackend: diagReport?.renderer?.backend || null,
+    diagReportEncoding: diagReport?.gameMetadata?.inferredEncoding || null,
     failure,
   };
   await session.close();
@@ -969,6 +993,12 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
       rangeRequests,
       rangeBytes,
       totalGameBytes,
+      hudHiddenCountBefore: result.hudHiddenCountBefore,
+      hudShownCount: result.hudShownCount,
+      hudHiddenCountAfter: result.hudHiddenCountAfter,
+      diagReportSchema: result.diagReportSchema,
+      diagReportBackend: result.diagReportBackend,
+      diagReportEncoding: result.diagReportEncoding,
       ...(devWorkerGlueBytes
         ? {devWorkerRequests: [...devWorkerRequests].sort(), devNotFoundPaths}
         : {}),
@@ -989,6 +1019,8 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
         "dialogs.mjs",
         "host/asset-loader.mjs",
         "host/audio-host.mjs",
+        "host/diagnostic-report.mjs",
+        "host/diagnostics-hud.mjs",
         "host/gamepad-mapper.mjs",
         "host/input-controller.mjs",
         "host/viewport-manager.mjs",
@@ -998,6 +1030,7 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
         "worker/audio-ring-pump.mjs",
         "worker/host-command-dispatch.mjs",
         "worker/asset-bootstrap.mjs",
+        "worker/telemetry.mjs",
         "pkg/wolf_web.js",
       ]) {
         assert.ok(
@@ -1007,6 +1040,18 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
       }
     }
     assert.ok(result.frames > 0, `expected rendered frames > 0, got ${result.frames}`);
+    assert.equal(result.hudHiddenCountBefore, 0, "expected 0 HUD DOM nodes when hidden by default");
+    assert.equal(result.hudVisibleBefore, false, "expected isDebugHudVisible() === false by default");
+    assert.equal(
+      result.diagReportSchema,
+      "wolf-diagnostic-report/v1",
+      `expected wolf-diagnostic-report/v1, got ${result.diagReportSchema}`,
+    );
+    assert.equal(result.hudVisibleDuring, true, "expected isDebugHudVisible() === true after toggle on");
+    assert.equal(result.hudShownCount, 1, "expected 1 HUD DOM node when visible");
+    assert.match(result.hudPerfText, /^FPS:/, `expected HUD perf row populated, got ${result.hudPerfText}`);
+    assert.equal(result.hudVisibleAfter, false, "expected isDebugHudVisible() === false after toggle off");
+    assert.equal(result.hudHiddenCountAfter, 0, "expected 0 HUD DOM nodes after hiding");
     assert.equal(
       result.status?.progress,
       false,

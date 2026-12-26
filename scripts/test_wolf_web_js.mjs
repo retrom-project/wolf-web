@@ -6,17 +6,23 @@ import {join} from "node:path";
 import {gunzipSync} from "node:zlib";
 
 import {
+  DIAGNOSTIC_REPORT_SCHEMA_VERSION,
   abi,
   applyGamepadHaptics,
   create,
   createAudioUnlocker,
   createCanvasCursorController,
+  createDiagnosticsHud,
   createPointerMoveCoalescer,
   createVirtualKeyOverlay,
   isOggTheoraBuffer,
   mapClientPointToLogical,
   mapStandardGamepad,
+  matchesHudShortcut,
   mergeConnectedGamepads,
+  parseHudShortcut,
+  probeBrowserCapabilities,
+  sanitizeDiagnosticReport,
 } from "../platform/web/wolf.mjs";
 import {createDialogController} from "../platform/web/dialogs.mjs";
 import {
@@ -38,6 +44,7 @@ import {
   AUDIO_CTRL_READ_POS,
   AUDIO_CTRL_RESET_BASE,
   AUDIO_CTRL_RESET_GEN,
+  AUDIO_CTRL_UNDERRUNS,
   AUDIO_CTRL_WRITE_POS,
   AUDIO_ERROR_BACKOFF_MS,
   AUDIO_ERROR_DIAG_INTERVAL_MS,
@@ -46,6 +53,11 @@ import {
   AUDIO_TARGET_FRAMES,
   createAudioRingPump,
 } from "../platform/web/worker/audio-ring-pump.mjs";
+import {
+  PERF_WINDOW_FRAMES,
+  TELEMETRY_PUSH_INTERVAL_MS,
+  createWorkerTelemetry,
+} from "../platform/web/worker/telemetry.mjs";
 import {
   VIDEO_FRAME_DIAG_INTERVAL_MS,
   createHostCommandDispatcher,
@@ -950,7 +962,8 @@ test("issue #109: virtual key overlay mounts only when enabled/touch, skips Retr
         },
         remove() {
           if (this.parentNode) {
-            this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+            const idx = this.parentNode.children.indexOf(this);
+            if (idx >= 0) this.parentNode.children.splice(idx, 1);
             this.parentNode = null;
           }
         },
@@ -4226,4 +4239,591 @@ test("Batch C audit fixes: subpixel integer pointer mapping, maxDevicePixelRatio
   releaseBufCache();
   assert.deepEqual([...new Uint8Array(await bufPromise)], [10, 20, 30, 40]);
   assert.equal(bufCacheResolved, true);
+});
+
+test("v0.7 Batch D.1: worker telemetry & audio ring stats have zero overhead when hidden and push 500ms snapshots when enabled", () => {
+  // 1. Audio ring pump lock-free getRingStats (fillFrames, fillRatio, underrunCount)
+  const audioSab = new SharedArrayBuffer(AUDIO_SAB_BYTES);
+  const ctrl = new Int32Array(audioSab, 0, 16);
+  const pump = createAudioRingPump({emitDiagnostic: () => {}});
+  pump.attach({audioSab, audioPort: null, onWake: () => {}});
+  Atomics.store(ctrl, AUDIO_CTRL_WRITE_POS, 2048);
+  Atomics.store(ctrl, AUDIO_CTRL_READ_POS, 512);
+  Atomics.store(ctrl, AUDIO_CTRL_UNDERRUNS, 7);
+  const stats = pump.getRingStats();
+  assert.equal(stats.fillFrames, 1536);
+  assert.equal(stats.capacityFrames, AUDIO_RING_FRAMES - 1);
+  assert.ok(stats.fillRatio > 0.18 && stats.fillRatio < 0.2);
+  assert.equal(stats.underrunCount, 7);
+
+  // 2. Worker telemetry: 0 WASM snapshots & 0 postMessage calls while hidden
+  const posted = [];
+  const timers = new Map();
+  let nextTimerId = 1;
+  let wasmTelemetryCalls = 0;
+  let fakeNow = 1000;
+  const mockSession = {
+    telemetry_snapshot_json() {
+      wasmTelemetryCalls += 1;
+      return JSON.stringify({
+        wolfWebVersion: "0.7.0",
+        abi: "wolf-host-v1",
+        backend: "WebGPU",
+        deviceRecoveryCount: 1,
+        frames: 120,
+      });
+    },
+  };
+  const telemetry = createWorkerTelemetry({
+    post: msg => posted.push(msg),
+    getSession: () => mockSession,
+    getAudioStats: () => pump.getRingStats(),
+    now: () => fakeNow,
+    setIntervalFn: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, {fn, ms});
+      return id;
+    },
+    clearIntervalFn: id => {
+      timers.delete(id);
+    },
+  });
+
+  // Record 100 frames while hidden -> zero allocations/serializations/posts
+  for (let i = 0; i < 100; i += 1) {
+    fakeNow += 16.6667;
+    telemetry.recordFrame(fakeNow, i === 99 ? 12.0 : 2.0);
+  }
+  assert.equal(telemetry.isEnabled(), false);
+  assert.equal(wasmTelemetryCalls, 0, "hidden HUD must perform 0 WASM telemetry serializations");
+  assert.equal(posted.length, 0, "hidden HUD must post 0 telemetry messages");
+  assert.equal(timers.size, 0, "hidden HUD must not arm any 500ms interval timer");
+
+  // Enable HUD -> immediate push + 500ms periodic timer
+  telemetry.setEnabled(true);
+  assert.equal(telemetry.isEnabled(), true);
+  assert.equal(wasmTelemetryCalls, 1);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, "telemetry");
+  assert.equal(posted[0].snapshot.backend, "WebGPU");
+  assert.equal(posted[0].snapshot.performance.sampleCount, PERF_WINDOW_FRAMES);
+  assert.ok(posted[0].snapshot.performance.fps >= 59 && posted[0].snapshot.performance.fps <= 61);
+  assert.ok(posted[0].snapshot.performance.p95FrameMs >= 2.0);
+  assert.equal(posted[0].snapshot.audioRing.underrunCount, 7);
+  assert.equal(timers.size, 1);
+  const [[, timerEntry]] = [...timers.entries()];
+  assert.equal(timerEntry.ms, TELEMETRY_PUSH_INTERVAL_MS);
+
+  // Trigger periodic tick
+  timerEntry.fn();
+  assert.equal(wasmTelemetryCalls, 2);
+  assert.equal(posted.length, 2);
+
+  // Disable HUD -> clears timer and stops posting
+  telemetry.setEnabled(false);
+  assert.equal(timers.size, 0);
+  telemetry.close();
+});
+
+test("v0.7 Batch D.1: Diagnostics HUD mounts lazily (0 DOM hidden), supports optional shortcut, Copy/Download JSON, and full teardown", async () => {
+  // Shortcut parsing & matching
+  assert.equal(parseHudShortcut(null), null);
+  assert.equal(parseHudShortcut(false), null);
+  assert.equal(parseHudShortcut(""), null);
+  const ctrlShiftD = parseHudShortcut("Ctrl+Shift+D");
+  assert.deepEqual(ctrlShiftD, {ctrl: true, shift: true, alt: false, meta: false, key: "d"});
+  assert.equal(
+    matchesHudShortcut({ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, key: "D", code: "KeyD"}, ctrlShiftD),
+    true,
+  );
+  assert.equal(
+    matchesHudShortcut({ctrlKey: false, shiftKey: true, altKey: false, metaKey: false, key: "D", code: "KeyD"}, ctrlShiftD),
+    false,
+  );
+  const f9 = parseHudShortcut("F9");
+  assert.equal(matchesHudShortcut({key: "F9", code: "F9"}, f9), true);
+
+  // Mini DOM harness
+  const winListeners = new Map();
+  let copiedText = "";
+  let downloadedName = "";
+  let clickedDownload = false;
+  const makeEl = tag => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      style: {},
+      attrs: {},
+      children: [],
+      parentNode: null,
+      textContent: "",
+      listeners: new Map(),
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+      },
+      getAttribute(k) {
+        return this.attrs[k] ?? null;
+      },
+      appendChild(node) {
+        node.parentNode = this;
+        this.children.push(node);
+        return node;
+      },
+      remove() {
+        if (this.parentNode) {
+          this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+          this.parentNode = null;
+        }
+      },
+      addEventListener(name, fn) {
+        if (!this.listeners.has(name)) this.listeners.set(name, []);
+        this.listeners.get(name).push(fn);
+      },
+      click() {
+        if (this.tagName === "A") {
+          downloadedName = this.download;
+          clickedDownload = true;
+        } else {
+          for (const fn of this.listeners.get("click") || []) fn({});
+        }
+      },
+    };
+    return el;
+  };
+  const body = makeEl("body");
+  const win = {
+    navigator: {
+      clipboard: {
+        async writeText(text) {
+          copiedText = text;
+        },
+      },
+    },
+    addEventListener(name, fn) {
+      if (!winListeners.has(name)) winListeners.set(name, []);
+      winListeners.get(name).push(fn);
+    },
+    removeEventListener(name, fn) {
+      const list = winListeners.get(name);
+      if (list) winListeners.set(name, list.filter(f => f !== fn));
+    },
+  };
+  const doc = {body, defaultView: win, createElement: makeEl};
+  const canvas = {ownerDocument: doc, parentElement: body};
+
+  let dialogOpen = false;
+  const visibilityEvents = [];
+  const sampleReport = {schemaVersion: DIAGNOSTIC_REPORT_SCHEMA_VERSION, ok: true};
+  const hud = createDiagnosticsHud(canvas, {
+    shortcut: "Ctrl+Shift+D",
+    isDialogOpen: () => dialogOpen,
+    exportReport: async () => sampleReport,
+    onVisibilityChange: v => visibilityEvents.push(v),
+  });
+
+  // Hidden by default -> 0 HUD DOM nodes!
+  assert.equal(hud.isVisible(), false);
+  assert.equal(body.children.length, 0);
+
+  // Ignored while modal dialog is open or editable target is focused
+  dialogOpen = true;
+  for (const fn of winListeners.get("keydown") || []) {
+    fn({ctrlKey: true, shiftKey: true, key: "D", code: "KeyD", preventDefault() {}, stopPropagation() {}});
+  }
+  assert.equal(hud.isVisible(), false);
+  dialogOpen = false;
+  for (const fn of winListeners.get("keydown") || []) {
+    fn({
+      ctrlKey: true,
+      shiftKey: true,
+      key: "D",
+      code: "KeyD",
+      target: {tagName: "INPUT"},
+      preventDefault() {},
+      stopPropagation() {},
+    });
+  }
+  assert.equal(hud.isVisible(), false);
+
+  // Trigger shortcut -> mounts HUD DOM node & notifies worker
+  for (const fn of winListeners.get("keydown") || []) {
+    fn({ctrlKey: true, shiftKey: true, key: "D", code: "KeyD", preventDefault() {}, stopPropagation() {}});
+  }
+  assert.equal(hud.isVisible(), true);
+  assert.equal(body.children.length, 1);
+  assert.deepEqual(visibilityEvents, [true]);
+  const root = body.children[0];
+  assert.equal(root.getAttribute("data-wolf-debug-hud"), "true");
+
+  // Update telemetry rows
+  hud.update({
+    backend: "WebGPU",
+    deviceRecoveryCount: 2,
+    viewport: [640, 480],
+    renderScale: 2,
+    performance: {fps: 59.8, avgFrameMs: 1.5, p95FrameMs: 3.2},
+    textureCache: {usedBytes: 8 * 1024 * 1024, budgetBytes: 128 * 1024 * 1024, evictionCount: 3},
+    textureAtlas: {activePages: 2, maxPages: 4, utilization: 0.42},
+    bakedFilterCache: {usedBytes: 2 * 1024 * 1024, hitRate: 0.91},
+    audioRing: {fillFrames: 4096, capacityFrames: 8183, fillRatio: 0.5, underrunCount: 1},
+    soundfontStatus: "loaded",
+    video: {activeStreams: 1, residentBytes: 4 * 1024 * 1024},
+    compat: {cosmetic: 2, assetMissing: 1, logicHazard: 0},
+    stuckDetector: {consecutiveStuckTicks: 12, thresholdTicks: 600, lastSeverity: null},
+    gameMetadata: {
+      wolfGeneration: "v3.50",
+      binaryHeaderVersion: 369,
+      archiveFormat: "single_dxa",
+      encryptionProfiles: ["dxa_v8_wolfcrypt"],
+      inferredEncoding: "utf-8",
+    },
+  });
+  const findByAttr = (node, attr, val) => {
+    if (node.getAttribute?.(attr) === val) return node;
+    for (const c of node.children || []) {
+      const hit = findByAttr(c, attr, val);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  assert.match(findByAttr(root, "data-wolf-hud-row", "perf").textContent, /FPS: 59\.8/);
+  assert.match(findByAttr(root, "data-wolf-hud-row", "backend").textContent, /WebGPU \(rec: 2\)/);
+  assert.match(findByAttr(root, "data-wolf-hud-row", "vram").textContent, /Atlas: 2\/4p 42%/);
+  assert.match(findByAttr(root, "data-wolf-hud-row", "audio").textContent, /SF2: loaded/);
+  assert.match(findByAttr(root, "data-wolf-hud-row", "game").textContent, /v3\.50 \(369\)/);
+
+  // Copy JSON & Download JSON buttons
+  const origCreateUrl = URL.createObjectURL;
+  const origRevokeUrl = URL.revokeObjectURL;
+  URL.createObjectURL = () => "blob:mock-report";
+  URL.revokeObjectURL = () => {};
+  try {
+    findByAttr(root, "data-wolf-hud-action", "copy").click();
+    await new Promise(r => setTimeout(r, 10));
+    assert.deepEqual(JSON.parse(copiedText), sampleReport);
+
+    findByAttr(root, "data-wolf-hud-action", "download").click();
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(clickedDownload, true);
+    assert.equal(downloadedName, "wolf-diagnostic-report.json");
+  } finally {
+    URL.createObjectURL = origCreateUrl;
+    URL.revokeObjectURL = origRevokeUrl;
+  }
+
+  // Hide -> removes DOM node & notifies worker; dispose removes keydown listener
+  hud.setVisible(false);
+  assert.equal(hud.isVisible(), false);
+  assert.equal(body.children.length, 0);
+  assert.deepEqual(visibilityEvents, [true, false]);
+  hud.dispose();
+  assert.equal((winListeners.get("keydown") || []).length, 0);
+});
+
+test("v0.7 Batch D.2: sanitizeDiagnosticReport enforces strict privacy allowlist against all sentinel secrets", () => {
+  const SENTINELS = [
+    "SECRET_OP122_INPUT",
+    "SECRET_SAVE_VAR_TEXT",
+    "/home/alice/private/game.zip",
+    "C:\\Users\\Bob\\secret.sav",
+    "Bearer eyJSECRET",
+    "https://host/x?token=SECRET",
+    "file:///Users/alice/secret.wolf",
+    "alice",
+    "eyJSECRET",
+    "secret.sav",
+  ];
+
+  const poisoned = {
+    schemaVersion: "attacker-override",
+    generatedAt: "https://host/x?token=SECRET",
+    wolfWebVersion: "0.7.0",
+    abi: "wolf-host-v1",
+    backend: "webgpu",
+    deviceRecoveryCount: 2,
+    frames: 3600,
+    targetFps: 60,
+    viewport: [640, 480],
+    renderScale: 2,
+    // Poisoned extra top-level keys simulating accidental leaks of sensitive session state:
+    title: "SECRET_SAVE_VAR_TEXT",
+    identity: "/home/alice/private/game.zip",
+    saveVars: {s1: "SECRET_SAVE_VAR_TEXT", input: "SECRET_OP122_INPUT"},
+    textInput: "SECRET_OP122_INPUT",
+    authHeader: "Bearer eyJSECRET",
+    wasmURL: "https://host/x?token=SECRET",
+    savePath: "C:\\Users\\Bob\\secret.sav",
+    fileUrl: "file:///Users/alice/secret.wolf",
+    textureCache: {usedBytes: 4194304, budgetBytes: 134217728, residentEntries: 18, hits: 99, evictionCount: 4, path: "/home/alice/private/game.zip"},
+    textureAtlas: {enabled: true, activePages: 1, maxPages: 4, residentBytes: 16777216, packedEntries: 42, utilization: 0.3125},
+    bakedFilterCache: {usedBytes: 524288, hits: 19, misses: 1, hitRate: 0.95, evictions: 0},
+    performance: {fps: 59.94, avgFrameMs: 1.82, p95FrameMs: 4.15, sampleCount: 60},
+    audioRing: {fillFrames: 3072, capacityFrames: 8183, fillRatio: 0.3754, underrunCount: 0},
+    soundfontStatus: "loaded",
+    video: {activeStreams: 1, residentBytes: 2097152, url: "https://host/x?token=SECRET"},
+    compat: {
+      cosmetic: 3,
+      assetMissing: 2,
+      logicHazard: 1,
+      recent: [
+        {
+          code: "MISSING_PICTURE_ASSET",
+          severity: "warning",
+          risk: "assetMissing",
+          opcode: 150,
+          count: 2,
+          message: "op=150: /home/alice/private/game.zip SECRET_SAVE_VAR_TEXT",
+          sourceContext: "C:\\Users\\Bob\\secret.sav Bearer eyJSECRET",
+        },
+        {
+          code: "https://host/x?token=SECRET",
+          severity: "Bearer eyJSECRET",
+          risk: "SECRET_OP122_INPUT",
+          opcode: "not-a-number",
+          count: 1,
+        },
+        {
+          code: "/home/alice/private/game.zip",
+          severity: "error",
+          risk: "logicHazard",
+          count: 4,
+        },
+      ],
+    },
+    stuckDetector: {
+      thresholdTicks: 600,
+      consecutiveStuckTicks: 45,
+      unansweredInputTicks: 0,
+      reportedCount: 1,
+      lastSeverity: "stuck",
+      activeFiberCount: 2,
+      summary: "SECRET_OP122_INPUT /home/alice/private/game.zip",
+      nonZeroVars: {s0: "SECRET_SAVE_VAR_TEXT"},
+      waitStack: [
+        {
+          fiberId: 1,
+          kind: "Main",
+          waitType: "TextInput",
+          programId: "CE:12",
+          pc: 8,
+          stackDepth: 2,
+          buffer: "SECRET_OP122_INPUT",
+        },
+        {
+          fiberId: 2,
+          kind: "Bearer eyJSECRET",
+          waitType: "SECRET_SAVE_VAR_TEXT",
+          programId: "C:\\Users\\Bob\\secret.sav",
+          pc: 3,
+          stackDepth: 1,
+        },
+      ],
+    },
+    gameMetadata: {
+      binaryHeaderVersion: 369,
+      behaviorVersion: 369,
+      wolfGeneration: "v3.50",
+      isUtf8: true,
+      hadGuidelinesNotice: true,
+      archiveFormat: "single_dxa",
+      encryptionProfiles: ["dxa_v8_wolfcrypt", "Bearer eyJSECRET", "/home/alice/private/game.zip"],
+      archiveCount: 1,
+      hasWolfxFiles: false,
+      inferredEncoding: "utf-8",
+      title: "SECRET_SAVE_VAR_TEXT",
+    },
+    capabilities: {
+      ...probeBrowserCapabilities({
+        navigator: {gpu: {requestAdapter() {}}, hardwareConcurrency: 8, userAgent: "Bearer eyJSECRET /home/alice/private/game.zip"},
+        WebGL2RenderingContext: function () {},
+        OffscreenCanvas: function () {},
+        SharedArrayBuffer: function () {},
+        crossOriginIsolated: true,
+        AudioWorkletNode: function () {},
+        caches: {open() {}},
+        devicePixelRatio: 2,
+      }),
+      cookie: "Bearer eyJSECRET",
+    },
+  };
+
+  const report = sanitizeDiagnosticReport(poisoned);
+  const serialized = JSON.stringify(report);
+
+  for (const secret of SENTINELS) {
+    assert.equal(
+      serialized.includes(secret),
+      false,
+      `sanitized diagnostic report leaked forbidden sentinel ${JSON.stringify(secret)}: ${serialized}`,
+    );
+  }
+
+  // Verify legitimate structured fields survived intact.
+  assert.equal(report.schemaVersion, DIAGNOSTIC_REPORT_SCHEMA_VERSION);
+  assert.equal(report.runtime.wolfWebVersion, "0.7.0");
+  assert.equal(report.renderer.backend, "WebGPU");
+  assert.equal(report.renderer.deviceRecoveryCount, 2);
+  assert.equal(report.renderer.textureCache.usedBytes, 4194304);
+  assert.equal(report.renderer.textureAtlas.activePages, 1);
+  assert.equal(report.renderer.textureAtlas.utilization, 0.3125);
+  assert.equal(report.renderer.bakedFilterCache.hitRate, 0.95);
+  assert.equal(report.audio.soundfontStatus, "loaded");
+  assert.equal(report.video.activeStreams, 1);
+  assert.equal(report.compat.recent.length, 3);
+  assert.equal(report.compat.recent[0].code, "MISSING_PICTURE_ASSET");
+  assert.equal(report.compat.recent[0].opcode, 150);
+  assert.equal(report.compat.recent[1].code, "UNKNOWN_CODE");
+  assert.equal(report.compat.recent[2].code, "UNKNOWN_CODE");
+  assert.equal(report.stuckDetector.waitStack[0].programId, "CE:12");
+  assert.equal(report.stuckDetector.waitStack[1].programId, null);
+  assert.equal(report.stuckDetector.waitStack[1].kind, "Unknown");
+  assert.deepEqual(report.gameMetadata.encryptionProfiles, ["dxa_v8_wolfcrypt"]);
+  assert.equal(report.capabilities.webgpu, true);
+  assert.equal(report.capabilities.hardwareConcurrency, 8);
+});
+
+test("v0.7 Batch D.1/D.2: host create() wires debugHud, setDebugHudVisible, isDebugHudVisible, and exportDiagnosticReport while hidden", async () => {
+  let workerRef = null;
+
+  await withMockHostEnv(
+    (worker, msg) => {
+      workerRef = worker;
+      if (msg.type === "start") {
+        worker.emit({
+          type: "started",
+          backend: "webgl2",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 12,
+        });
+      } else if (msg.type === "export-diagnostic-report") {
+        worker.emit({
+          type: "result",
+          id: msg.id,
+          value: {
+            wolfWebVersion: "0.7.0",
+            abi: "wolf-host-v1",
+            backend: "WebGL2",
+            deviceRecoveryCount: 0,
+            frames: 12,
+            targetFps: 60,
+            viewport: [640, 480],
+            renderScale: 1,
+            soundfontStatus: "none",
+            compat: {cosmetic: 0, assetMissing: 0, logicHazard: 0, recent: []},
+            secretLeakAttempt: "SECRET_OP122_INPUT /home/alice/private/game.zip",
+          },
+        });
+      }
+    },
+    async ({makeCanvas, postedToWorker}) => {
+      const msgs = () => postedToWorker.map(p => p.msg);
+      const canvas = makeCanvas();
+      const bodyChildren = [];
+      canvas.ownerDocument.body = {
+        children: bodyChildren,
+        appendChild(el) {
+          el.parentNode = this;
+          bodyChildren.push(el);
+          return el;
+        },
+      };
+      canvas.ownerDocument.createElement = tag => ({
+        tagName: tag.toUpperCase(),
+        style: {},
+        attrs: {},
+        children: [],
+        textContent: "",
+        parentNode: null,
+        setAttribute(k, v) {
+          this.attrs[k] = String(v);
+        },
+        getAttribute(k) {
+          return this.attrs[k] ?? null;
+        },
+        appendChild(el) {
+          el.parentNode = this;
+          this.children.push(el);
+          return el;
+        },
+        addEventListener() {},
+        remove() {
+          if (this.parentNode) {
+            const idx = this.parentNode.children.indexOf(this);
+            if (idx >= 0) this.parentNode.children.splice(idx, 1);
+            this.parentNode = null;
+          }
+        },
+      });
+
+      const session = await create({
+        canvas,
+        files: [{path: "Data.wolf", sizeBytes: 64}],
+        readFile: async (_p, _o, len) => new Uint8Array(len),
+      });
+      try {
+        // Hidden by default: 0 DOM nodes, start.debugHud === false, 0 set-debug-hud messages
+        assert.equal(session.isDebugHudVisible(), false);
+        assert.equal(bodyChildren.length, 0);
+        const startMsg = msgs().find(m => m.type === "start");
+        assert.equal(startMsg.debugHud, false);
+        assert.equal(msgs().some(m => m.type === "set-debug-hud"), false);
+
+        // exportDiagnosticReport works while hidden and strips forbidden fields
+        const report = await session.exportDiagnosticReport();
+        assert.equal(report.schemaVersion, DIAGNOSTIC_REPORT_SCHEMA_VERSION);
+        assert.equal(report.renderer.backend, "WebGL2");
+        assert.equal(JSON.stringify(report).includes("SECRET_OP122_INPUT"), false);
+        assert.equal(JSON.stringify(report).includes("/home/alice"), false);
+
+        // Toggle HUD visible -> creates 1 DOM overlay & notifies worker
+        session.setDebugHudVisible(true);
+        assert.equal(session.isDebugHudVisible(), true);
+        assert.equal(bodyChildren.length, 1);
+        assert.deepEqual(
+          msgs().filter(m => m.type === "set-debug-hud"),
+          [{type: "set-debug-hud", visible: true}],
+        );
+
+        // Telemetry push updates HUD without error
+        workerRef.emit({
+          type: "telemetry",
+          snapshot: {backend: "WebGL2", performance: {fps: 60, avgFrameMs: 1.1, p95FrameMs: 2.0}},
+        });
+
+        // Hide HUD -> removes DOM node & stops worker telemetry
+        session.setDebugHudVisible(false);
+        assert.equal(session.isDebugHudVisible(), false);
+        assert.equal(bodyChildren.length, 0);
+        assert.deepEqual(
+          msgs().filter(m => m.type === "set-debug-hud"),
+          [
+            {type: "set-debug-hud", visible: true},
+            {type: "set-debug-hud", visible: false},
+          ],
+        );
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+test("v0.7 line-budget guard: wolf-worker.mjs <= 398 lines and host/*.mjs <= 600 lines", async () => {
+  const workerSrc = await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8");
+  const workerLines = workerSrc.split("\n").length - (workerSrc.endsWith("\n") ? 1 : 0);
+  assert.ok(
+    workerLines <= 398,
+    `platform/web/wolf-worker.mjs must stay <= 398 lines (got ${workerLines})`,
+  );
+
+  const hostDir = new URL("../platform/web/host/", import.meta.url);
+  for (const name of await readdir(hostDir)) {
+    if (!name.endsWith(".mjs")) continue;
+    const src = await readFile(new URL(name, hostDir), "utf8");
+    const lines = src.split("\n").length - (src.endsWith("\n") ? 1 : 0);
+    assert.ok(lines <= 600, `platform/web/host/${name} must stay <= 600 lines (got ${lines})`);
+  }
 });

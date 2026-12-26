@@ -301,3 +301,79 @@ fn registry_players_clamp_audio_and_prevent_aba_reuse() {
     assert_eq!(reg.pixel_format_code(h2), 444);
     assert_eq!(reg.pixel_format_code(h1), 0);
 }
+
+#[test]
+fn registry_cumulative_staging_quota_rejects_excess() {
+    assert_eq!(registry::MAX_OGV_BUFFER_BYTES, 256 * 1024 * 1024);
+    assert_eq!(registry::MAX_TOTAL_OGV_STAGING_BYTES, 256 * 1024 * 1024);
+
+    // Single allocation exceeding 256 MiB is rejected immediately.
+    let mut default_reg = registry::Registry::new();
+    assert_eq!(default_reg.buf_alloc(256 * 1024 * 1024 + 1), 0);
+    assert!(default_reg.last_error().contains("invalid OGV buffer size"));
+    assert_eq!(default_reg.staging_total_bytes(), 0);
+
+    // Cumulative staging quota rejects additional buffers once total reaches the cap.
+    let mut reg = registry::Registry::with_staging_limit(1024);
+    let b1 = reg.buf_alloc(600);
+    let b2 = reg.buf_alloc(424);
+    assert_ne!(b1, 0);
+    assert_ne!(b2, 0);
+    assert_eq!(reg.staging_total_bytes(), 1024);
+
+    assert_eq!(reg.buf_alloc(1), 0);
+    assert!(reg.last_error().contains("quota exceeded"));
+    assert_eq!(reg.staging_total_bytes(), 1024);
+}
+
+#[test]
+fn registry_staging_quota_restored_after_buf_free() {
+    let mut reg = registry::Registry::with_staging_limit(1024);
+    let b1 = reg.buf_alloc(700);
+    let b2 = reg.buf_alloc(324);
+    assert_ne!(b1, 0);
+    assert_ne!(b2, 0);
+    assert_eq!(reg.staging_total_bytes(), 1024);
+    assert_eq!(reg.buf_alloc(100), 0);
+
+    // Freeing b1 releases 700 bytes; double-free does not alter accounting.
+    assert!(reg.buf_free(b1));
+    assert!(!reg.buf_free(b1));
+    assert_eq!(reg.staging_total_bytes(), 324);
+
+    let b3 = reg.buf_alloc(700);
+    assert_ne!(b3, 0);
+    assert_eq!(reg.staging_total_bytes(), 1024);
+
+    assert!(reg.buf_free(b2));
+    assert!(reg.buf_free(b3));
+    assert_eq!(reg.staging_total_bytes(), 0);
+}
+
+#[test]
+fn registry_staging_quota_restored_after_open_buf_failure() {
+    let mut reg = registry::Registry::with_staging_limit(TINY_444_OGV.len());
+    let b_corrupt = reg.buf_alloc(TINY_444_OGV.len() as u32);
+    assert_ne!(b_corrupt, 0);
+    assert_eq!(reg.staging_total_bytes(), TINY_444_OGV.len());
+    // Fill buffer with non-OGV payload so `OgvPlayer::open` fails.
+    reg.buf_slice_mut(b_corrupt).unwrap().fill(0xAA);
+    // Quota is full before open_buf.
+    assert_eq!(reg.buf_alloc(1), 0);
+
+    // `open_buf` fails on corrupt payload, yet MUST remove the staging entry and restore quota.
+    assert_eq!(reg.open_buf(b_corrupt), 0);
+    assert!(reg.buf_slice(b_corrupt).is_none());
+    assert_eq!(reg.staging_total_bytes(), 0);
+
+    // Full quota is immediately usable again for a valid OGV stream.
+    let b_valid = reg.buf_alloc(TINY_444_OGV.len() as u32);
+    assert_ne!(b_valid, 0);
+    assert_eq!(reg.staging_total_bytes(), TINY_444_OGV.len());
+    reg.buf_slice_mut(b_valid)
+        .unwrap()
+        .copy_from_slice(TINY_444_OGV);
+    let handle = reg.open_buf(b_valid);
+    assert_ne!(handle, 0);
+    assert_eq!(reg.staging_total_bytes(), 0);
+}

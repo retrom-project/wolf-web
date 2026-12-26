@@ -22,7 +22,8 @@ mod writer;
 pub use crypto::{decrypt_native_sav, encrypt_native_sav};
 pub use export::{
     DEFAULT_EXPORT_ENCRYPTION_MODE, DEFAULT_EXPORT_SAVE_VERSION, NativeSavExportOptions,
-    encode_native_sav, export_snapshot_to_native_sav, snapshot_to_decoded_native_sav,
+    NativeSavExportResult, encode_native_sav, export_snapshot_to_native_sav,
+    export_snapshot_to_native_sav_with_metadata, snapshot_to_decoded_native_sav,
 };
 pub(crate) use import::{
     NativeSavImportCtx, NativeSavImportOutcome, import_decoded_native_sav_to_snapshot,
@@ -43,8 +44,9 @@ pub use types::{
 use crypto::{MsvcRng, Mt19937, compute_sav_checksum};
 
 use crate::arithmetic::DatabaseKind;
+use crate::host::{Diagnostic, DiagnosticSeverity};
 use crate::save::{SAVE_FORMAT_VERSION, SaveHeader, SaveOrigin};
-use crate::world::{DatabaseBank, WorldState};
+use crate::world::{DatabaseBank, WorldError, WorldState};
 use reader::SavReader;
 use sections::{
     read_sec1_xy_arrays, read_sec2_map, read_sec3_system, read_sec4_vars, read_sec5_hero,
@@ -152,17 +154,7 @@ pub fn decode_native_sav_with_encoding(
 
     // Populate Mutable DB from Sec 7 CDB (preserving `.project` metadata from `template_databases`,
     // or seeding default mutable tables when Sec 7 CDB has 0 types, e.g. `YAMIKKO SaveData99.sav`).
-    if cdb.types.is_empty() {
-        world
-            .databases
-            .init_default_mutable_from(template_databases);
-    } else if world
-        .databases
-        .load_mutable_overlay_from_native_sav(&cdb, template_databases)
-        .is_err()
-    {
-        let _ = world.databases.load(DatabaseKind::Mutable, &cdb, None);
-    }
+    apply_native_sav_cdb(&mut world, &cdb, template_databases).ok()?;
     world.databases.attach_boot_static_from(template_databases);
 
     // Synthetic `Sys[24] = 1` confirms valid existing save (`sub_99A710` `0x99bd2a`).
@@ -182,6 +174,62 @@ pub fn decode_native_sav_with_encoding(
         replay,
         world,
     })
+}
+
+fn apply_native_sav_cdb(
+    world: &mut WorldState,
+    cdb: &wolf_data::Database,
+    template_databases: &DatabaseBank,
+) -> Result<(), WorldError> {
+    apply_native_sav_cdb_with(
+        world,
+        cdb,
+        template_databases,
+        DatabaseBank::load_mutable_overlay_from_native_sav,
+        |bank, db| bank.load(DatabaseKind::Mutable, db, None),
+    )
+}
+
+pub(super) fn apply_native_sav_cdb_with<FOverlay, FRaw>(
+    world: &mut WorldState,
+    cdb: &wolf_data::Database,
+    template_databases: &DatabaseBank,
+    load_overlay: FOverlay,
+    load_raw: FRaw,
+) -> Result<(), WorldError>
+where
+    FOverlay:
+        FnOnce(&mut DatabaseBank, &wolf_data::Database, &DatabaseBank) -> Result<(), WorldError>,
+    FRaw: FnOnce(&mut DatabaseBank, &wolf_data::Database) -> Result<(), WorldError>,
+{
+    if cdb.types.is_empty() {
+        world
+            .databases
+            .init_default_mutable_from(template_databases);
+        return Ok(());
+    }
+    if let Err(overlay_err) = load_overlay(&mut world.databases, cdb, template_databases) {
+        world.pending_compat_diagnostics.push(Diagnostic::new(
+            DiagnosticSeverity::Warning,
+            "NATIVE_SAV_CDB_OVERLAY_FALLBACK",
+            format!(
+                "Sec 7 CDB overlay merge against boot template failed ({overlay_err}); falling back to raw Mutable DB load"
+            ),
+            Some("native_sav/sec7_cdb".to_owned()),
+        ));
+        if let Err(raw_err) = load_raw(&mut world.databases, cdb) {
+            world.pending_compat_diagnostics.push(Diagnostic::new(
+                DiagnosticSeverity::Error,
+                "NATIVE_SAV_CDB_LOAD_FAILED",
+                format!(
+                    "Sec 7 CDB fallback raw Mutable DB load failed ({raw_err}); rejecting unrecoverable CDB payload"
+                ),
+                Some("native_sav/sec7_cdb".to_owned()),
+            ));
+            return Err(raw_err);
+        }
+    }
+    Ok(())
 }
 
 /// Decodes a native WOLF `.sav` into a [`WorldState`] for `op=221` / `op=222`.

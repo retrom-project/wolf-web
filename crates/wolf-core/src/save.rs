@@ -22,7 +22,7 @@ use crate::host::{AssetHost, HostError, SaveStore};
 use crate::native_sav;
 use crate::picture::PictureManager;
 use crate::scene::MapScene;
-use crate::vm::Vm;
+use crate::vm::{FiberKind, FiberWait, Vm};
 use crate::world::{DatabaseBank, DatabaseValue, VarContext, WorldError, WorldState};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -254,6 +254,56 @@ impl EngineSnapshot {
         }
         Ok(snapshot)
     }
+
+    /// Returns `true` when this snapshot carries an active mid-event VM call stack or blocking
+    /// mid-event wait (message, choice, text input, key wait, move-route wait, or camera scroll)
+    /// that PC native WOLF `.sav` files cannot serialize.
+    ///
+    /// Returns `false` for:
+    /// - Idle map top-level loops (no live foreground `Main` fiber and no fiber suspended on a
+    ///   blocking mid-event wait; background parallel fibers in `Ready`/`Ticks`/`Retry` respawn
+    ///   naturally on load);
+    /// - Native `op=220` save trigger points (`vm.pending_save_request` is `SaveRequest::Save`,
+    ///   or a `Main` fiber yielded specifically for `op=220` commit with `FiberWait::Retry` and
+    ///   no active transition/picture gate).
+    pub fn has_active_mid_event_stack(&self) -> bool {
+        if matches!(self.vm.pending_save_request, Some(SaveRequest::Save { .. })) {
+            return false;
+        }
+        let pic_blocking = self.pictures.transition_active() || self.pictures.vm_blocked();
+        for fiber in self.vm.fibers() {
+            if fiber.stack.is_empty() || matches!(fiber.wait, FiberWait::Done | FiberWait::Fault(_))
+            {
+                continue;
+            }
+            if is_blocking_mid_event_wait(&fiber.wait) {
+                return true;
+            }
+            if fiber.kind == FiberKind::Main {
+                if matches!(fiber.wait, FiberWait::Retry) && !pic_blocking {
+                    // `op=220` Save sets `FiberWait::Retry` before yielding to `commit_post_vm_requests`
+                    // (which consumes `pending_save_request` before calling `create_snapshot` and
+                    // strips transient transitions). Treat that clean native save point as non-lossy.
+                    continue;
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+
+const fn is_blocking_mid_event_wait(wait: &FiberWait) -> bool {
+    matches!(
+        wait,
+        FiberWait::Message(_)
+            | FiberWait::Choice(_)
+            | FiberWait::TextInput { .. }
+            | FiberWait::Input { .. }
+            | FiberWait::MoveRoute
+            | FiberWait::MoveRouteActor(_)
+            | FiberWait::CameraScroll
+    )
 }
 
 /// Resolves a WOLF `220`/`221`/`222` slot/path operand matching `native_control.rs:733-753`.

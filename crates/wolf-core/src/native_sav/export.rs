@@ -499,11 +499,38 @@ pub fn snapshot_to_decoded_native_sav(
     }
 }
 
+/// Result of exporting an [`EngineSnapshot`] to an encrypted PC native WOLF `.sav` binary,
+/// carrying fidelity metadata for host/frontend warning banners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeSavExportResult {
+    /// Encrypted PC native WOLF `.sav` binary bytes.
+    pub bytes: Vec<u8>,
+    /// `true` when the source [`EngineSnapshot`] was captured mid-event with an active VM call
+    /// stack or blocking mid-event wait (`EngineSnapshot::has_active_mid_event_stack`). PC
+    /// `Game.exe` does not persist VM stacks in `.sav` files, so callers should advise saving via
+    /// the in-game native save menu (`op=220`) for complete event state.
+    pub mid_event_lossy_warning: bool,
+}
+
+/// Converts a deterministic [`EngineSnapshot`] into an encrypted PC native WOLF `.sav` binary
+/// together with export fidelity metadata (`mid_event_lossy_warning`).
+pub fn export_snapshot_to_native_sav_with_metadata(
+    snapshot: &EngineSnapshot,
+    opts: &NativeSavExportOptions,
+) -> Result<NativeSavExportResult, SaveError> {
+    let mid_event_lossy_warning = snapshot.has_active_mid_event_stack();
+    let decoded = snapshot_to_decoded_native_sav(snapshot, opts);
+    let bytes = encode_native_sav(&decoded, opts)?;
+    Ok(NativeSavExportResult {
+        bytes,
+        mid_event_lossy_warning,
+    })
+}
+
 /// Converts a deterministic [`EngineSnapshot`] into an encrypted PC native WOLF `.sav` binary.
 pub fn export_snapshot_to_native_sav(
     snapshot: &EngineSnapshot,
     opts: &NativeSavExportOptions,
 ) -> Result<Vec<u8>, SaveError> {
-    let decoded = snapshot_to_decoded_native_sav(snapshot, opts);
-    encode_native_sav(&decoded, opts)
+    export_snapshot_to_native_sav_with_metadata(snapshot, opts).map(|res| res.bytes)
 }

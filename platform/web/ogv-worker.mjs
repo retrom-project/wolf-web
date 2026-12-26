@@ -15,11 +15,14 @@ const textDecoder = new TextDecoder();
 
 function lastWasmError() {
   if (!ex) return "OGV decoder uninitialized";
-  const ptr = ex.ogv_last_error_ptr() >>> 0;
+  // Query length before pointer so zero WASM calls occur between `ogv_last_error_ptr` and copy.
   const len = ex.ogv_last_error_len() >>> 0;
+  if (!len) return "unknown OGV decode error";
+  const ptr = ex.ogv_last_error_ptr() >>> 0;
   const memLen = ex.memory?.buffer?.byteLength ?? 0;
-  if (!ptr || !len || ptr + len > memLen) return "unknown OGV decode error";
-  return textDecoder.decode(new Uint8Array(ex.memory.buffer, ptr, len));
+  if (!ptr || ptr + len > memLen) return "unknown OGV decode error";
+  const copy = new Uint8Array(ex.memory.buffer, ptr, len).slice();
+  return textDecoder.decode(copy);
 }
 
 function isStreamPaused(s) {
@@ -44,9 +47,11 @@ function snapshotClock(s, now) {
 }
 
 function copyRgbaAndPost(s) {
-  const ptr = ex.ogv_video_rgba_ptr(s.handle) >>> 0;
+  // Query metadata before pointer so zero WASM calls occur between `ogv_video_rgba_ptr` and copy.
   const len = ex.ogv_video_rgba_len(s.handle) >>> 0;
+  const ptsMs = ex.ogv_video_pts_ms(s.handle);
   const expectedLen = s.width * s.height * 4;
+  const ptr = ex.ogv_video_rgba_ptr(s.handle) >>> 0;
   const memLen = ex.memory?.buffer?.byteLength ?? 0;
   if (!ptr || len < expectedLen || ptr + expectedLen > memLen) {
     globalThis.postMessage({
@@ -58,10 +63,8 @@ function copyRgbaAndPost(s) {
     s.ended = true;
     return;
   }
-  const view = new Uint8Array(ex.memory.buffer, ptr, expectedLen);
   const copy = new Uint8Array(expectedLen);
-  copy.set(view);
-  const ptsMs = ex.ogv_video_pts_ms(s.handle);
+  copy.set(new Uint8Array(ex.memory.buffer, ptr, expectedLen));
   globalThis.postMessage(
     {
       type: "frame",
@@ -315,8 +318,9 @@ globalThis.onmessage = async event => {
           });
           return;
         }
-        const ptr = ex.ogv_buf_ptr(bufId) >>> 0;
+        // Query length before pointer so zero WASM calls occur between `ogv_buf_ptr` and copy.
         const len = ex.ogv_buf_len(bufId) >>> 0;
+        const ptr = ex.ogv_buf_ptr(bufId) >>> 0;
         const memLen = ex.memory?.buffer?.byteLength ?? 0;
         if (!ptr || len !== bytes.byteLength || ptr + len > memLen) {
           globalThis.postMessage({
@@ -536,8 +540,9 @@ globalThis.onmessage = async event => {
       const maxFrames = Math.max(256, Math.min(32768, Number(msg.maxFrames) | 0 || 8192));
       const frames = ex.ogv_decode_audio(s.handle, maxFrames);
       if (frames > 0) {
-        const ptr = ex.ogv_audio_pcm_ptr(s.handle) >>> 0;
+        // Query PTS before pointer so zero WASM calls occur between `ogv_audio_pcm_ptr` and copy.
         const ptsMs = ex.ogv_audio_pts_ms(s.handle);
+        const ptr = ex.ogv_audio_pcm_ptr(s.handle) >>> 0;
         const sampleCount = frames * 2;
         const byteLen = sampleCount * 4;
         const memLen = ex.memory?.buffer?.byteLength ?? 0;
@@ -556,9 +561,8 @@ globalThis.onmessage = async event => {
           });
           break;
         }
-        const view = new Float32Array(ex.memory.buffer, ptr, sampleCount);
         const copy = new Float32Array(sampleCount);
-        copy.set(view);
+        copy.set(new Float32Array(ex.memory.buffer, ptr, sampleCount));
         globalThis.postMessage(
           {
             type: "audio-chunk",

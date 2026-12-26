@@ -412,6 +412,22 @@ impl WolfWebSession {
         serde_json::to_string(&exported).map_err(to_js_err)
     }
 
+    /// Return `true` when the booted engine currently has an active mid-event VM call stack or
+    /// blocking event wait that PC native `.sav` export cannot serialize losslessly.
+    pub fn has_active_mid_event_stack(&self) -> bool {
+        self.bridge.has_active_mid_event_stack()
+    }
+
+    /// Export the live booted engine state as an encrypted PC native WOLF `.sav` binary encoded as
+    /// JSON (`{ data, byteLength, midEventLossyWarning }`).
+    pub fn export_native_sav_json(&self) -> Result<String, JsValue> {
+        let exported = self
+            .bridge
+            .export_native_sav_payload(&wolf_core::native_sav::NativeSavExportOptions::default())
+            .map_err(to_js_err)?;
+        serde_json::to_string(&exported).map_err(to_js_err)
+    }
+
     /// Acknowledge a persisted `GAME_SAVE` revision.
     pub fn acknowledge_save(&mut self, revision: &str) {
         self.bridge.acknowledge_save(revision);

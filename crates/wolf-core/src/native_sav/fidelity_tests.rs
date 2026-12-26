@@ -851,3 +851,472 @@ fn assert_tile_flags_prefix_and_pic_diagnostics(
         "expected exactly 5 warnings (no spurious warning for native-deleted <SCREENSHOT>): {diag_codes:?}"
     );
 }
+
+#[test]
+fn sec7_cdb_fallback_records_warning_and_propagates_unrecoverable_load_error() {
+    use crate::arithmetic::{DatabaseAddress, DatabaseKind};
+    use crate::host::DiagnosticSeverity;
+    use crate::world::{DatabaseValue, WorldError};
+    use wolf_data::{Database, DatabaseRow, DatabaseType, Span, WolfString};
+
+    let sample_cdb = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: vec![DatabaseType {
+            span: Span::new(0, 0),
+            tag: 120_000,
+            extra: None,
+            fields: vec![1000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![42],
+                strings: Vec::new(),
+            }],
+        }],
+        terminator: 0xC4,
+    };
+    let template = DatabaseBank::default();
+
+    // 1. Overlay fails, raw fallback succeeds -> Warning diagnostic recorded and raw CDB loaded.
+    let mut world_ok = WorldState::new();
+    let res_ok = apply_native_sav_cdb_with(
+        &mut world_ok,
+        &sample_cdb,
+        &template,
+        |_, _, _| Err(WorldError::DatabaseLimit("template schema mismatch".into())),
+        |bank, db| bank.load(DatabaseKind::Mutable, db, None),
+    );
+    assert!(res_ok.is_ok(), "raw fallback load should succeed");
+    assert_eq!(world_ok.pending_compat_diagnostics.len(), 1);
+    let warn = &world_ok.pending_compat_diagnostics[0];
+    assert_eq!(warn.severity, DiagnosticSeverity::Warning);
+    assert_eq!(warn.code, "NATIVE_SAV_CDB_OVERLAY_FALLBACK");
+    assert!(warn.message.contains("template schema mismatch"));
+    assert_eq!(warn.source_context.as_deref(), Some("native_sav/sec7_cdb"));
+    assert_eq!(
+        world_ok
+            .databases
+            .read_number(DatabaseAddress {
+                kind: DatabaseKind::Mutable,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        42
+    );
+
+    // 2. Both overlay and raw fallback fail -> records Warning + Error diagnostics and returns Err.
+    let mut world_err = WorldState::new();
+    let res_err = apply_native_sav_cdb_with(
+        &mut world_err,
+        &sample_cdb,
+        &template,
+        |_, _, _| Err(WorldError::DatabaseLimit("overlay failure".into())),
+        |_, _| Err(WorldError::DatabaseLimit("corrupt mutable table".into())),
+    );
+    assert!(
+        matches!(res_err, Err(WorldError::DatabaseLimit(ref msg)) if msg == "corrupt mutable table"),
+        "unrecoverable fallback error must propagate cleanly: {res_err:?}"
+    );
+    assert_eq!(world_err.pending_compat_diagnostics.len(), 2);
+    assert_eq!(
+        world_err.pending_compat_diagnostics[0].code,
+        "NATIVE_SAV_CDB_OVERLAY_FALLBACK"
+    );
+    let err_diag = &world_err.pending_compat_diagnostics[1];
+    assert_eq!(err_diag.severity, DiagnosticSeverity::Error);
+    assert_eq!(err_diag.code, "NATIVE_SAV_CDB_LOAD_FAILED");
+    assert!(err_diag.message.contains("corrupt mutable table"));
+    assert_eq!(
+        err_diag.source_context.as_deref(),
+        Some("native_sav/sec7_cdb")
+    );
+
+    // 3. Empty CDB seeds clean default mutable tables without spurious diagnostics.
+    let empty_cdb = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: Vec::new(),
+        terminator: 0xC4,
+    };
+    let mut tpl_with_defaults = DatabaseBank::new();
+    let seed_db = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: vec![DatabaseType {
+            span: Span::new(0, 0),
+            tag: 120_000,
+            extra: None,
+            fields: vec![2000],
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: Vec::new(),
+                strings: vec![WolfString::from_raw(
+                    b"default_row".to_vec(),
+                    Span::new(0, 0),
+                    TextEncoding::Utf8,
+                    true,
+                )],
+            }],
+        }],
+        terminator: 0xC4,
+    };
+    tpl_with_defaults
+        .load(DatabaseKind::Mutable, &seed_db, None)
+        .unwrap();
+    let mut world_empty = WorldState::new();
+    apply_native_sav_cdb_with(
+        &mut world_empty,
+        &empty_cdb,
+        &tpl_with_defaults,
+        |_, _, _| unreachable!("empty CDB must not invoke overlay loader"),
+        |_, _| unreachable!("empty CDB must not invoke raw loader"),
+    )
+    .unwrap();
+    assert!(world_empty.pending_compat_diagnostics.is_empty());
+    assert_eq!(
+        world_empty
+            .databases
+            .read_value(DatabaseAddress {
+                kind: DatabaseKind::Mutable,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        DatabaseValue::Text("default_row".to_owned())
+    );
+}
+
+fn make_vm_cmd(opcode: u32, args: Vec<i32>, texts: &[&str]) -> wolf_data::RawCommand {
+    wolf_data::RawCommand {
+        span: wolf_data::Span::new(0, 0),
+        opcode,
+        indent: 0,
+        args,
+        strings: texts
+            .iter()
+            .map(|t| {
+                wolf_data::WolfString::from_raw(
+                    t.as_bytes().to_vec(),
+                    wolf_data::Span::new(0, 0),
+                    TextEncoding::Utf8,
+                    true,
+                )
+            })
+            .collect(),
+        extension: None,
+        movement: None,
+        terminator: 0,
+    }
+}
+
+#[test]
+fn mid_event_stack_detection_idle_and_op220_trigger_are_non_lossy() {
+    use crate::host::{InMemorySaveStore, InputState};
+    use crate::save::{SaveRequest, SaveSlotRef, load_snapshot};
+    use crate::vm::{FiberKind, ProgramId, VmSubsystems};
+    use crate::world::VarContext;
+
+    let (mut engine, mut assets) = make_engine_and_assets();
+    let opts = NativeSavExportOptions::default();
+
+    // 1. Idle map with no active fibers -> non-lossy.
+    let idle_snap = engine.create_snapshot();
+    assert!(!idle_snap.has_active_mid_event_stack());
+    let idle_export = export_snapshot_to_native_sav_with_metadata(&idle_snap, &opts).unwrap();
+    assert!(!idle_export.mid_event_lossy_warning);
+    assert!(decode_native_sav(&idle_export.bytes, &DatabaseBank::default()).is_some());
+
+    // 2. Idle map with background ParallelCommon waiting on `op=180` (`Ticks`) -> non-lossy.
+    engine.library.register_program(
+        ProgramId::Common(90),
+        "ParallelHud",
+        vec![make_vm_cmd(180, vec![10], &[])],
+    );
+    engine
+        .vm
+        .spawn(
+            FiberKind::ParallelCommon { common_id: 90 },
+            ProgramId::Common(90),
+            VarContext {
+                map_id: Some(0),
+                event_id: None,
+                common_event: Some(90),
+            },
+            &engine.library,
+        )
+        .unwrap();
+    let mut saves = InMemorySaveStore::new();
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert!(
+        !engine.create_snapshot().has_active_mid_event_stack(),
+        "background ParallelCommon wait must not trigger mid-event lossy warning"
+    );
+
+    // 3. Native `op=220` Save trigger inside nested Save-Menu CE (both pending and committed) -> non-lossy.
+    engine.library.register_program(
+        ProgramId::Common(10),
+        "SaveMenuRoot",
+        vec![make_vm_cmd(210, vec![500_011, 0], &[])],
+    );
+    engine.library.register_program(
+        ProgramId::Common(11),
+        "SaveMenuCommit",
+        vec![make_vm_cmd(220, vec![0, 1], &[])],
+    );
+    engine
+        .vm
+        .spawn_main_if_idle(
+            ProgramId::Common(10),
+            VarContext {
+                map_id: Some(0),
+                event_id: None,
+                common_event: Some(10),
+            },
+            &engine.library,
+        )
+        .unwrap();
+    // 3a. Step VM directly so `pending_save_request == Some(SaveRequest::Save { .. })`.
+    let mut subs = VmSubsystems {
+        scene: engine.scene.as_mut(),
+        pictures: Some(&mut engine.pictures),
+        audio: Some(&mut engine.audio),
+        save_store: Some(&mut saves),
+        save_read_cache: None,
+        assets: Some(&mut assets),
+        text_metrics: None,
+        game_identity: &engine.game_identity,
+        native_sav_import_ctx: None,
+    };
+    engine
+        .vm
+        .tick(
+            &engine.library,
+            &mut engine.world,
+            &InputState::default(),
+            &mut subs,
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.vm.pending_save_request,
+        Some(SaveRequest::Save {
+            target: SaveSlotRef::Numbered(1)
+        })
+    ));
+    let pending_220_snap = engine.create_snapshot();
+    assert!(!pending_220_snap.has_active_mid_event_stack());
+    let pending_export =
+        export_snapshot_to_native_sav_with_metadata(&pending_220_snap, &opts).unwrap();
+    assert!(!pending_export.mid_event_lossy_warning);
+
+    // 3b. Commit via full `WolfEngine::step_tick` into `SaveData01.sav` and decode back -> still non-lossy.
+    engine.vm.clear_for_game_load();
+    engine
+        .vm
+        .spawn_main_if_idle(
+            ProgramId::Common(10),
+            VarContext {
+                map_id: Some(0),
+                event_id: None,
+                common_event: Some(10),
+            },
+            &engine.library,
+        )
+        .unwrap();
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    let saved_slot1 = load_snapshot(&saves, &SaveSlotRef::Numbered(1), &engine.game_identity)
+        .unwrap()
+        .expect("op=220 should commit SaveData01.sav");
+    assert!(
+        saved_slot1
+            .vm
+            .fibers()
+            .iter()
+            .any(|f| f.kind == FiberKind::Main && !f.stack.is_empty()),
+        "committed op=220 snapshot carries residual save-menu Main stack yielded on Retry"
+    );
+    assert!(!saved_slot1.has_active_mid_event_stack());
+    let committed_export =
+        export_snapshot_to_native_sav_with_metadata(&saved_slot1, &opts).unwrap();
+    assert!(!committed_export.mid_event_lossy_warning);
+}
+
+#[test]
+fn mid_event_stack_detection_flags_message_and_choice() {
+    use crate::host::{InMemorySaveStore, InputState};
+    use crate::vm::ProgramId;
+    use crate::world::VarContext;
+
+    let opts = NativeSavExportOptions::default();
+
+    // 1. Mid-Message (`op=101`) -> lossy warning = true.
+    let (mut engine, mut assets) = make_engine_and_assets();
+    let mut saves = InMemorySaveStore::new();
+    engine.library.register_program(
+        ProgramId::Common(20),
+        "MidMessage",
+        vec![make_vm_cmd(101, vec![], &["Hello mid-event!"])],
+    );
+    engine
+        .vm
+        .spawn_main_if_idle(
+            ProgramId::Common(20),
+            VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert!(engine.vm.active_message().is_some());
+    let msg_snap = engine.create_snapshot();
+    assert!(msg_snap.has_active_mid_event_stack());
+    let msg_export = export_snapshot_to_native_sav_with_metadata(&msg_snap, &opts).unwrap();
+    assert!(msg_export.mid_event_lossy_warning);
+    assert!(decode_native_sav(&msg_export.bytes, &DatabaseBank::default()).is_some());
+
+    // 2. Mid-Choice (`op=102`) -> lossy warning = true.
+    let (mut engine, mut assets) = make_engine_and_assets();
+    let mut saves = InMemorySaveStore::new();
+    engine.library.register_program(
+        ProgramId::Common(21),
+        "MidChoice",
+        vec![
+            make_vm_cmd(102, vec![2], &["Yes", "No"]),
+            make_vm_cmd(401, vec![0], &[]),
+            make_vm_cmd(401, vec![1], &[]),
+            make_vm_cmd(499, vec![], &[]),
+        ],
+    );
+    engine
+        .vm
+        .spawn_main_if_idle(
+            ProgramId::Common(21),
+            VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert!(engine.vm.active_choice().is_some());
+    let choice_snap = engine.create_snapshot();
+    assert!(choice_snap.has_active_mid_event_stack());
+    assert!(
+        export_snapshot_to_native_sav_with_metadata(&choice_snap, &opts)
+            .unwrap()
+            .mid_event_lossy_warning
+    );
+}
+
+#[test]
+fn mid_event_stack_detection_flags_move_route_and_nested_ce() {
+    use crate::host::{InMemorySaveStore, InputState};
+    use crate::vm::{FiberKind, FiberWait, ProgramId};
+    use crate::world::VarContext;
+    use wolf_data::{MoveData, RouteCommand, Span};
+
+    let opts = NativeSavExportOptions::default();
+
+    // 1. Mid-MoveRoute wait (`op=201` + `op=202`) -> lossy warning = true.
+    let (mut engine, mut assets) = make_engine_and_assets();
+    let mut saves = InMemorySaveStore::new();
+    let mut move_cmd = make_vm_cmd(201, vec![-2, 0], &[]);
+    move_cmd.movement = Some(Box::new(MoveData {
+        unknown: [0; 5],
+        flags: 0,
+        routes: vec![
+            RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 45, // Wait 20 frames so route stays active across tick 1
+                args: vec![20],
+            },
+            RouteCommand {
+                span: Span::new(0, 0),
+                opcode: 0, // step down
+                args: Vec::new(),
+            },
+        ],
+    }));
+    engine.library.register_program(
+        ProgramId::Common(22),
+        "MidMoveRoute",
+        vec![move_cmd, make_vm_cmd(202, vec![], &[])],
+    );
+    engine
+        .vm
+        .spawn_main_if_idle(
+            ProgramId::Common(22),
+            VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert!(
+        engine
+            .vm
+            .fibers()
+            .iter()
+            .any(|f| matches!(f.wait, FiberWait::MoveRoute))
+    );
+    let move_snap = engine.create_snapshot();
+    assert!(move_snap.has_active_mid_event_stack());
+    assert!(
+        export_snapshot_to_native_sav_with_metadata(&move_snap, &opts)
+            .unwrap()
+            .mid_event_lossy_warning
+    );
+
+    // 4. Nested Common Event call stack (`Common(30) -> Common(31) -> op=180 Wait`) -> lossy warning = true.
+    let (mut engine, mut assets) = make_engine_and_assets();
+    let mut saves = InMemorySaveStore::new();
+    engine.library.register_program(
+        ProgramId::Common(30),
+        "OuterCutscene",
+        vec![make_vm_cmd(210, vec![500_031, 0], &[])],
+    );
+    engine.library.register_program(
+        ProgramId::Common(31),
+        "InnerWait",
+        vec![make_vm_cmd(180, vec![30], &[])],
+    );
+    engine
+        .vm
+        .spawn_main_if_idle(
+            ProgramId::Common(30),
+            VarContext::default(),
+            &engine.library,
+        )
+        .unwrap();
+    engine
+        .step_tick(&InputState::default(), &mut assets, &mut saves)
+        .unwrap();
+    assert!(
+        engine
+            .vm
+            .fibers()
+            .iter()
+            .any(|f| f.kind == FiberKind::Main && f.stack.len() == 2)
+    );
+    let nested_snap = engine.create_snapshot();
+    assert!(nested_snap.has_active_mid_event_stack());
+    assert!(
+        export_snapshot_to_native_sav_with_metadata(&nested_snap, &opts)
+            .unwrap()
+            .mid_event_lossy_warning
+    );
+}

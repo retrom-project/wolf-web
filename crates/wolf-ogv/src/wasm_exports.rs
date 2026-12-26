@@ -1,3 +1,18 @@
+//! C-ABI WebAssembly exports for `wolf-ogv.wasm`, consumed by `platform/web/ogv-worker.mjs`.
+//!
+//! # Linear-Memory Pointer Borrow Contract
+//!
+//! Every `*_ptr` export (`ogv_buf_ptr`, `ogv_video_rgba_ptr`, `ogv_audio_pcm_ptr`,
+//! `ogv_last_error_ptr`) returns a raw byte offset into a Rust-owned `Vec` or `String` stored
+//! inside the thread-local `REGISTRY`. That pointer is valid ONLY while:
+//! 1. No intervening WASM export call occurs before JS finishes reading/writing the slice (any
+//!    WASM call can allocate and trigger `memory.grow`, detaching `ex.memory.buffer`, or mutably
+//!    borrow and reallocate `REGISTRY` buffers).
+//! 2. JS queries length/metadata (`ogv_buf_len`, `ogv_video_rgba_len`, `ogv_last_error_len`,
+//!    `ogv_video_pts_ms`, `ogv_audio_pts_ms`) BEFORE calling `*_ptr`, validates bounds against
+//!    `ex.memory.buffer.byteLength`, and synchronously copies the bytes out (`TypedArray#set` or
+//!    `.slice()`) within the same JS call stack without retaining a live view into `ex.memory.buffer`.
+
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
@@ -17,6 +32,11 @@ pub extern "C" fn ogv_buf_alloc(len: u32) -> u32 {
 }
 
 /// Returns the linear-memory pointer for a live staging buffer handle, or `0` if invalid.
+///
+/// # Borrow Contract
+/// Call `ogv_buf_len(buf_id)` first, then call `ogv_buf_ptr(buf_id)` and immediately write
+/// `bytes` into `new Uint8Array(ex.memory.buffer, ptr, len)` synchronously in the same JS turn
+/// with zero intervening WASM calls. Do not retain the view after returning or calling `ogv_open_buf`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_buf_ptr(buf_id: u32) -> u32 {
     REGISTRY.with(|r| {
@@ -154,6 +174,12 @@ pub extern "C" fn ogv_next_video_pts_ms(handle: u32) -> f64 {
     })
 }
 
+/// Returns the linear-memory pointer to the most recently decoded RGBA8 video frame, or `0`.
+///
+/// # Borrow Contract
+/// Query `ogv_video_rgba_len(handle)` and `ogv_video_pts_ms(handle)` first, then call
+/// `ogv_video_rgba_ptr(handle)` and synchronously copy bytes out of `ex.memory.buffer` into an
+/// owned `Uint8Array` within the same JS call stack with zero intervening WASM calls.
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_video_rgba_ptr(handle: u32) -> u32 {
     REGISTRY.with(|r| {
@@ -185,6 +211,13 @@ pub extern "C" fn ogv_decode_audio(handle: u32, max_frames: u32) -> i32 {
     REGISTRY.with(|r| r.borrow_mut().decode_audio(handle, max_frames))
 }
 
+/// Returns the linear-memory pointer to the most recently decoded interleaved stereo `f32` PCM
+/// buffer, or `0`.
+///
+/// # Borrow Contract
+/// Query `ogv_audio_pts_ms(handle)` first, then call `ogv_audio_pcm_ptr(handle)`, verify 4-byte
+/// alignment and bounds, and synchronously copy samples out of `ex.memory.buffer` into an owned
+/// `Float32Array` within the same JS call stack with zero intervening WASM calls.
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_audio_pcm_ptr(handle: u32) -> u32 {
     REGISTRY.with(|r| {
@@ -208,6 +241,11 @@ pub extern "C" fn ogv_seek_audio_ms(handle: u32, target_ms: f64) -> i32 {
     REGISTRY.with(|r| r.borrow_mut().seek_audio_ms(handle, target_ms))
 }
 
+/// Returns the linear-memory pointer to the UTF-8 error string recorded by the last failed call.
+///
+/// # Borrow Contract
+/// Query `ogv_last_error_len()` first, then call `ogv_last_error_ptr()` and synchronously copy/decode
+/// the slice from `ex.memory.buffer` within the same JS call stack with zero intervening WASM calls.
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_last_error_ptr() -> u32 {
     REGISTRY.with(|r| r.borrow().last_error().as_ptr() as u32)

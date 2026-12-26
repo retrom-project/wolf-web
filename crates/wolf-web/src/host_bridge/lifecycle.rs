@@ -185,7 +185,8 @@ impl WebHostBridge {
         self.engine = None;
         self.render_scale = 1;
         self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
-        self.glyph_fallback_needed = false;
+        self.glyph_fallback_needed =
+            !self.fallback_font_registered && self.text_hook_font_priority();
         self.vfs_fonts_autoloaded = false;
         self.vfs_autoloaded_font_faces = 0;
         self.exit_requested = false;
@@ -223,6 +224,7 @@ impl WebHostBridge {
         if let Some((utc_secs, tz_offset_secs)) = self.wall_clock {
             engine.set_wall_clock(utc_secs, tz_offset_secs);
         }
+        engine.set_text_hook(self.text_hook.clone());
 
         // Bind Game.dat primary and fallback font names into FontBank slots 0..N only on exact
         // family match, and never overwrite a slot explicitly pinned by the host (e.g. overlayFont).
@@ -246,7 +248,7 @@ impl WebHostBridge {
 
         let viewport = engine.viewport;
         let render_scale = engine.render_scale.clamp(1, 4);
-        let title = engine.game_identity.clone();
+        let title = engine.display_window_title();
         let active_map_id = engine.scene.as_ref().map(|s| s.map_id);
         self.viewport = viewport;
         self.render_scale = render_scale;
@@ -264,9 +266,10 @@ impl WebHostBridge {
         self.exit_requested = false;
         self.pending_haptic_commands.clear();
         self.glyph_fallback_needed = !self.fallback_font_registered
-            && (self
-                .font_bank
-                .has_missing_glyphs(engine.game_config.title.as_str())
+            && (self.text_hook_font_priority()
+                || self
+                    .font_bank
+                    .has_missing_glyphs(engine.game_config.title.as_str())
                 || self
                     .font_bank
                     .has_missing_glyphs(engine.game_config.font.as_str()));

@@ -103,6 +103,7 @@ impl WolfEngine {
         let prev_input_policy = self.vm.input_policy;
         let prev_icon_table = std::mem::take(&mut self.world.icon_table);
         let prev_common_event_names = std::mem::take(&mut self.world.common_event_names);
+        let prev_text_hook = self.world.text_hook.clone();
         let persists_input_policy = self.persists_input_policy_in_saves();
         self.save_read_cache.clear();
         self.pending_triggered_events.clear();
@@ -112,6 +113,7 @@ impl WolfEngine {
         self.world = snapshot.world;
         self.world.icon_table = prev_icon_table;
         self.world.common_event_names = prev_common_event_names;
+        self.world.text_hook = prev_text_hook;
         self.reapply_config_to_restored_world();
 
         self.vm = snapshot.vm;
@@ -259,6 +261,7 @@ impl WolfEngine {
             boot_static_databases: &self.boot_static_databases,
             vm_config: self.vm.config,
             text_encoding: resolve_effective_text_encoding(&self.game_config, &self.parse_opts),
+            text_hook: self.world.text_hook.clone(),
         }
     }
 

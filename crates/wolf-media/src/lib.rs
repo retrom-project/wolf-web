@@ -24,10 +24,12 @@ pub use audio::{
 };
 pub use error::MediaError;
 pub use font::{
-    CachedGlyph, DEFAULT_GLYPH_CACHE_BYTES, DEFAULT_GLYPH_CACHE_ENTRIES, FontBank, FontId,
-    FontSelector, GlyphCacheConfig, GlyphCacheStats, MAX_COLLECTION_FACES, MAX_FONT_BYTES,
+    CachedGlyph, CjkFontRegion, DEFAULT_GLYPH_CACHE_BYTES, DEFAULT_GLYPH_CACHE_ENTRIES, FontBank,
+    FontId, FontSelector, GlyphCacheConfig, GlyphCacheStats, MAX_COLLECTION_FACES, MAX_FONT_BYTES,
     MAX_FONT_SIZE_PX, MAX_OUTLINE_WIDTH, MAX_TEXT_INPUT_BYTES, MIN_FONT_SIZE_PX, RasterizedText,
-    TextMetrics, TextStyle, apply_circular_outline, is_placeholder_notdef_font,
+    SC_CORE_COVERAGE_PROBE, SC_EXTENDED_COVERAGE_PROBE, ScFontAssessment, TextMetrics, TextStyle,
+    apply_circular_outline, assess_sc_font_bytes, is_cjk_sc_priority_char,
+    is_placeholder_notdef_font,
 };
 pub use image::{
     ImageFormat, MAX_IMAGE_HEIGHT, MAX_IMAGE_INPUT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_RGBA_BYTES,

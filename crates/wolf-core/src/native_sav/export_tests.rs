@@ -1092,6 +1092,7 @@ fn full_engine_snapshot_roundtrip_preserves_inflight_tweens_filters_routes_xy_cd
         boot_static_databases: &boot_baseline,
         vm_config: VmConfig::default(),
         text_encoding: TextEncoding::Utf8,
+        text_hook: None,
     };
     let reimported = import_decoded_native_sav_to_snapshot(&decoded, &ctx, &mut assets)
         .expect("re-import decoded native sav");

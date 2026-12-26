@@ -147,7 +147,9 @@ impl WebHostBridge {
     #[inline]
     pub fn needs_fallback_font(&self) -> bool {
         !self.fallback_font_registered
-            && (self.font_bank.face_count() == 0 || self.glyph_fallback_needed)
+            && (self.font_bank.face_count() == 0
+                || self.glyph_fallback_needed
+                || self.text_hook_font_priority())
     }
 
     /// Returns `true` once a host fallback font (`register_font_bytes(bytes, None)`) has been
@@ -196,8 +198,20 @@ impl WebHostBridge {
         for &id in &ids {
             self.font_bank.add_fallback(id)?;
         }
-        if is_host_fallback && let Some(&first) = ids.first() {
-            self.font_bank.set_system_fallback(first)?;
+        if is_host_fallback && !ids.is_empty() {
+            let preferred = if self.text_hook_font_priority() {
+                ids.iter()
+                    .copied()
+                    .max_by_key(|&id| {
+                        self.font_bank
+                            .face_sc_assessment(id)
+                            .and_then(wolf_media::ScFontAssessment::sc_rank)
+                    })
+                    .unwrap_or(ids[0])
+            } else {
+                ids[0]
+            };
+            self.font_bank.set_system_fallback(preferred)?;
         }
         if !ids.is_empty() {
             if is_host_fallback {

@@ -1,8 +1,11 @@
 use super::database_mutate::is_db_oob_error;
 use super::vars::{check_string_limit, common_flat_key, parse_nonneg_index};
-use super::{MAX_EXPANSION_PASSES, MAX_STRING_BYTES, VarContext, WorldError, WorldState};
+use super::{
+    ExecLocation, MAX_EXPANSION_PASSES, MAX_STRING_BYTES, VarContext, WorldError, WorldState,
+};
 use crate::arithmetic::{DatabaseAddress, DatabaseKind, StringVarAddress, VarAddress, WolfInteger};
 use crate::host::ExecutionMode;
+use crate::text_hook::TextHook;
 
 impl WorldState {
     /// Full WOLF variable text expansion (`94FC50`):
@@ -15,19 +18,307 @@ impl WorldState {
     /// When `Sys[150] != 0` (WOLF 3.72 `sub_937D70` `0x937FE8`), skips inline variable escape
     /// expansion and returns the CR-stripped text verbatim.
     pub fn expand_text(&self, source: &str, ctx: VarContext) -> Result<String, WorldError> {
+        let cleaned = self.prepare_expand_source(source)?;
+        if self.systems.number(150) != 0 {
+            return Ok(cleaned);
+        }
+        let mut visiting = Vec::new();
+        self.expand_text_with_stack(&cleaned, ctx, &mut visiting, 0)
+    }
+
+    /// Validates expansion input limits / control bytes and strips CR bytes matching `94FE82`.
+    pub(crate) fn prepare_expand_source(&self, source: &str) -> Result<String, WorldError> {
         check_string_limit(source)?;
         if source.bytes().any(|b| b == 1) {
             return Err(WorldError::Expansion(
                 "source text contains forbidden control byte 0x01".into(),
             ));
         }
-        // 94FE82..94FEC3 strips CR bytes; LF remains the line separator.
-        let cleaned = source.replace('\r', "");
+        Ok(source.replace('\r', ""))
+    }
+
+    /// Safe read-only variable expansion for WOLF display boundaries (`101`, `102`, `150` variant 2).
+    ///
+    /// Inside `[...]` parameter payloads (`raw_payload`) and `\img[...]` / `\imgS[...]` /
+    /// `\font[...]` (and other non-ruby display-control) arguments, ALWAYS uses the original
+    /// untranslated [`Self::expand_text_with_stack`] so DB lookups like `\cdb[KeyCfg:決定:0]`
+    /// or `\udb[\s[0]:\cself[5]:0]` and image/font paths never break.
+    ///
+    /// Only applies read-only `TextHook` lookup to top-level expanded display text emitted from
+    /// `\s`, `\cself` (string slots `5..=9`), `\sysS`, `\udb`, `\cdb`, and `\sdb`.
+    pub fn expand_text_for_display(
+        &self,
+        source: &str,
+        ctx: VarContext,
+    ) -> Result<String, WorldError> {
+        let cleaned = self.prepare_expand_source(source)?;
         if self.systems.number(150) != 0 {
             return Ok(cleaned);
         }
+        let Some(hook) = self.text_hook.as_deref().filter(|h| h.is_active()) else {
+            let mut visiting = Vec::new();
+            return self.expand_text_with_stack(&cleaned, ctx, &mut visiting, 0);
+        };
         let mut visiting = Vec::new();
-        self.expand_text_with_stack(&cleaned, ctx, &mut visiting, 0)
+        self.expand_text_for_display_with_stack(&cleaned, ctx, &mut visiting, 0, hook)
+    }
+
+    /// Resolves a display template against the active `TextHook`: tries file-scoped `by_id`
+    /// using the active VM execution location first (when scoped IDs exist), then falls back
+    /// to `by_text` / `speakers` lookup.
+    pub(crate) fn resolve_display_template(
+        &self,
+        template: &str,
+        option_index: Option<usize>,
+    ) -> Option<String> {
+        let hook = self.text_hook.as_deref().filter(|h| h.is_active())?;
+        if hook.has_scoped_ids()
+            && let Some(loc) = self.current_exec_location.as_ref()
+            && let Some(mapped) = self.resolve_scoped_by_id_for_location(hook, loc, option_index)
+        {
+            return Some(mapped.to_owned());
+        }
+        hook.resolve_text(template)
+    }
+
+    /// Translates and expands display text at non-face-prefixed WOLF display boundaries
+    /// (`102` choices and `150` variant 2 text pictures) without mutating game state.
+    pub(crate) fn translate_display_text(
+        &self,
+        raw: &str,
+        ctx: VarContext,
+        option_index: Option<usize>,
+    ) -> Result<String, WorldError> {
+        if self.text_hook.as_deref().is_none_or(|h| !h.is_active()) {
+            return self.expand_text(raw, ctx);
+        }
+        let cleaned = self.prepare_expand_source(raw)?;
+        let template_mapped = self.resolve_display_template(&cleaned, option_index);
+        let template = template_mapped.as_deref().unwrap_or(&cleaned);
+        let expanded = self.expand_text_for_display(template, ctx)?;
+        if template_mapped.is_none()
+            && let Some(hook) = self.text_hook.as_deref()
+            && let Some(post) = hook.resolve_text(&expanded)
+        {
+            return Ok(post);
+        }
+        Ok(expanded)
+    }
+
+    fn resolve_scoped_by_id_for_location<'a>(
+        &self,
+        hook: &'a TextHook,
+        loc: &ExecLocation,
+        option_index: Option<usize>,
+    ) -> Option<&'a str> {
+        let (files, ids) = match loc {
+            ExecLocation::MapPage {
+                map_id,
+                event_id,
+                page_index,
+                pc,
+            } => {
+                let mut files = Vec::with_capacity(5);
+                if let Ok(path) = crate::engine::resolve_map_path(self, *map_id) {
+                    files.push(path);
+                }
+                files.push(format!("Map{map_id:03}.mps"));
+                files.push(format!("Map{map_id:04}.mps"));
+                files.push(format!("Map{map_id}.mps"));
+                files.push(format!("map/{map_id}"));
+                let ids = match option_index {
+                    Some(opt) => vec![
+                        format!("ev{event_id}_p{page_index}_pc{pc}_opt{opt}"),
+                        format!("{event_id}:{page_index}:{pc}:{opt}"),
+                    ],
+                    None => vec![
+                        format!("ev{event_id}_p{page_index}_pc{pc}"),
+                        format!("ev{event_id}_p{}_line{}", page_index + 1, pc + 1),
+                        format!("{event_id}:{page_index}:{pc}"),
+                    ],
+                };
+                (files, ids)
+            }
+            ExecLocation::Common { common_id, pc } => {
+                let files = vec![
+                    "CommonEvent.dat".to_owned(),
+                    "BasicData/CommonEvent.dat".to_owned(),
+                    format!("common/{common_id}"),
+                    format!("CEv{common_id}"),
+                ];
+                let ids = match option_index {
+                    Some(opt) => vec![
+                        format!("ce{common_id}_pc{pc}_opt{opt}"),
+                        format!("{common_id}:{pc}:{opt}"),
+                    ],
+                    None => vec![
+                        format!("ce{common_id}_pc{pc}"),
+                        format!("ce{common_id}_line{}", pc + 1),
+                        format!("{common_id}:{pc}"),
+                    ],
+                };
+                (files, ids)
+            }
+            ExecLocation::Named { name, pc } => {
+                let files = vec![name.clone()];
+                let ids = match option_index {
+                    Some(opt) => vec![format!("pc{pc}_opt{opt}"), format!("{pc}:{opt}")],
+                    None => vec![format!("pc{pc}"), pc.to_string()],
+                };
+                (files, ids)
+            }
+        };
+        for file in &files {
+            for id in &ids {
+                if let Some(mapped) = hook.resolve_scoped_by_id(file, id) {
+                    return Some(mapped);
+                }
+            }
+        }
+        None
+    }
+
+    fn expand_text_for_display_with_stack(
+        &self,
+        input: &str,
+        ctx: VarContext,
+        visiting: &mut Vec<ExpansionSourceKey>,
+        depth: usize,
+        hook: &TextHook,
+    ) -> Result<String, WorldError> {
+        if depth >= MAX_EXPANSION_PASSES || !input.contains('\\') {
+            return Ok(input.to_owned());
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0;
+        while let Some(offset) = input[cursor..].find('\\') {
+            let start = cursor + offset;
+            let suffix = &input[start..];
+
+            // Keep `\img[...]`, `\imgS[...]`, `\font[...]`, and other non-ruby control payloads
+            // strictly untranslated so asset paths and font/layout parameters never break.
+            if let Some(ctrl_prefix_len) = classify_protected_display_control_prefix(suffix) {
+                let rest = &suffix[ctrl_prefix_len..];
+                if let Some(rel_end) = find_matching_closing_bracket(rest) {
+                    let raw_arg = &rest[..rel_end];
+                    let end = start + ctrl_prefix_len + rel_end + 1;
+                    let arg_buf;
+                    let expanded_arg = if raw_arg.contains('\\') {
+                        arg_buf = self.expand_text_with_stack(raw_arg, ctx, visiting, depth + 1)?;
+                        arg_buf.as_str()
+                    } else {
+                        raw_arg
+                    };
+                    let literal_prefix = &input[cursor..start];
+                    let ctrl_head = &suffix[..ctrl_prefix_len];
+                    append_checked_slices(
+                        &mut out,
+                        &[literal_prefix, ctrl_head, expanded_arg, "]"],
+                    )?;
+                    cursor = end;
+                    continue;
+                }
+            }
+
+            let Some((token_kind, prefix_len)) = classify_expansion_prefix(suffix) else {
+                out.push_str(&input[cursor..=start]);
+                cursor = start + 1;
+                continue;
+            };
+            let rest = &suffix[prefix_len..];
+            let Some(rel_end) = find_matching_closing_bracket(rest) else {
+                if self.execution_mode == ExecutionMode::Compat {
+                    out.push_str(&input[cursor..=start]);
+                    cursor = start + 1;
+                    continue;
+                }
+                return Err(WorldError::Expansion(format!(
+                    "unterminated expansion token near {:?}",
+                    &suffix[..suffix.len().min(32)]
+                )));
+            };
+            let raw_payload = &rest[..rel_end];
+            let end = start + prefix_len + rel_end + 1;
+            let payload_buf;
+            let payload = if raw_payload.contains('\\') {
+                // CRITICAL: Always use untranslated expansion inside `[...]` lookup payloads!
+                payload_buf = self.expand_text_with_stack(raw_payload, ctx, visiting, depth + 1)?;
+                payload_buf.as_str()
+            } else {
+                raw_payload
+            };
+            let (raw_value, source_key) =
+                self.eval_expansion_token(token_kind, payload, ctx, depth)?;
+            let piece = self.finish_display_expansion_piece(
+                DisplayExpansionPiece {
+                    token_kind,
+                    raw_value,
+                    source_key,
+                    original_token: &input[start..end],
+                },
+                ctx,
+                visiting,
+                depth,
+                hook,
+            )?;
+            append_checked_slices(&mut out, &[&input[cursor..start], &piece])?;
+            cursor = end;
+        }
+        append_checked_slices(&mut out, &[&input[cursor..]])?;
+        Ok(out)
+    }
+
+    fn finish_display_expansion_piece(
+        &self,
+        piece: DisplayExpansionPiece<'_>,
+        ctx: VarContext,
+        visiting: &mut Vec<ExpansionSourceKey>,
+        depth: usize,
+        hook: &TextHook,
+    ) -> Result<String, WorldError> {
+        let DisplayExpansionPiece {
+            token_kind,
+            raw_value,
+            source_key,
+            original_token,
+        } = piece;
+        if let Some(key) = source_key
+            && visiting.contains(&key)
+        {
+            return Ok(original_token.to_owned());
+        }
+        let is_display_string = matches!(
+            token_kind,
+            ExpansionKind::GlobalStr
+                | ExpansionKind::GlobalStrBank(_)
+                | ExpansionKind::SystemStr
+                | ExpansionKind::Database(_)
+        ) || (matches!(token_kind, ExpansionKind::CommonSelf)
+            && source_key.is_some());
+        if !is_display_string {
+            return Ok(raw_value);
+        }
+        let pre_translated = hook.resolve_text(&raw_value);
+        let candidate = pre_translated.as_deref().unwrap_or(&raw_value);
+        if candidate.contains('\\') {
+            if let Some(key) = source_key {
+                visiting.push(key);
+            }
+            let res =
+                self.expand_text_for_display_with_stack(candidate, ctx, visiting, depth + 1, hook);
+            if source_key.is_some() {
+                visiting.pop();
+            }
+            let expanded = res?;
+            if pre_translated.is_none()
+                && let Some(post) = hook.resolve_text(&expanded)
+            {
+                return Ok(post);
+            }
+            Ok(expanded)
+        } else {
+            Ok(pre_translated.unwrap_or(raw_value))
+        }
     }
 
     pub(super) fn expand_text_with_stack(
@@ -310,6 +601,13 @@ enum ExpansionKind {
     XyStr,
 }
 
+struct DisplayExpansionPiece<'a> {
+    token_kind: ExpansionKind,
+    raw_value: String,
+    source_key: Option<ExpansionSourceKey>,
+    original_token: &'a str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ExpansionSourceKey {
     GlobalStr(i32),
@@ -321,7 +619,7 @@ pub(super) enum ExpansionSourceKey {
 /// Finds the closing `]` matching the opening `[` of an expansion token, respecting nested
 /// `[`/`]` pairs (such as `\udb[\v[0]:\cself[\v[1]]:0]`) and falling back to the first `]` if
 /// literal unbalanced `[` text appears inside a database name.
-pub(super) fn find_matching_closing_bracket(rest: &str) -> Option<usize> {
+pub(crate) fn find_matching_closing_bracket(rest: &str) -> Option<usize> {
     let mut depth = 1usize;
     for (idx, b) in rest.bytes().enumerate() {
         match b {
@@ -336,6 +634,40 @@ pub(super) fn find_matching_closing_bracket(rest: &str) -> Option<usize> {
         }
     }
     rest.find(']')
+}
+
+fn append_checked_slices(out: &mut String, slices: &[&str]) -> Result<(), WorldError> {
+    let mut next_len = out.len();
+    for slice in slices {
+        next_len = next_len
+            .checked_add(slice.len())
+            .ok_or(WorldError::StringLimit {
+                limit: MAX_STRING_BYTES,
+            })?;
+        if next_len > MAX_STRING_BYTES {
+            return Err(WorldError::StringLimit {
+                limit: MAX_STRING_BYTES,
+            });
+        }
+    }
+    for slice in slices {
+        out.push_str(slice);
+    }
+    Ok(())
+}
+
+/// Matches non-ruby WOLF display control prefixes whose `[...]` argument payload (e.g. image
+/// path, font slot, numeric offset/color/wait) must always expand without display translation.
+fn classify_protected_display_control_prefix(suffix: &str) -> Option<usize> {
+    const PROTECTED: &[&str] = &[
+        "\\imgS[", "\\img[", "\\font[", "\\f+[", "\\f[", "\\mx[", "\\my[", "\\c[", "\\space[",
+        "\\ax[", "\\ay[", "\\cE[", "\\wE[", "\\cS[", "\\cR[", "\\-[", "\\w[", "\\at[", "\\iS[",
+        "\\i[", "\\isize[", "\\sp[", "\\m[",
+    ];
+    PROTECTED
+        .iter()
+        .find(|&&prefix| suffix.starts_with(prefix))
+        .map(|prefix| prefix.len())
 }
 
 fn classify_expansion_prefix(suffix: &str) -> Option<(ExpansionKind, usize)> {

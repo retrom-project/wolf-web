@@ -396,8 +396,13 @@ fn import_single_native_picture(
             if text.is_empty() {
                 return;
             }
+            let display_text = env
+                .world
+                .text_hook()
+                .and_then(|hook| hook.resolve_text(&text))
+                .unwrap_or(text);
             let layout = match layout_picture_text(
-                &text,
+                &display_text,
                 env.default_font_size,
                 false,
                 pictures,
@@ -427,7 +432,7 @@ fn import_single_native_picture(
             reveal.reveal_all();
             pictures.restore_native_text_picture(NativeTextPicRestore {
                 id: pic.id,
-                source_text: text,
+                source_text: display_text,
                 reveal,
                 common,
             });

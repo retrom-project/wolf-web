@@ -291,6 +291,36 @@ impl WolfEngine {
             .set_wall_clock(unix_utc_secs, local_tz_offset_secs);
     }
 
+    /// Installs or clears the read-only `RTXTTHK1` display-boundary translation hook.
+    pub fn set_text_hook(&mut self, hook: Option<std::sync::Arc<crate::text_hook::TextHook>>) {
+        self.world.set_text_hook(hook);
+    }
+
+    /// Returns the display-translated window title without mutating `self.game_identity` or
+    /// `SysS[60]` / `SysS[80]`.
+    pub fn display_window_title(&self) -> String {
+        let base_title = self.world.systems.string(60);
+        let title_plus = self.world.systems.string(80);
+        let template = if title_plus.is_empty() {
+            "<TITLE>"
+        } else {
+            "<TITLE><TITLE_PLUS>"
+        };
+        let fallback_title = if base_title.is_empty() {
+            self.game_identity.as_str()
+        } else {
+            base_title
+        };
+        crate::rich_text::expand_window_title_with_hook(
+            template,
+            fallback_title,
+            title_plus,
+            "",
+            self.world.text_hook(),
+        )
+        .unwrap_or_else(|_| self.game_identity.clone())
+    }
+
     /// Returns a diagnostic snapshot of every active VM fiber's location and wait condition.
     pub fn wait_trace_snapshot(&self) -> Vec<crate::vm::FiberWaitTrace> {
         self.vm.wait_trace_snapshot()

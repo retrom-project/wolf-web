@@ -718,16 +718,16 @@ def build_candidate(output: Path) -> dict:
     font_path = font_dir / "NotoSansSC.ttf"
     ofl_path = font_dir / "OFL.txt"
     fetch_verified_font_asset(
-        f"https://raw.githubusercontent.com/google/fonts/{FONT_COMMIT}/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
+        f"https://raw.githubusercontent.com/notofonts/noto-cjk/{FONT_COMMIT}/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf",
         font_path,
         FONT_SHA256,
-        ("NotoSansSC.ttf", "font.ttf"),
+        ("NotoSansCJKsc-Regular.otf", "NotoSansSC.ttf", "font.ttf"),
     )
     fetch_verified_font_asset(
-        f"https://raw.githubusercontent.com/google/fonts/{FONT_COMMIT}/ofl/notosanssc/OFL.txt",
+        f"https://raw.githubusercontent.com/notofonts/noto-cjk/{FONT_COMMIT}/Sans/LICENSE",
         ofl_path,
         FONT_LICENSE_SHA256,
-        ("OFL.txt", "FONT-OFL.txt"),
+        ("OFL.txt", "FONT-OFL.txt", "LICENSE"),
     )
     sf2_path = ROOT / "dist/retrom-inputs/soundfont/TimGM6mb.sf2"
     fetch_verified_soundfont(sf2_path)

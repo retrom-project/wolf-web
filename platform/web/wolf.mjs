@@ -187,6 +187,23 @@ async function readOverlayFont(files, readFile, overlayFontPath) {
   return out.buffer;
 }
 
+function copyTextHookBuffer(raw) {
+  if (raw == null) return null;
+  if (
+    raw instanceof ArrayBuffer ||
+    Object.prototype.toString.call(raw) === "[object ArrayBuffer]"
+  ) {
+    return raw.byteLength > 0 ? raw.slice(0) : null;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    if (raw.byteLength === 0) return null;
+    const copy = new Uint8Array(raw.byteLength);
+    copy.set(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+    return copy.buffer;
+  }
+  throw new Error("WOLF_TEXT_HOOK_INVALID");
+}
+
 const MAX_VIDEO_FRAME_DIM = 1920;
 const OGV_AUDIO_CHUNK_FRAMES = 8192;
 const OGV_AUDIO_LOW_WATER_SEC = 0.35;
@@ -1603,6 +1620,7 @@ export async function create(config) {
     void ready.catch(() => {});
 
     const overlayRoots = normalizeOverlayRoots(config.overlayRoots);
+    const textHook = copyTextHookBuffer(config.textHook);
     const [overlayFont, directSync] = await Promise.all([
       readOverlayFont(files, readFile, config.overlayFontPath),
       openDirectSyncGroups(config, files, overlayRoots),
@@ -1671,6 +1689,7 @@ export async function create(config) {
     const transfer = [
       offscreen,
       ...(overlayFont ? [overlayFont] : []),
+      ...(textHook ? [textHook] : []),
       audio.port,
       ...untransferredPorts,
     ];
@@ -1699,6 +1718,7 @@ export async function create(config) {
         height: size.height,
         overlayRoots,
         overlayFont,
+        ...(textHook ? {textHook} : {}),
         syncClientURL: directSync.syncClientURL,
         syncGroups: directSync.syncGroups,
         canLoadFont:

@@ -23,8 +23,8 @@ pub use overlay::{
     merge_visible_overlay_runs_with_shadows,
 };
 pub use parser::{
-    decode_saved_text, expand_variables, expand_window_title, extract_visible_text,
-    parse_rich_text, parse_rich_text_lenient,
+    decode_saved_text, expand_variables, expand_window_title, expand_window_title_with_hook,
+    extract_visible_text, parse_rich_text, parse_rich_text_lenient,
 };
 pub use reveal::TextReveal;
 

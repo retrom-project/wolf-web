@@ -133,9 +133,13 @@ fn exec_picture_150(
     }
     let text = if op == 0 {
         match variant {
-            0 | 2 | 3 => {
+            0 | 3 => {
                 let raw = cmd.strings.first().map_or("", WolfString::as_str);
                 world.expand_text(raw, ctx)?
+            }
+            2 => {
+                let raw = cmd.strings.first().map_or("", WolfString::as_str);
+                world.translate_display_text(raw, ctx, None)?
             }
             1 | 4 => {
                 let addr_raw = resolved.get(11).copied().unwrap_or(0);

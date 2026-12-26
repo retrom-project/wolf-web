@@ -11,13 +11,57 @@ use super::{
     decode_write_numeric_compat_logged, write_numeric_with_scene,
 };
 use crate::host::{Diagnostic, DiagnosticSeverity, ExecutionMode, push_diagnostic_dedup};
-use crate::world::{SpecialQueryContext, WorldError};
+use crate::world::{SpecialQueryContext, VarContext, WorldError, WorldState};
 use wolf_data::WolfString;
 
 struct ChoiceOptionsAndCancel {
     options: Vec<String>,
     targets: Vec<usize>,
     cancel_mode: ChoiceCancelMode,
+}
+
+fn resolve_message_101_body(
+    raw: &str,
+    ctx: VarContext,
+    world: &WorldState,
+) -> Result<(Option<i32>, String), WorldError> {
+    if world.text_hook().is_none_or(|h| !h.is_active()) {
+        let expanded = world.expand_text(raw, ctx)?;
+        let (face_id, body) = parse_message_face_prefix(&expanded);
+        return Ok((face_id, body.to_owned()));
+    }
+    let cleaned = world.prepare_expand_source(raw)?;
+    let (raw_face_id, raw_body) = parse_message_face_prefix(&cleaned);
+    let mut template_mapped = world.resolve_display_template(raw_body, None);
+    if template_mapped.is_none()
+        && raw_face_id.is_some()
+        && let Some(full_mapped) = world.text_hook().and_then(|h| h.resolve_text(&cleaned))
+    {
+        let (_, stripped) = parse_message_face_prefix(&full_mapped);
+        template_mapped = Some(stripped.to_owned());
+    } else if raw_face_id.is_some()
+        && let Some(ref mapped) = template_mapped
+    {
+        let (mapped_face, stripped) = parse_message_face_prefix(mapped);
+        if mapped_face.is_some() {
+            template_mapped = Some(stripped.to_owned());
+        }
+    }
+    let template = template_mapped.as_deref().unwrap_or(raw_body);
+    let expanded = world.expand_text_for_display(template, ctx)?;
+    let (face_id, body_slice) = if raw_face_id.is_some() {
+        (raw_face_id, expanded.as_str())
+    } else {
+        parse_message_face_prefix(&expanded)
+    };
+    let body_text = if template_mapped.is_none()
+        && let Some(post) = world.text_hook().and_then(|h| h.resolve_text(body_slice))
+    {
+        post
+    } else {
+        body_slice.to_owned()
+    };
+    Ok((face_id, body_text))
 }
 
 impl Vm {
@@ -29,10 +73,13 @@ impl Vm {
     ) -> Result<(), VmError> {
         let cmd = frame.cmd;
         let raw = cmd.strings.first().map_or("", WolfString::as_str);
-        let expanded_raw = step.world.expand_text(raw, frame.ctx)?;
-        // Leading `@<N>\n` sets Sys[0] (face/window ID) and strips the prefix from display.
-        // Absence of `@<N>` preserves the current Sys[0] value across subsequent dialogue lines.
-        let (face_id, body_text) = parse_message_face_prefix(&expanded_raw);
+        // Display-boundary translation order:
+        // 1. Strip leading `@<N>\n` face prefix if present ->
+        // 2. Look up template (`by_id` scoped to event/map/common context, else `by_text`) ->
+        // 3. Run read-only `expand_text_for_display` ->
+        // 4. Run post-expansion `by_text` fallback on `body_text` ->
+        // 5. LAST prepend `SysS[26]` and append `SysS[27]` and store to `SysS[25]`.
+        let (face_id, body_text) = resolve_message_101_body(raw, frame.ctx, step.world)?;
         if let Some(id) = face_id {
             step.world.systems.set_number(0, id);
         }
@@ -40,21 +87,22 @@ impl Vm {
         let prepend_raw = step.world.systems.string(26).to_owned();
         let append_raw = step.world.systems.string(27).to_owned();
         let display_text = if prepend_raw.is_empty() && append_raw.is_empty() {
-            body_text.to_owned()
+            body_text
         } else {
             let prefix = if prepend_raw.is_empty() {
                 String::new()
             } else {
-                step.world.expand_text(&prepend_raw, frame.ctx)?
+                step.world
+                    .expand_text_for_display(&prepend_raw, frame.ctx)?
             };
             let suffix = if append_raw.is_empty() {
                 String::new()
             } else {
-                step.world.expand_text(&append_raw, frame.ctx)?
+                step.world.expand_text_for_display(&append_raw, frame.ctx)?
             };
             let mut combined = String::with_capacity(prefix.len() + body_text.len() + suffix.len());
             combined.push_str(&prefix);
-            combined.push_str(body_text);
+            combined.push_str(&body_text);
             combined.push_str(&suffix);
             combined
         };
@@ -640,7 +688,10 @@ fn resolve_choice_options_and_cancel(
     let mut raw_targets = Vec::with_capacity(count);
     for i in 0..count {
         let raw_opt = cmd.strings.get(i).map_or("", WolfString::as_str);
-        raw_options.push(step.world.expand_text(raw_opt, frame.ctx)?);
+        raw_options.push(
+            step.world
+                .translate_display_text(raw_opt, frame.ctx, Some(i))?,
+        );
         let target = if exact_one_based {
             case_markers
                 .iter()

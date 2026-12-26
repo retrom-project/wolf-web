@@ -997,3 +997,46 @@ fn wave13_save_221_222_map_event_cself_compat_noop_vs_strict_error() {
     )
     .unwrap();
 }
+
+#[test]
+fn issue_119_legacy_wlfweb01_without_vm_config_test_play_decodes_json_and_zlib() {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let mut snap = make_snapshot("LegacyGame", 42, "hero");
+    snap.world.globals.set_number(7, 42);
+    snap.world.globals.set_string(7, "hero".into()).unwrap();
+    let mut val = serde_json::to_value(&snap).unwrap();
+    // Simulate a pre-v0.6.x WLFWEB01 snapshot lacking `vm.config.test_play` and newer optional fields.
+    val.pointer_mut("/vm/config")
+        .and_then(|v| v.as_object_mut())
+        .expect("vm.config object")
+        .remove("test_play");
+    if let Some(hdr) = val.pointer_mut("/header").and_then(|v| v.as_object_mut()) {
+        hdr.remove("origin");
+        hdr.remove("sav_title");
+        hdr.remove("variable_patch_only");
+    }
+    let stripped_json = serde_json::to_vec(&val).unwrap();
+
+    // 1. Legacy uncompressed `WLFWEB01` + JSON
+    let mut raw_uncompressed = b"WLFWEB01".to_vec();
+    raw_uncompressed.extend_from_slice(&stripped_json);
+    let dec_plain = EngineSnapshot::decode(&raw_uncompressed)
+        .expect("legacy uncompressed WLFWEB01 without test_play must decode");
+    assert!(!dec_plain.vm.config.test_play);
+    assert_eq!(dec_plain.header.game_identity, "LegacyGame");
+    assert_eq!(dec_plain.world.globals.number(7), 42);
+
+    // 2. Legacy zlib-compressed `WLFWEB01` + zlib(JSON)
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&stripped_json).unwrap();
+    let zlib_payload = enc.finish().unwrap();
+    let mut raw_zlib = b"WLFWEB01\x01".to_vec();
+    raw_zlib.extend_from_slice(&zlib_payload);
+    let dec_zlib = EngineSnapshot::decode(&raw_zlib)
+        .expect("legacy zlib WLFWEB01 without test_play must decode");
+    assert!(!dec_zlib.vm.config.test_play);
+    assert_eq!(dec_zlib.world.globals.string(7), "hero");
+}

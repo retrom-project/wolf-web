@@ -177,6 +177,7 @@ pub struct VmConfig {
     pub max_fibers: usize,
     /// Whether WOLF Editor TestPlay/debug mode is active (`false` in shipped `Game.exe`).
     /// When `false`, `op=106` Debug Message is a no-op and does not overwrite `SysS[54]`.
+    #[serde(default)]
     pub test_play: bool,
 }
 

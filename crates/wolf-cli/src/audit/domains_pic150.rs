@@ -281,6 +281,60 @@ fn audit_op150_create_or_move_flags(
     }
 }
 
+fn audit_op150_pattern_signals(
+    report: &mut AuditReport,
+    loc: CmdAuditLoc<'_>,
+    operation: u32,
+    variant: u32,
+    args: &[i32],
+) {
+    if operation == 1
+        && let Some(&pat) = args.get(5)
+        && pat != -1_000_000
+    {
+        let signal = if pat == 0 {
+            "op150:move_pattern_zero"
+        } else if pat < 0 {
+            "op150:move_pattern_negative"
+        } else {
+            "op150:move_pattern_div"
+        };
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry(signal.to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!("{}[{}] pat={pat} args={args:?}", loc.loc_prefix, loc.ci)
+            });
+    }
+    if operation == 0
+        && matches!(variant, 0 | 1)
+        && let Some(&pat) = args.get(5)
+        && pat <= 0
+        && pat != -1_000_000
+    {
+        let signal = if pat < 0 {
+            "op150:show_file_pattern_negative"
+        } else if args[3] <= 1 && args[4] <= 1 {
+            "op150:show_file_undivided_pattern_zero"
+        } else {
+            "op150:show_file_divided_pattern_zero"
+        };
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry(signal.to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] div={}x{} pat={pat} args={args:?}",
+                    loc.loc_prefix, loc.ci, args[3], args[4]
+                )
+            });
+    }
+}
+
 fn audit_op150_create_or_move_body(
     report: &mut AuditReport,
     loc: CmdAuditLoc<'_>,
@@ -348,20 +402,7 @@ fn audit_op150_create_or_move_body(
             || format!("{}[{}] opacity={opacity}", loc.loc_prefix, loc.ci),
         );
     }
-    if operation == 1
-        && let Some(&pat) = args.get(5)
-        && pat != 0
-        && pat != -1_000_000
-    {
-        report
-            .wolf3x_compat_audit
-            .signals
-            .entry("op150:move_pattern_div".to_owned())
-            .or_default()
-            .record(loc.game_label, || {
-                format!("{}[{}] pat={pat} args={args:?}", loc.loc_prefix, loc.ci)
-            });
-    }
+    audit_op150_pattern_signals(report, loc, operation, variant, args);
     let free_deform = (flags & 0x0400_0000) != 0 && args.len() >= 25;
     if !free_deform && scale_mode <= 3 {
         let audit = &mut report.param_domain_audit;
@@ -560,6 +601,22 @@ pub(super) fn audit_domains_op150(
     }
 
     if operation == 3 {
+        let sig = if range {
+            "op150:queue_clear_range"
+        } else {
+            "op150:queue_clear"
+        };
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry(sig.to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{flags:08x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
         audit_op150_erase(report, loc, args, submode, range);
         return;
     }

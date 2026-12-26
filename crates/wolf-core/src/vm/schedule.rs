@@ -77,14 +77,28 @@ impl Vm {
             };
             effective_input.pointer.buttons = base_buttons | latched_mouse_buttons;
             if let Some([sx, sy]) = latched_mouse_pos {
+                // Native WOLF (`GamePro.exe 3.73`): `op=125` mode 2 (`0x2000_0008`) accepts
+                // physical backbuffer coordinates (`viewport * native_draw_scale`, where
+                // `native_draw_scale = resolve_rich_text_cursor_scale(viewport, base_screen_scale)`
+                // = `Sys[119]`), divides by `native_draw_scale`, and clamps to `[0, vw] x [0, vh]`.
                 let (cx, cy) = if let Some(pics) = subs.pictures.as_deref() {
                     let [vw, vh] = pics.viewport();
-                    (sx.clamp(0, vw as i32), sy.clamp(0, vh as i32))
+                    let draw_scale = crate::rich_text::resolve_rich_text_cursor_scale(
+                        [vw, vh],
+                        pics.base_screen_scale(),
+                    )
+                    .max(1);
+                    (
+                        (sx / draw_scale).clamp(0, vw as i32),
+                        (sy / draw_scale).clamp(0, vh as i32),
+                    )
                 } else {
-                    (sx, sy)
+                    let draw_scale = world.systems.number(119).clamp(1, 3);
+                    (sx / draw_scale, sy / draw_scale)
                 };
                 effective_input.pointer.position = [cx as f32, cy as f32];
                 effective_input.pointer.inside_viewport = true;
+                world.script_mouse_override = None;
                 world.systems.set_number(71, cx);
                 world.systems.set_number(72, cy);
             }

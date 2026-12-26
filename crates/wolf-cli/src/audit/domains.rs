@@ -4,10 +4,11 @@ use super::commands::GameAuditContext;
 use super::domains_fx290::audit_domains_op290;
 use super::domains_pic150::audit_domains_op150;
 use super::domains_system::{
-    audit_domains_op140, audit_domains_op151, audit_domains_op160, audit_domains_op174,
-    audit_domains_op201, audit_domains_op210_300, audit_domains_op220, audit_domains_op221_222,
-    audit_domains_op240_242, audit_domains_op250, audit_domains_op251, audit_domains_op252,
-    audit_domains_op255_257, audit_domains_op270, audit_domains_op280, audit_domains_op281,
+    audit_domains_op125, audit_domains_op140, audit_domains_op151, audit_domains_op160,
+    audit_domains_op174, audit_domains_op201, audit_domains_op210_300, audit_domains_op220,
+    audit_domains_op221_222, audit_domains_op240_242, audit_domains_op250, audit_domains_op251,
+    audit_domains_op252, audit_domains_op255_257, audit_domains_op270, audit_domains_op280,
+    audit_domains_op281,
 };
 use super::report::AuditReport;
 use super::tables::{
@@ -79,12 +80,12 @@ pub(super) fn audit_command_domains_and_layers(
                 });
         }
         111 => audit_domains_op111(report, loc, args),
-        112 => audit_domains_op112(report, loc, args, game_ctx),
+        112 => audit_domains_op112(report, loc, cmd, game_ctx),
         121 => audit_domains_op121(report, loc, args),
         122 => audit_domains_op122(report, loc, cmd),
         123 => audit_domains_op123(report, loc, args),
         124 => audit_domains_op124(report, loc, args),
-        125 => audit_domains_op125(report, loc, args),
+        125 => audit_domains_op125(report, loc, args, game_ctx),
         140 => audit_domains_op140(report, loc, args),
         150 => audit_domains_op150(report, loc, cmd, game_ctx),
         151 => audit_domains_op151(report, loc, args),
@@ -256,9 +257,10 @@ fn audit_op112_string_operand(
 fn audit_domains_op112(
     report: &mut AuditReport,
     loc: CmdAuditLoc<'_>,
-    args: &[i32],
+    cmd: &RawCommand,
     game_ctx: GameAuditContext,
 ) {
+    let args = &cmd.args;
     let Some(&header) = args.first() else {
         report
             .param_domain_audit
@@ -323,6 +325,40 @@ fn audit_domains_op112(
                 });
         }
         audit_op112_string_operand(report, loc, args, game_ctx, i, rhs_mode, "lhs", lhs_addr);
+        if cmp == 6 {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("op112:regex_cmp6".to_owned())
+                .or_default()
+                .record(loc.game_label, || {
+                    let rhs_sample = if rhs_mode == 0 {
+                        cmd.strings.get(i).map_or("", |s| s.text.as_str())
+                    } else {
+                        "<var>"
+                    };
+                    format!(
+                        "{}[{}] c{i} rhs_mode={rhs_mode} rhs={rhs_sample:?}",
+                        loc.loc_prefix, loc.ci
+                    )
+                });
+        }
+        if rhs_mode == 0 {
+            let rhs_text = cmd.strings.get(i).map_or("", |s| s.text.as_str());
+            if rhs_text.is_empty() && matches!(cmp, 2..=6) {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry(format!("op112:empty_rhs_cmp{cmp}"))
+                    .or_default()
+                    .record(loc.game_label, || {
+                        format!(
+                            "{}[{}] c{i} cmp={cmp} packed=0x{packed:08x}",
+                            loc.loc_prefix, loc.ci
+                        )
+                    });
+            }
+        }
         if rhs_mode == 1 {
             let Some(&rhs_addr) = args.get(1 + count + i) else {
                 report
@@ -787,39 +823,6 @@ fn audit_op124_4arg_selector(
                     )
                 });
         }
-    }
-}
-
-fn audit_domains_op125(report: &mut AuditReport, loc: CmdAuditLoc<'_>, args: &[i32]) {
-    let Some(&raw_flags) = args.first() else {
-        return;
-    };
-    let uflags = raw_flags as u32;
-    let mode = uflags >> 28;
-    if mode == 2 {
-        report
-            .wolf3x_compat_audit
-            .signals
-            .entry("op125:mouse_simulate_mode2".to_owned())
-            .or_default()
-            .record(loc.game_label, || {
-                format!(
-                    "{}[{}] flags=0x{uflags:08x} args={args:?}",
-                    loc.loc_prefix, loc.ci
-                )
-            });
-    } else if mode > 2 {
-        report
-            .param_domain_audit
-            .silent_fallbacks
-            .entry(format!("125:unknown_mode={mode}"))
-            .or_default()
-            .record(loc.game_label, || {
-                format!(
-                    "{}[{}] flags=0x{uflags:08x} args={args:?}",
-                    loc.loc_prefix, loc.ci
-                )
-            });
     }
 }
 

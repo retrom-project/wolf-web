@@ -1197,3 +1197,92 @@ fn issues_103_107_108_audit_rules_surface_analog_stick_textpic_backslash_n_and_w
         1
     );
 }
+
+#[test]
+fn issues_105_121_122_123_audit_rules_surface_mouse_scale_pattern_qclear_and_empty_112() {
+    let cmds = vec![
+        // #105: op=125 mode 2 mouse position on a scaled viewport
+        cmd(125, vec![0x2000_0009, 240, 60], vec![], None),
+        // #121: op=150 Move pattern=0 and pattern=-1; Show undivided/divided pattern=0 and -1
+        cmd(
+            150,
+            vec![1, 10, 0, 0, 0, 0, 255, 0, 0, 100, 0],
+            vec![],
+            None,
+        ),
+        cmd(
+            150,
+            vec![1, 10, 0, 0, 0, -1, 255, 0, 0, 100, 0],
+            vec![],
+            None,
+        ),
+        cmd(
+            150,
+            vec![0, 11, 0, 1, 1, 0, 255, 0, 0, 100, 0],
+            vec!["Picture/plain.png"],
+            None,
+        ),
+        cmd(
+            150,
+            vec![0, 12, 0, 2, 2, 0, 255, 0, 0, 100, 0],
+            vec!["Picture/grid.png"],
+            None,
+        ),
+        cmd(
+            150,
+            vec![0, 13, 0, 2, 2, -1, 255, 0, 0, 100, 0],
+            vec!["Picture/grid.png"],
+            None,
+        ),
+        // #122: op=150 queue-clear single & ranged
+        cmd(150, vec![3, 20], vec![], None),
+        cmd(150, vec![0x0100_0003, 20, 25], vec![], None),
+        // #123: op=112 empty RHS (cmp=2,3,4,5) and regex (cmp=6)
+        cmd(
+            112,
+            vec![1, ((2u32 << 28) | 3_000_000) as i32],
+            vec![""],
+            None,
+        ),
+        cmd(
+            112,
+            vec![1, ((3u32 << 28) | 3_000_000) as i32],
+            vec![""],
+            None,
+        ),
+        cmd(
+            112,
+            vec![1, ((6u32 << 28) | 3_000_000) as i32],
+            vec!["^Hero-[0-9]+$"],
+            None,
+        ),
+    ];
+    let mut report = AuditReport::default();
+    let scaled_ctx = GameAuditContext {
+        has_scaled_cursor: true,
+        base_draw_scale: 2,
+        ..GameAuditContext::default()
+    };
+    audit_command_list(
+        &mut report,
+        "IssueBatch.zip",
+        "CE#1",
+        &cmds,
+        scaled_ctx,
+        None,
+    );
+    report.finalize_derived_audits();
+    let sigs = &report.wolf3x_compat_audit.signals;
+    assert_eq!(sigs["op125:mouse_pos_mode2"].hits, 1);
+    assert_eq!(sigs["op125:mouse_pos_mode2_scaled"].hits, 1);
+    assert_eq!(sigs["op150:move_pattern_zero"].hits, 1);
+    assert_eq!(sigs["op150:move_pattern_negative"].hits, 1);
+    assert_eq!(sigs["op150:show_file_undivided_pattern_zero"].hits, 1);
+    assert_eq!(sigs["op150:show_file_divided_pattern_zero"].hits, 1);
+    assert_eq!(sigs["op150:show_file_pattern_negative"].hits, 1);
+    assert_eq!(sigs["op150:queue_clear"].hits, 1);
+    assert_eq!(sigs["op150:queue_clear_range"].hits, 1);
+    assert_eq!(sigs["op112:empty_rhs_cmp2"].hits, 1);
+    assert_eq!(sigs["op112:empty_rhs_cmp3"].hits, 1);
+    assert_eq!(sigs["op112:regex_cmp6"].hits, 1);
+}

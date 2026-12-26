@@ -824,3 +824,67 @@ pub(super) fn audit_domains_op270(report: &mut AuditReport, loc: CmdAuditLoc<'_>
         }
     }
 }
+
+pub(super) fn audit_domains_op125(
+    report: &mut AuditReport,
+    loc: CmdAuditLoc<'_>,
+    args: &[i32],
+    game_ctx: GameAuditContext,
+) {
+    let Some(&raw_flags) = args.first() else {
+        return;
+    };
+    let uflags = raw_flags as u32;
+    let mode = uflags >> 28;
+    if mode == 2 {
+        report
+            .wolf3x_compat_audit
+            .signals
+            .entry("op125:mouse_simulate_mode2".to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{uflags:08x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
+        if (uflags & 0x08) != 0 {
+            report
+                .wolf3x_compat_audit
+                .signals
+                .entry("op125:mouse_pos_mode2".to_owned())
+                .or_default()
+                .record(loc.game_label, || {
+                    format!(
+                        "{}[{}] scale={} flags=0x{uflags:08x} args={args:?}",
+                        loc.loc_prefix, loc.ci, game_ctx.base_draw_scale
+                    )
+                });
+            if game_ctx.has_scaled_cursor {
+                report
+                    .wolf3x_compat_audit
+                    .signals
+                    .entry("op125:mouse_pos_mode2_scaled".to_owned())
+                    .or_default()
+                    .record(loc.game_label, || {
+                        format!(
+                            "{}[{}] scale={} flags=0x{uflags:08x} args={args:?}",
+                            loc.loc_prefix, loc.ci, game_ctx.base_draw_scale
+                        )
+                    });
+            }
+        }
+    } else if mode > 2 {
+        report
+            .param_domain_audit
+            .silent_fallbacks
+            .entry(format!("125:unknown_mode={mode}"))
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{uflags:08x} args={args:?}",
+                    loc.loc_prefix, loc.ci
+                )
+            });
+    }
+}

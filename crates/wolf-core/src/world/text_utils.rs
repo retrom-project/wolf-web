@@ -99,7 +99,7 @@ pub(crate) fn wolf_rich_text_token_len(s: &str) -> Option<usize> {
 /// searches for `"]"` or `"[16]"` never falsely match inside display control tags.
 pub(crate) fn wolf_find_substring(haystack: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
-        return Some(0);
+        return None;
     }
     if wolf_rich_text_token_len(needle).is_some() {
         return haystack.find(needle);

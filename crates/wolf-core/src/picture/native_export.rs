@@ -272,7 +272,7 @@ fn export_single_picture(
     let pattern = entry
         .frames
         .as_ref()
-        .map_or(1, FrameAnimation::active_cell_one_based);
+        .map_or(entry.pattern, FrameAnimation::active_cell_one_based);
     let pattern_anim =
         entry
             .frames

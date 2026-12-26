@@ -396,9 +396,11 @@ impl PictureManager {
                 .color
                 .map(|c| (f64::from(c.clamp(0, 200) - 100) * 2.55) as i32),
         };
+        let pattern = frames.as_ref().map_or(1, |f| f.base);
         let entry = PictureEntry {
             source,
             frames,
+            pattern,
             text_reveal,
             path,
             anchor: if common.anchor <= 8 { common.anchor } else { 0 },
@@ -470,6 +472,13 @@ impl PictureManager {
             crop: spec.crop,
         };
         self.insert_native_restored_entry(spec.id, source, frames, None, spec.path, spec.common);
+        if let Some(entry) = self.pictures.get_mut(&spec.id) {
+            entry.pattern = if spec.pattern == -1_000_000 {
+                1
+            } else {
+                spec.pattern
+            };
+        }
     }
 
     /// Restores a generated window (`NineSlice`, `Shape`, or `Gradient`) imported from a PC
@@ -596,6 +605,13 @@ impl PictureManager {
             crop: spec.crop,
         };
         self.insert_native_restored_entry(spec.id, source, frames, None, spec.path, spec.common);
+        if let Some(entry) = self.pictures.get_mut(&spec.id) {
+            entry.pattern = if spec.pattern == -1_000_000 {
+                1
+            } else {
+                spec.pattern
+            };
+        }
     }
 
     /// Restores an actor-picture attachment (`290[chara] 0x341`) from Section 2/5 `Chara+0x1a4`.

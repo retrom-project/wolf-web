@@ -40,6 +40,7 @@ pub struct TextureAtlasStats {
     pub resident_bytes: usize,
     pub packed_entries: usize,
     pub page_resets: u64,
+    pub last_compaction_peak_bytes: usize,
     pub last_frame_batches: usize,
     pub last_frame_atlas_batches: usize,
     pub last_frame_atlas_instances: u32,
@@ -345,6 +346,7 @@ pub(super) struct ShelfTextureAtlas {
     pages: Vec<Option<AtlasPage>>,
     needs_compaction: bool,
     page_resets: u64,
+    last_compaction_peak_bytes: usize,
     last_frame_batches: usize,
     last_frame_atlas_batches: usize,
     last_frame_atlas_instances: u32,
@@ -365,6 +367,7 @@ impl ShelfTextureAtlas {
             pages: Vec::new(),
             needs_compaction: false,
             page_resets: 0,
+            last_compaction_peak_bytes: 0,
             last_frame_batches: 0,
             last_frame_atlas_batches: 0,
             last_frame_atlas_instances: 0,
@@ -497,6 +500,10 @@ impl ShelfTextureAtlas {
             .saturating_add(atlas_instances);
     }
 
+    pub(super) fn record_compaction_peak_bytes(&mut self, peak_bytes: usize) {
+        self.last_compaction_peak_bytes = peak_bytes;
+    }
+
     pub(super) fn stats(&self) -> TextureAtlasStats {
         TextureAtlasStats {
             enabled: self.enabled,
@@ -506,6 +513,7 @@ impl ShelfTextureAtlas {
             resident_bytes: self.resident_bytes(),
             packed_entries: self.packed_entries(),
             page_resets: self.page_resets,
+            last_compaction_peak_bytes: self.last_compaction_peak_bytes,
             last_frame_batches: self.last_frame_batches,
             last_frame_atlas_batches: self.last_frame_atlas_batches,
             last_frame_atlas_instances: self.last_frame_atlas_instances,
@@ -513,19 +521,21 @@ impl ShelfTextureAtlas {
     }
 
     /// Attempts to pack and upload an eligible small texture (`<= 128×128`) into an atlas page
-    /// with a `1px` clamped gutter. Returns `None` (and marks `needs_compaction` when full) if
-    /// disabled, budget-constrained, or all `max_pages` pages are currently full so callers can
-    /// fall back cleanly to standalone upload without evicting active-frame textures mid-frame.
+    /// with a `1px` clamped gutter. Invokes `on_before_new_page(page_bytes)` immediately before
+    /// allocating a fresh GPU page so callers can pre-evict cold standalone headroom. Returns
+    /// `None` (and marks `needs_compaction` when full) if disabled, budget-constrained, or all
+    /// `max_pages` pages are full so callers fall back cleanly to standalone upload mid-frame.
     pub(super) fn try_pack_and_upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layouts: &CompositorLayouts,
         max_texture_cache_bytes: usize,
-        width: u32,
-        height: u32,
+        dims: [u32; 2],
         rgba: &[u8],
+        mut on_before_new_page: impl FnMut(usize),
     ) -> Option<AtlasPlacement> {
+        let [width, height] = dims;
         if !self.enabled {
             return None;
         }
@@ -550,8 +560,10 @@ impl ShelfTextureAtlas {
             }
         }
 
-        // 2. Lazily allocate a new page when below `max_allowed_pages`.
+        // 2. Lazily allocate a new page when below `max_allowed_pages`, pre-evicting cold
+        //    standalone textures first so peak VRAM avoids a transient `+page_bytes` spike.
         if chosen.is_none() && self.allocated_pages() < max_allowed_pages {
+            on_before_new_page(page_bytes);
             let mut new_page = AtlasPage::new(device, layouts, page_size);
             if let Some((cx, cy)) = new_page.packer.allocate(width, height) {
                 let page_idx = if let Some(free_idx) = self.pages.iter().position(Option::is_none) {
@@ -824,18 +836,19 @@ impl WgpuCompositor {
             return;
         }
 
-        // Sort active slots tallest-first (Shelf FFDH) for maximal density when repacking.
+        // Sort active slots tallest-first (Shelf FFDH) and dry-run pack on CPU BEFORE allocating
+        // the temporary `16 MiB` destination GPU page.
         active_entries.sort_by(|a, b| {
             b.1.height
                 .cmp(&a.1.height)
                 .then_with(|| b.1.width.cmp(&a.1.width))
         });
 
-        let mut new_page = AtlasPage::new(ctx.device, &self.layouts, page_size);
+        let mut planned_packer = ShelfPacker::new(page_size);
         let mut repacked: Vec<(TextureRef, AtlasPlacement, AtlasPlacement)> =
             Vec::with_capacity(active_entries.len());
         for (key, old_pl) in active_entries {
-            let Some((new_cx, new_cy)) = new_page.packer.allocate(old_pl.width, old_pl.height)
+            let Some((new_cx, new_cy)) = planned_packer.allocate(old_pl.width, old_pl.height)
             else {
                 return;
             };
@@ -849,6 +862,30 @@ impl WgpuCompositor {
             };
             repacked.push((key, old_pl, new_pl));
         }
+
+        // Proactively evict cold standalone textures (`last_used_frame < min_pinned_frame`) to
+        // free `page_bytes` (`16 MiB`) of headroom BEFORE allocating the temporary compaction page
+        // so peak VRAM avoids a transient `+16 MiB` overshoot spike on constrained mobile budgets.
+        let page_bytes = (page_size as usize)
+            .saturating_mul(page_size as usize)
+            .saturating_mul(4);
+        let target_before_alloc = self.textures.max_bytes().saturating_sub(page_bytes);
+        if self.textures.total_resident_bytes() > target_before_alloc {
+            let evicted = self
+                .textures
+                .evict_cold_below_target(min_pinned_frame, target_before_alloc);
+            for key in evicted {
+                self.baked_filters.invalidate_texture(&key);
+            }
+        }
+        let peak_bytes = self
+            .textures
+            .total_resident_bytes()
+            .saturating_add(page_bytes);
+        self.atlas.record_compaction_peak_bytes(peak_bytes);
+
+        let mut new_page = AtlasPage::new(ctx.device, &self.layouts, page_size);
+        new_page.packer = planned_packer;
 
         let Some(old_page) = self.atlas.page(page_index) else {
             return;

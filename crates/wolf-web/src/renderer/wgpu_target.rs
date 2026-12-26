@@ -2,7 +2,7 @@
 //! device-lost & uncaptured-error telemetry, non-blocking async recovery backoff,
 //! and cross-backend fallback (`WebGPU -> WebGL2 -> Software2D`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,8 +15,9 @@ use wolf_render::wgpu_backend::{
 };
 
 use super::recovery::{
-    SurfaceFailureTracker, build_recovery_plan, diag_backend_fallback, diag_device_lost,
-    diag_device_recovered, diag_uncaptured_error, recommended_texture_cache_bytes,
+    RecoveryViewportState, SurfaceFailureTracker, build_recovery_plan, diag_backend_fallback,
+    diag_device_lost, diag_device_recovered, diag_uncaptured_error,
+    recommended_texture_cache_bytes,
 };
 use super::{RenderBackendKind, SoftwareTarget};
 use crate::error::WebHostError;
@@ -55,7 +56,7 @@ pub(super) enum WgpuPollOutcome {
 pub struct WgpuCanvasTarget {
     pub(super) kind: RenderBackendKind,
     canvas: web_sys::OffscreenCanvas,
-    viewport: [u32; 2],
+    latest_viewport: Rc<Cell<[u32; 2]>>,
     max_texture_cache_bytes: Option<usize>,
     active: Option<ActiveGpuState>,
     recovery_slot: Rc<RefCell<Option<RecoveryOutcome>>>,
@@ -392,7 +393,7 @@ fn fallback_to_software_outcome(
 async fn run_async_gpu_recovery(
     canvas: web_sys::OffscreenCanvas,
     failed_backend: RenderBackendKind,
-    viewport: [u32; 2],
+    latest_viewport: Rc<Cell<[u32; 2]>>,
     max_texture_cache_bytes: Option<usize>,
     initial_reason: String,
 ) -> RecoveryOutcome {
@@ -400,12 +401,13 @@ async fn run_async_gpu_recovery(
     let mut last_err = initial_reason;
     for step in steps {
         sleep_ms(step.backoff_ms).await;
+        let current_viewport = latest_viewport.get();
         match step.backend {
             RenderBackendKind::WebGpu | RenderBackendKind::WebGl2 => {
                 match ActiveGpuState::try_init(
                     canvas.clone(),
                     step.backend,
-                    viewport,
+                    current_viewport,
                     max_texture_cache_bytes,
                 )
                 .await
@@ -424,11 +426,16 @@ async fn run_async_gpu_recovery(
                 }
             }
             RenderBackendKind::Software2d => {
-                return fallback_to_software_outcome(canvas, viewport, failed_backend, last_err);
+                return fallback_to_software_outcome(
+                    canvas,
+                    current_viewport,
+                    failed_backend,
+                    last_err,
+                );
             }
         }
     }
-    fallback_to_software_outcome(canvas, viewport, failed_backend, last_err)
+    fallback_to_software_outcome(canvas, latest_viewport.get(), failed_backend, last_err)
 }
 
 impl WgpuCanvasTarget {
@@ -437,12 +444,12 @@ impl WgpuCanvasTarget {
         kind: RenderBackendKind,
         viewport: [u32; 2],
     ) -> Result<Self, WebHostError> {
-        let vp = [viewport[0].max(1), viewport[1].max(1)];
+        let vp = RecoveryViewportState::new(viewport).latest_viewport();
         let state = ActiveGpuState::try_init(canvas.clone(), kind, vp, None).await?;
         Ok(Self {
             kind,
             canvas,
-            viewport: vp,
+            latest_viewport: Rc::new(Cell::new(vp)),
             max_texture_cache_bytes: None,
             active: Some(state),
             recovery_slot: Rc::new(RefCell::new(None)),
@@ -522,11 +529,12 @@ impl WgpuCanvasTarget {
         let slot = Rc::clone(&self.recovery_slot);
         let canvas = self.canvas.clone();
         let failed_backend = self.kind;
-        let viewport = self.viewport;
+        let latest_viewport = Rc::clone(&self.latest_viewport);
         let budget = self.max_texture_cache_bytes;
         wasm_bindgen_futures::spawn_local(async move {
             let outcome =
-                run_async_gpu_recovery(canvas, failed_backend, viewport, budget, reason).await;
+                run_async_gpu_recovery(canvas, failed_backend, latest_viewport, budget, reason)
+                    .await;
             *slot.borrow_mut() = Some(outcome);
         });
     }
@@ -556,6 +564,18 @@ impl WgpuCanvasTarget {
                 }) => {
                     if let Some(budget) = self.max_texture_cache_bytes {
                         state.compositor.set_max_texture_cache_bytes(budget);
+                    }
+                    // Immediately synchronize surface & compositor to any viewport resize that
+                    // arrived while async recovery (or `ActiveGpuState::try_init`) was in flight.
+                    let rebuilt_viewport = [state.config.width, state.config.height];
+                    let vp_tracker = RecoveryViewportState::new(self.latest_viewport.get());
+                    if let Some([w, h]) = vp_tracker.pending_reconfigure(rebuilt_viewport) {
+                        self.canvas.set_width(w);
+                        self.canvas.set_height(h);
+                        state.config.width = w;
+                        state.config.height = h;
+                        state.surface.configure(&state.device, &state.config);
+                        state.compositor.resize(&state.device, &state.queue, [w, h]);
                     }
                     self.active = Some(*state);
                     self.kind = backend;
@@ -799,10 +819,13 @@ impl WgpuCanvasTarget {
         }
     }
 
+    pub(super) fn resize(&mut self, viewport: [u32; 2]) {
+        self.ensure_viewport(viewport);
+    }
+
     fn ensure_viewport(&mut self, viewport: [u32; 2]) {
-        let w = viewport[0].max(1);
-        let h = viewport[1].max(1);
-        self.viewport = [w, h];
+        let [w, h] = RecoveryViewportState::new(viewport).latest_viewport();
+        self.latest_viewport.set([w, h]);
         let Some(active) = self.active.as_mut() else {
             return;
         };

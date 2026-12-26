@@ -63,42 +63,52 @@ impl WgpuCompositor {
 
         // Pack eligible small textures (`<= 128×128`) into the dynamic shelf atlas with a `1px`
         // clamped gutter so consecutive small primitives merge into a single instanced draw call.
-        if tile_rects.len() == 1
-            && texture_is_atlas_eligible(&key, w, h)
-            && let Some(placement) = self.atlas.try_pack_and_upload(
+        if tile_rects.len() == 1 && texture_is_atlas_eligible(&key, w, h) {
+            let max_bytes = self.textures.max_bytes();
+            let frame_gen = self.frame_generation;
+            let textures = &mut self.textures;
+            let baked_filters = &mut self.baked_filters;
+            if let Some(placement) = self.atlas.try_pack_and_upload(
                 device,
                 queue,
                 &self.layouts,
-                self.textures.max_bytes(),
-                w,
-                h,
+                max_bytes,
+                [w, h],
                 rgba,
-            )
-        {
-            self.textures
-                .set_external_bytes(self.atlas.resident_bytes());
-            let revision = self.allocate_texture_revision();
-            let pin_frame = self.frame_generation;
-            self.baked_filters.invalidate_texture(&key);
-            if let Some(prev) = self.textures.insert(
-                key,
-                GpuTextureEntry {
-                    width,
-                    height,
-                    byte_size: 0,
-                    revision,
-                    tile_rects,
-                    tiles: Vec::new(),
-                    atlas: Some(placement),
+                |page_bytes| {
+                    let target = max_bytes.saturating_sub(page_bytes);
+                    if textures.total_resident_bytes() > target {
+                        for evicted_key in textures.evict_cold_below_target(frame_gen, target) {
+                            baked_filters.invalidate_texture(&evicted_key);
+                        }
+                    }
                 },
-                0,
-                pin_frame,
-            ) && let Some(old_placement) = prev.atlas
-            {
-                self.atlas.mark_slot_freed(old_placement.page_index);
+            ) {
+                self.textures
+                    .set_external_bytes(self.atlas.resident_bytes());
+                let revision = self.allocate_texture_revision();
+                let pin_frame = self.frame_generation;
+                self.baked_filters.invalidate_texture(&key);
+                if let Some(prev) = self.textures.insert(
+                    key,
+                    GpuTextureEntry {
+                        width,
+                        height,
+                        byte_size: 0,
+                        revision,
+                        tile_rects,
+                        tiles: Vec::new(),
+                        atlas: Some(placement),
+                    },
+                    0,
+                    pin_frame,
+                ) && let Some(old_placement) = prev.atlas
+                {
+                    self.atlas.mark_slot_freed(old_placement.page_index);
+                }
+                self.evict_cold_textures_below(self.frame_generation);
+                return;
             }
-            self.evict_cold_textures_below(self.frame_generation);
-            return;
         }
 
         let mut tiles = Vec::with_capacity(tile_rects.len());
@@ -197,9 +207,7 @@ impl WgpuCompositor {
         let [width, height] = dims;
         let w = width.max(1);
         let h = height.max(1);
-        let old_keys = self.textures.keys_matching(
-            |k| matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id),
-        );
+        let old_keys = self.textures.video_keys_for_picture(picture_id);
         let mut reusable: Option<GpuTextureEntry> = None;
         for old_key in old_keys {
             if let Some(entry) = self.textures.remove(&old_key)
@@ -245,22 +253,20 @@ impl WgpuCompositor {
         true
     }
 
-    /// Evicts any cached GPU video texture belonging to `picture_id`.
+    /// Evicts any cached GPU video texture belonging to `picture_id` in `O(log V)` time.
     pub fn remove_video_texture(&mut self, picture_id: i32) {
-        self.textures.retain(
-            |k, _| !matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id),
-        );
-        self.baked_filters.invalidate_matching(
-            |k| matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id),
-        );
+        for key in self.textures.video_keys_for_picture(picture_id) {
+            self.textures.remove(&key);
+            self.baked_filters.invalidate_texture(&key);
+        }
     }
 
-    /// Evicts all cached GPU video textures (e.g., on `ReturnToTitle`).
+    /// Evicts all cached GPU video textures (e.g., on `ReturnToTitle`) in `O(V log N)` time.
     pub fn clear_video_textures(&mut self) {
-        self.textures
-            .retain(|k, _| !matches!(k, TextureRef::Video { .. }));
-        self.baked_filters
-            .invalidate_matching(|k| matches!(k, TextureRef::Video { .. }));
+        for key in self.textures.all_video_keys() {
+            self.textures.remove(&key);
+            self.baked_filters.invalidate_texture(&key);
+        }
     }
 
     /// Synchronizes `TextureRef::DynamicRgba` GPU textures with `dynamic_images`:
@@ -545,12 +551,7 @@ impl WgpuCompositor {
             return Some(entry);
         }
         if let TextureRef::Video { picture_id, .. } = key {
-            return textures.iter().find_map(|(k, v)| match k {
-                TextureRef::Video {
-                    picture_id: pid, ..
-                } if pid == picture_id => Some(v),
-                _ => None,
-            });
+            return textures.get_video_for_picture(*picture_id);
         }
         None
     }

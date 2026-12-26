@@ -59,6 +59,17 @@ const SAV_MARKER: u8 = 0x19;
 const CDB_MARKER: u8 = 111;
 const CDB_TYPE_SEPARATOR: [u8; 4] = [0xFE, 0xFF, 0xFF, 0xFF];
 
+/// Failure mode returned by [`decode_native_sav_with_diagnostics`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeSavDecodeError {
+    /// Input bytes are not a valid decrypted/checksummed native WOLF `.sav` binary.
+    NotNativeOrInvalid,
+    /// Input decrypted and parsed through Section 6, but Section 7 CDB parsing or fallback
+    /// Mutable DB loading failed; structured `NATIVE_SAV_CDB_LOAD_FAILED` diagnostics have been
+    /// appended to the caller's diagnostic buffer.
+    CorruptCdb(String),
+}
+
 /// Decoded native WOLF `.sav` metadata, structured runtime sections, and full [`WorldState`].
 #[derive(Debug, Clone)]
 pub struct DecodedNativeSav {
@@ -120,13 +131,64 @@ pub fn decode_native_sav_with_encoding(
     template_databases: &DatabaseBank,
     text_encoding: TextEncoding,
 ) -> Option<DecodedNativeSav> {
-    let (is_utf8, payload) = decrypt_native_sav(raw)?;
+    let mut diagnostics = Vec::new();
+    let mut decoded = decode_native_sav_with_diagnostics(
+        raw,
+        template_databases,
+        text_encoding,
+        &mut diagnostics,
+    )
+    .ok()?;
+    decoded.world.pending_compat_diagnostics.extend(diagnostics);
+    Some(decoded)
+}
+
+/// Diagnostic-preserving variant of [`decode_native_sav_with_encoding`].
+///
+/// Unlike the `Option`-returning wrapper, any structured Sec 7 CDB fallback warning
+/// (`NATIVE_SAV_CDB_OVERLAY_FALLBACK`) or fatal error (`NATIVE_SAV_CDB_LOAD_FAILED`) is pushed
+/// into `diagnostics` BEFORE returning `Err(NativeSavDecodeError::CorruptCdb(_))`, ensuring
+/// callers (`op=220`, `op=221`, `op=222`, and host import paths) never lose failure diagnostics
+/// when local decode state is discarded.
+pub fn decode_native_sav_with_diagnostics(
+    raw: &[u8],
+    template_databases: &DatabaseBank,
+    text_encoding: TextEncoding,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<DecodedNativeSav, NativeSavDecodeError> {
+    decode_native_sav_with_cdb_loaders(
+        raw,
+        template_databases,
+        text_encoding,
+        diagnostics,
+        DatabaseBank::load_mutable_overlay_from_native_sav,
+        |bank, db| bank.load(DatabaseKind::Mutable, db, None),
+    )
+}
+
+pub(super) fn decode_native_sav_with_cdb_loaders<FOverlay, FRaw>(
+    raw: &[u8],
+    template_databases: &DatabaseBank,
+    text_encoding: TextEncoding,
+    diagnostics: &mut Vec<Diagnostic>,
+    load_overlay: FOverlay,
+    load_raw: FRaw,
+) -> Result<DecodedNativeSav, NativeSavDecodeError>
+where
+    FOverlay:
+        FnOnce(&mut DatabaseBank, &wolf_data::Database, &DatabaseBank) -> Result<(), WorldError>,
+    FRaw: FnOnce(&mut DatabaseBank, &wolf_data::Database) -> Result<(), WorldError>,
+{
+    let (is_utf8, payload) =
+        decrypt_native_sav(raw).ok_or(NativeSavDecodeError::NotNativeOrInvalid)?;
     let mut r = SavReader::new(&payload, is_utf8, text_encoding);
-    if r.u8()? != SAV_MARKER {
-        return None;
+    if r.u8() != Some(SAV_MARKER) {
+        return Err(NativeSavDecodeError::NotNativeOrInvalid);
     }
-    let title = r.str_u16()?;
-    let save_version = r.u16()?;
+    let title = r
+        .str_u16()
+        .ok_or(NativeSavDecodeError::NotNativeOrInvalid)?;
+    let save_version = r.u16().ok_or(NativeSavDecodeError::NotNativeOrInvalid)?;
 
     let mut world = WorldState::new();
     world.is_utf8 = is_utf8;
@@ -135,32 +197,58 @@ pub fn decode_native_sav_with_encoding(
     } else {
         text_encoding
     };
-    read_sec1_xy_arrays(&mut r, save_version, &mut world)?;
-    let map = read_sec2_map(&mut r, save_version)?;
+    read_sec1_xy_arrays(&mut r, save_version, &mut world)
+        .ok_or(NativeSavDecodeError::NotNativeOrInvalid)?;
+    let map =
+        read_sec2_map(&mut r, save_version).ok_or(NativeSavDecodeError::NotNativeOrInvalid)?;
     let saved_map_id = u32::try_from(map.map_id).ok();
     world.active_map_id = saved_map_id;
-    let media = read_sec3_system(&mut r, save_version, &mut world)?;
-    read_sec4_vars(&mut r, save_version, saved_map_id, &mut world)?;
-    let hero = read_sec5_hero(&mut r, save_version)?;
-    let (pictures, screen_mask_ops) = read_sec6_pictures(&mut r, save_version)?;
-    let cdb = read_sec7_cdb(&mut r)?;
-    let replay = read_sec8_replay(&mut r)?;
+    let media = read_sec3_system(&mut r, save_version, &mut world)
+        .ok_or(NativeSavDecodeError::NotNativeOrInvalid)?;
+    read_sec4_vars(&mut r, save_version, saved_map_id, &mut world)
+        .ok_or(NativeSavDecodeError::NotNativeOrInvalid)?;
+    let hero =
+        read_sec5_hero(&mut r, save_version).ok_or(NativeSavDecodeError::NotNativeOrInvalid)?;
+    let (pictures, screen_mask_ops) =
+        read_sec6_pictures(&mut r, save_version).ok_or(NativeSavDecodeError::NotNativeOrInvalid)?;
+    let cdb = match read_sec7_cdb(&mut r) {
+        Ok(cdb) => cdb,
+        Err(reason) => {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticSeverity::Error,
+                "NATIVE_SAV_CDB_LOAD_FAILED",
+                format!("Sec 7 CDB binary payload corrupt ({reason}); rejecting native sav"),
+                Some("native_sav/sec7_cdb".to_owned()),
+            ));
+            return Err(NativeSavDecodeError::CorruptCdb(reason));
+        }
+    };
+    let replay = read_sec8_replay(&mut r).ok_or(NativeSavDecodeError::NotNativeOrInvalid)?;
     let sec8_trail = replay.legacy_input_bytes();
 
     // Exact trailing `0x19` marker at EOF (`sub_99A710` `0x99bd2a`).
-    if r.u8()? != SAV_MARKER || r.pos != payload.len() {
-        return None;
+    if r.u8() != Some(SAV_MARKER) || r.pos != payload.len() {
+        return Err(NativeSavDecodeError::NotNativeOrInvalid);
     }
 
     // Populate Mutable DB from Sec 7 CDB (preserving `.project` metadata from `template_databases`,
     // or seeding default mutable tables when Sec 7 CDB has 0 types, e.g. `YAMIKKO SaveData99.sav`).
-    apply_native_sav_cdb(&mut world, &cdb, template_databases).ok()?;
+    if let Err(raw_err) = apply_native_sav_cdb_with_diagnostics(
+        &mut world,
+        &cdb,
+        template_databases,
+        diagnostics,
+        load_overlay,
+        load_raw,
+    ) {
+        return Err(NativeSavDecodeError::CorruptCdb(raw_err.to_string()));
+    }
     world.databases.attach_boot_static_from(template_databases);
 
     // Synthetic `Sys[24] = 1` confirms valid existing save (`sub_99A710` `0x99bd2a`).
     world.systems.set_number(24, 1);
 
-    Some(DecodedNativeSav {
+    Ok(DecodedNativeSav {
         title,
         save_version,
         is_utf8,
@@ -176,24 +264,37 @@ pub fn decode_native_sav_with_encoding(
     })
 }
 
-fn apply_native_sav_cdb(
-    world: &mut WorldState,
-    cdb: &wolf_data::Database,
-    template_databases: &DatabaseBank,
-) -> Result<(), WorldError> {
-    apply_native_sav_cdb_with(
-        world,
-        cdb,
-        template_databases,
-        DatabaseBank::load_mutable_overlay_from_native_sav,
-        |bank, db| bank.load(DatabaseKind::Mutable, db, None),
-    )
-}
-
+#[cfg(test)]
 pub(super) fn apply_native_sav_cdb_with<FOverlay, FRaw>(
     world: &mut WorldState,
     cdb: &wolf_data::Database,
     template_databases: &DatabaseBank,
+    load_overlay: FOverlay,
+    load_raw: FRaw,
+) -> Result<(), WorldError>
+where
+    FOverlay:
+        FnOnce(&mut DatabaseBank, &wolf_data::Database, &DatabaseBank) -> Result<(), WorldError>,
+    FRaw: FnOnce(&mut DatabaseBank, &wolf_data::Database) -> Result<(), WorldError>,
+{
+    let mut diagnostics = Vec::new();
+    let res = apply_native_sav_cdb_with_diagnostics(
+        world,
+        cdb,
+        template_databases,
+        &mut diagnostics,
+        load_overlay,
+        load_raw,
+    );
+    world.pending_compat_diagnostics.extend(diagnostics);
+    res
+}
+
+fn apply_native_sav_cdb_with_diagnostics<FOverlay, FRaw>(
+    world: &mut WorldState,
+    cdb: &wolf_data::Database,
+    template_databases: &DatabaseBank,
+    diagnostics: &mut Vec<Diagnostic>,
     load_overlay: FOverlay,
     load_raw: FRaw,
 ) -> Result<(), WorldError>
@@ -209,7 +310,7 @@ where
         return Ok(());
     }
     if let Err(overlay_err) = load_overlay(&mut world.databases, cdb, template_databases) {
-        world.pending_compat_diagnostics.push(Diagnostic::new(
+        diagnostics.push(Diagnostic::new(
             DiagnosticSeverity::Warning,
             "NATIVE_SAV_CDB_OVERLAY_FALLBACK",
             format!(
@@ -218,7 +319,7 @@ where
             Some("native_sav/sec7_cdb".to_owned()),
         ));
         if let Err(raw_err) = load_raw(&mut world.databases, cdb) {
-            world.pending_compat_diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::new(
                 DiagnosticSeverity::Error,
                 "NATIVE_SAV_CDB_LOAD_FAILED",
                 format!(
@@ -247,6 +348,17 @@ pub fn decode_native_sav_world_with_encoding(
     text_encoding: TextEncoding,
 ) -> Option<WorldState> {
     decode_native_sav_with_encoding(raw, template_databases, text_encoding).map(|d| d.world)
+}
+
+/// Diagnostic-preserving world-only decode for `op=221` / `SaveReadCache`.
+pub(crate) fn decode_native_sav_world_with_diagnostics(
+    raw: &[u8],
+    template_databases: &DatabaseBank,
+    text_encoding: TextEncoding,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<WorldState, NativeSavDecodeError> {
+    decode_native_sav_with_diagnostics(raw, template_databases, text_encoding, diagnostics)
+        .map(|d| d.world)
 }
 
 /// Inspects a native WOLF `.sav` header with default encoding (`TextEncoding::Auto`).
@@ -295,6 +407,8 @@ pub fn inspect_native_sav_header_with_encoding(
     })
 }
 
+#[cfg(test)]
+mod cdb_diag_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod corpus_tests;
 #[cfg(test)]

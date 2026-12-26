@@ -6,8 +6,8 @@
 
 use super::import_pic::build_pictures_from_native;
 use super::{
-    DecodedNativeSav, NativeAudioTrack, NativeChara, NativeMoveRoute,
-    decode_native_sav_with_encoding,
+    DecodedNativeSav, NativeAudioTrack, NativeChara, NativeMoveRoute, NativeSavDecodeError,
+    decode_native_sav_with_diagnostics,
 };
 use crate::audio::{AudioController, AudioSpec};
 use crate::engine::{EngineError, resolve_map_path};
@@ -47,6 +47,9 @@ pub(crate) enum NativeSavImportOutcome {
     /// Valid native `.sav` file, but mapless (`map_id < 0`, e.g. `System.sav` / `SaveData99.sav`).
     /// Must NOT replace live `self.scene`.
     VariableOnly(String),
+    /// Valid native `.sav` framing whose Section 7 CDB failed decoding or fallback Mutable DB
+    /// loading; carries the structured `NATIVE_SAV_CDB_LOAD_FAILED` diagnostics for callers.
+    CorruptCdb(Vec<Diagnostic>),
     /// Bytes are not a valid native `.sav` (missing/corrupt/checksum mismatch).
     NotNativeOrInvalid,
 }
@@ -57,11 +60,25 @@ pub(crate) fn import_native_sav_to_snapshot(
     ctx: &NativeSavImportCtx<'_>,
     assets: &mut dyn AssetHost,
 ) -> Result<NativeSavImportOutcome, EngineError> {
-    let Some(decoded) =
-        decode_native_sav_with_encoding(raw, ctx.boot_static_databases, ctx.text_encoding)
-    else {
-        return Ok(NativeSavImportOutcome::NotNativeOrInvalid);
+    let mut decode_diags = Vec::new();
+    let mut decoded = match decode_native_sav_with_diagnostics(
+        raw,
+        ctx.boot_static_databases,
+        ctx.text_encoding,
+        &mut decode_diags,
+    ) {
+        Ok(decoded) => decoded,
+        Err(NativeSavDecodeError::CorruptCdb(_)) => {
+            return Ok(NativeSavImportOutcome::CorruptCdb(decode_diags));
+        }
+        Err(NativeSavDecodeError::NotNativeOrInvalid) => {
+            return Ok(NativeSavImportOutcome::NotNativeOrInvalid);
+        }
     };
+    decoded
+        .world
+        .pending_compat_diagnostics
+        .extend(decode_diags);
     if !decoded.has_playable_map() {
         return Ok(NativeSavImportOutcome::VariableOnly(decoded.title));
     }

@@ -108,9 +108,15 @@ fn classify_compat_opcode_error_delegates_strict_fault_and_preserves_hard_caps()
     let deg_pic = classify_compat_opcode_error(150, &pic_missing).expect("recoverable");
     assert_eq!(deg_pic.risk, CompatDegradeRisk::AssetMissing);
 
-    let world_missing = VmError::World(WorldError::Host(HostError::NotFound("x.csv".into())));
-    let deg_world = classify_compat_opcode_error(256, &world_missing).expect("recoverable");
-    assert_eq!(deg_world.risk, CompatDegradeRisk::AssetMissing);
+    let world_missing_media = VmError::World(WorldError::Host(HostError::NotFound(
+        "Picture/mask.png".into(),
+    )));
+    let deg_media = classify_compat_opcode_error(150, &world_missing_media).expect("recoverable");
+    assert_eq!(deg_media.risk, CompatDegradeRisk::AssetMissing);
+
+    let world_missing_csv = VmError::World(WorldError::Host(HostError::NotFound("x.csv".into())));
+    let deg_world = classify_compat_opcode_error(256, &world_missing_csv).expect("recoverable");
+    assert_eq!(deg_world.risk, CompatDegradeRisk::LogicHazard);
 
     let save_missing = VmError::Save(SaveError::MissingOrForeignSlot("slot1".into()));
     let deg_save = classify_compat_opcode_error(220, &save_missing).expect("recoverable");
@@ -123,4 +129,36 @@ fn classify_compat_opcode_error_delegates_strict_fault_and_preserves_hard_caps()
     assert!(classify_compat_opcode_error(210, &VmError::CallDepthExceeded(128)).is_none());
     assert!(classify_compat_opcode_error(170, &VmError::LoopDepthExceeded(64)).is_none());
     assert!(classify_compat_opcode_error(210, &VmError::FiberLimitExceeded(256)).is_none());
+}
+
+#[test]
+fn classify_world_host_not_found_distinguishes_media_opcodes_from_data_opcodes() {
+    let not_found = VmError::World(WorldError::Host(HostError::NotFound("missing.dat".into())));
+
+    // Pure visual/audio/font/mask presentation opcodes -> AssetMissing.
+    for opcode in [101, 102, 140, 150, 151, 160, 161, 162, 280, 290] {
+        let deg = classify_compat_opcode_error(opcode, &not_found).expect("recoverable");
+        assert_eq!(
+            deg.risk,
+            CompatDegradeRisk::AssetMissing,
+            "media opcode {opcode} HostError::NotFound should classify as AssetMissing"
+        );
+    }
+
+    // Data/file/CSV/script/save/map opcodes -> LogicHazard so StuckDetector catches soft-locks.
+    for opcode in [
+        122, 130, 210, 220, 221, 222, 241, 250, 251, 252, 255, 256, 257, 300, 1000,
+    ] {
+        let deg = classify_compat_opcode_error(opcode, &not_found).expect("recoverable");
+        assert_eq!(
+            deg.risk,
+            CompatDegradeRisk::LogicHazard,
+            "data/script opcode {opcode} HostError::NotFound must classify as LogicHazard"
+        );
+    }
+
+    // Non-NotFound WorldError on a media opcode still classifies as LogicHazard.
+    let db_err = VmError::World(WorldError::DatabaseLimit("overflow".into()));
+    let deg_db = classify_compat_opcode_error(150, &db_err).expect("recoverable");
+    assert_eq!(deg_db.risk, CompatDegradeRisk::LogicHazard);
 }

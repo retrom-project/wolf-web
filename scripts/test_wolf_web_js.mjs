@@ -57,30 +57,37 @@ import {
 
 async function loadInlinedWorkerSource(urlString = "file:///wolf-worker.mjs") {
   const raw = await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8");
-  const importRe = /^import\s*\{([^}]+)\}\s*from\s*"(\.\/worker\/[a-z0-9_-]+\.mjs)";\s*$/gm;
-  const exportDeclRe = /^export\s+((?:async\s+)?function|const|let|var|class)\b/gm;
+  const importRe = /^[ \t]*import\s*\{([^}]*)\}\s*from\s*(["'])(\.\/worker\/[A-Za-z0-9_-]+\.mjs)\2\s*;?[ \t]*$/gm;
+  const exportDeclRe = /^[ \t]*export[ \t]+((?:async[ \t]+)?function\*?[ \t]+|const[ \t]+|let[ \t]+|var[ \t]+|class[ \t]+)([A-Za-z_$][A-Za-z0-9_$]*)\b/gm;
   const matches = [...raw.matchAll(importRe)];
   assert.ok(matches.length > 0, "wolf-worker.mjs must import split ./worker/*.mjs helpers");
   let out = raw;
   for (const m of matches) {
-    const names = m[1].split(",").map(s => s.trim()).filter(Boolean);
-    const rel = m[2];
+    const parts = m[1].split(",").map(s => s.trim());
+    if (parts.length && parts[parts.length - 1] === "") parts.pop();
+    const specifiers = parts.map(part => {
+      const sm = /^([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*))?$/.exec(part);
+      assert.ok(sm, `invalid import specifier: ${part}`);
+      return [sm[1], sm[2] || sm[1]];
+    });
+    const rel = m[3];
     const helperSrc = await readFile(
       new URL(`../platform/web/${rel.slice(2)}`, import.meta.url),
       "utf8",
     );
-    const stripped = helperSrc.replace(exportDeclRe, "$1");
+    const stripped = helperSrc.replace(exportDeclRe, "$1$2");
     assert.equal(
-      /^\s*(?:import|export)\b/m.test(stripped),
+      /^[ \t]*(?:import(?:\s|\{|\*|["'])|export(?:\s|\{|\*))/m.test(stripped),
       false,
       `unexpected residual module syntax in ${rel}`,
     );
-    const binding = names.join(", ");
-    const block = `const {${binding}} = (() => {\n${stripped.trimEnd()}\n  return {${binding}};\n})();`;
+    const returnNames = [...new Set(specifiers.map(([orig]) => orig))].join(", ");
+    const destructure = specifiers.map(([orig, local]) => (orig === local ? orig : `${orig}: ${local}`)).join(", ");
+    const block = `const {${destructure}} = (() => {\n${stripped.trimEnd()}\n  return {${returnNames}};\n})();`;
     out = out.replace(m[0], () => block);
   }
   assert.equal(
-    /^\s*(?:import|export)\b/m.test(out),
+    /^[ \t]*(?:import(?:\s|\{|\*|["'])|export(?:\s|\{|\*))/m.test(out),
     false,
     "inlined wolf-worker.mjs must contain zero static import/export statements",
   );
@@ -3129,5 +3136,93 @@ test("Task 4B (d): wolf-worker.mjs imports resolve cleanly via native ESM and ev
   } finally {
     globalThis.onmessage = prevOnMessage;
     globalThis.wolfReadAt = prevWolfReadAt;
+  }
+});
+
+test("Batch A.5: build_retrom_candidate.py generic ESM inliner executes aliased multi-line imports and rejects forbidden syntax", async () => {
+  const {execFileSync} = await import("node:child_process");
+  const {mkdtemp, mkdir, rm, writeFile} = await import("node:fs/promises");
+  const {tmpdir} = await import("node:os");
+  const vm = await import("node:vm");
+
+  const tmp = await mkdtemp(join(tmpdir(), "wolf-a5-inliner-"));
+  const scriptsDir = new URL("./", import.meta.url).pathname;
+  try {
+    await mkdir(join(tmp, "worker"), {recursive: true});
+    await mkdir(join(tmp, "host"), {recursive: true});
+    await writeFile(
+      join(tmp, "worker", "example.mjs"),
+      [
+        "export const a = 19;",
+        "export function b(v) { return v + 23; }",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(tmp, "host", "fmt.mjs"),
+      "export function tag(n) { return `sum=${n}`; }\n",
+    );
+    const entrySrc = [
+      "import {",
+      "  a,",
+      "  b as c,",
+      '} from "./worker/example.mjs";',
+      "import { tag as label, } from './host/fmt.mjs';",
+      "globalThis.__result = label(c(a));",
+    ].join("\n");
+
+    const runPyInline = (src, opts = {}) =>
+      execFileSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          `import json, sys; from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from build_retrom_candidate import inline_esm_helpers, assert_no_forbidden_bundle_imports
+cfg = json.loads(sys.argv[3])
+out, paths = inline_esm_helpers(
+    cfg["src"],
+    base_dir=Path(sys.argv[2]),
+    allowed_prefixes=tuple(cfg.get("prefixes", ["./worker/", "./host/"])),
+    entry_label="entry.mjs",
+    allow_annotated_runtime_import=cfg.get("allowRuntime", False),
+    check_syntax=True,
+)
+assert_no_forbidden_bundle_imports(
+    out,
+    "entry.mjs",
+    allow_exports=False,
+    allow_annotated_runtime_import=cfg.get("allowRuntime", False),
+)
+print(json.dumps({"out": out, "paths": paths}))`,
+          scriptsDir,
+          tmp,
+          JSON.stringify({src, ...opts}),
+        ],
+        {encoding: "utf8", stdio: ["ignore", "pipe", "pipe"]},
+      );
+
+    const parsed = JSON.parse(runPyInline(entrySrc));
+    assert.deepEqual(parsed.paths, ["./worker/example.mjs", "./host/fmt.mjs"]);
+    const sandbox = {__result: null};
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(parsed.out, sandbox);
+    assert.equal(sandbox.__result, "sum=42");
+
+    // Reject nested import, dynamic import(), and residual export default inside helpers.
+    await writeFile(join(tmp, "worker", "nested.mjs"), 'import {a} from "./example.mjs";\nexport const x = a;\n');
+    await writeFile(join(tmp, "worker", "dyn.mjs"), 'export async function load() { return import("./example.mjs"); }\n');
+    await writeFile(join(tmp, "worker", "defexp.mjs"), "export default function bad() {}\n");
+
+    for (const [badEntry, expectedCode] of [
+      ['import {x} from "./worker/nested.mjs";\n', /WOLF_BUNDLE_NESTED_HELPER_IMPORT/],
+      ['import {load} from "./worker/dyn.mjs";\n', /WOLF_BUNDLE_DYNAMIC_IMPORT_FORBIDDEN/],
+      ['import {bad} from "./worker/defexp.mjs";\n', /WOLF_BUNDLE_UNSUPPORTED_HELPER_EXPORT/],
+      ['import {a} from "./worker/example.mjs";\nimport * as ns from "./worker/example.mjs";\n', /WOLF_BUNDLE_RESIDUAL_IMPORT/],
+    ]) {
+      assert.throws(() => runPyInline(badEntry), expectedCode);
+    }
+  } finally {
+    await rm(tmp, {recursive: true, force: true});
   }
 });

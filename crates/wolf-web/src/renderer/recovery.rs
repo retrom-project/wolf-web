@@ -135,6 +135,57 @@ impl SurfaceFailureTracker {
     }
 }
 
+/// Tracks live logical/backing viewport updates across async GPU device-lost recovery so a
+/// newly built `Surface` and `WgpuCompositor` immediately reconfigure to any resize/rotation
+/// that arrived during the `250ms -> 500ms -> 1000ms` backoff window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryViewportState {
+    latest_viewport: [u32; 2],
+}
+
+impl RecoveryViewportState {
+    /// Creates a new tracker initialized to `viewport` (dimensions clamped `>= 1`).
+    #[inline]
+    pub const fn new(viewport: [u32; 2]) -> Self {
+        Self {
+            latest_viewport: Self::clamp(viewport),
+        }
+    }
+
+    #[inline]
+    const fn clamp(viewport: [u32; 2]) -> [u32; 2] {
+        let w = if viewport[0] == 0 { 1 } else { viewport[0] };
+        let h = if viewport[1] == 0 { 1 } else { viewport[1] };
+        [w, h]
+    }
+
+    /// Records the latest host/scene viewport dimensions and returns the clamped value.
+    #[inline]
+    pub fn record_resize(&mut self, viewport: [u32; 2]) -> [u32; 2] {
+        let clamped = Self::clamp(viewport);
+        self.latest_viewport = clamped;
+        clamped
+    }
+
+    /// Returns the most recently observed viewport dimensions.
+    #[inline]
+    pub const fn latest_viewport(&self) -> [u32; 2] {
+        self.latest_viewport
+    }
+
+    /// Returns `Some(latest_viewport)` if a rebuilt GPU surface created with `rebuilt_viewport`
+    /// is stale and must be immediately reconfigured upon landing in `poll_recovery`.
+    #[inline]
+    pub const fn pending_reconfigure(&self, rebuilt_viewport: [u32; 2]) -> Option<[u32; 2]> {
+        let rebuilt = Self::clamp(rebuilt_viewport);
+        if self.latest_viewport[0] != rebuilt[0] || self.latest_viewport[1] != rebuilt[1] {
+            Some(self.latest_viewport)
+        } else {
+            None
+        }
+    }
+}
+
 /// Builds a structured `WOLF_GPU_DEVICE_LOST` diagnostic.
 pub fn diag_device_lost(backend: RenderBackendKind, reason: &str) -> Diagnostic {
     Diagnostic::new(

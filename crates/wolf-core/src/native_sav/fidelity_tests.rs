@@ -53,6 +53,9 @@ fn import_roundtrip(raw: &[u8], engine: &WolfEngine, assets: &mut TestAssets) ->
     match import_native_sav_to_snapshot(raw, &ctx, assets).expect("import should not hard-error") {
         NativeSavImportOutcome::Imported(snap) => *snap,
         NativeSavImportOutcome::VariableOnly(_) => panic!("expected playable map snapshot"),
+        NativeSavImportOutcome::CorruptCdb(diags) => {
+            panic!("unexpected corrupt CDB diagnostics: {diags:?}")
+        }
         NativeSavImportOutcome::NotNativeOrInvalid => panic!("expected valid native sav"),
     }
 }

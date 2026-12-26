@@ -989,3 +989,177 @@ fn gpu_atlas_interop_with_conversion_filters_screen_mask_transition_mask_and_oob
         1.0,
     );
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-backend"))]
+#[test]
+fn gpu_atlas_compaction_pre_evicts_cold_standalone_headroom_within_tight_budget() {
+    let Some(adapter) = request_test_adapter() else {
+        assert!(
+            !gpu_diff_required(),
+            "WOLF_REQUIRE_GPU_DIFF is set but no wgpu GPU adapter is available"
+        );
+        return;
+    };
+    let (device, queue) = request_test_device(&adapter);
+    let viewport = [96, 64];
+    let one_mib = 1024 * 1024;
+    // Tight 84 MiB budget: 4 atlas pages (64 MiB, each holding 1 active hero glyph + 224 cold
+    // tiles) + 2 MiB active standalone bg + 16 MiB cold standalone textures + 64 KiB overflow
+    // = 82.0625 MiB <= 84 MiB. Without pre-eviction, allocating a temporary 16 MiB page during
+    // `compact_atlas_page` would spike to 98.06 MiB > 84 MiB!
+    let tight_budget = 84 * one_mib;
+
+    let mut comp = WgpuCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, viewport);
+    comp.set_max_texture_cache_bytes(tight_budget);
+    let mut comp_ref =
+        WgpuCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, viewport);
+    comp_ref.set_atlas_enabled(false);
+
+    // 1. Upload active 2 MiB standalone background (1024x512) + 16 x 1 MiB cold standalone textures.
+    let active_bg_key = TextureRef::ImagePath("Picture/tight_active_2mib_bg.png".into());
+    let active_bg_rgba = solid_rgba(1024, 512, [45, 75, 110, 255]);
+    comp.upload_rgba_texture(
+        &device,
+        &queue,
+        active_bg_key.clone(),
+        1024,
+        512,
+        &active_bg_rgba,
+    );
+    comp_ref.upload_rgba_texture(
+        &device,
+        &queue,
+        active_bg_key.clone(),
+        1024,
+        512,
+        &active_bg_rgba,
+    );
+
+    let cold_standalone_rgba = solid_rgba(512, 512, [120, 40, 90, 255]);
+    let mut cold_standalone_keys = Vec::new();
+    for i in 0..16u32 {
+        let k = TextureRef::ImagePath(format!("Picture/tight_cold_standalone_{i:02}.png"));
+        comp.upload_rgba_texture(&device, &queue, k.clone(), 512, 512, &cold_standalone_rgba);
+        cold_standalone_keys.push(k);
+    }
+
+    // 2. Populate all 4 atlas pages (each with 1 persistent 128x128 hero glyph + 224 cold 128x128
+    //    tiles = 225/225 slots/page so every page is mixed cold+active and completely full).
+    let cold_atlas_rgba = solid_rgba(128, 128, [210, 30, 190, 255]);
+    let mut hero_keys = Vec::new();
+    for page in 0..4u32 {
+        let hk = TextureRef::ImagePath(format!("Picture/tight_hero_{page}.png"));
+        let h_rgba = bordered_glyph_rgba(
+            128,
+            128,
+            [255, (220 - page * 40) as u8, (40 + page * 50) as u8, 255],
+            [(30 + page * 45) as u8, 140, (240 - page * 30) as u8, 255],
+        );
+        comp.upload_rgba_texture(&device, &queue, hk.clone(), 128, 128, &h_rgba);
+        comp_ref.upload_rgba_texture(&device, &queue, hk.clone(), 128, 128, &h_rgba);
+        hero_keys.push(hk);
+        for i in 0..224u32 {
+            let ck = TextureRef::ImagePath(format!("Picture/tight_p{page}_cold_{i:03}.png"));
+            comp.upload_rgba_texture(&device, &queue, ck, 128, 128, &cold_atlas_rgba);
+        }
+    }
+    assert_eq!(comp.atlas_stats().allocated_pages, 4);
+
+    // Frame 1: draw active_bg, all 4 hero glyphs, and all 16 cold standalone textures (total
+    // 82 MiB <= 84 MiB, so all 16 cold standalone textures stay resident after Frame 1).
+    let mut f1 = RenderScene::new(viewport[0], viewport[1]);
+    f1.quads.push(quad_rect(
+        RenderLayer::MapTilePriority0,
+        active_bg_key.clone(),
+        [0.0, 0.0, 96.0, 64.0],
+    ));
+    for (idx, k) in cold_standalone_keys.iter().enumerate() {
+        f1.quads.push(quad_rect(
+            RenderLayer::UiPicture(idx as i32 + 1),
+            k.clone(),
+            [0.0, 0.0, 4.0, 4.0],
+        ));
+    }
+    for (idx, hk) in hero_keys.iter().enumerate() {
+        f1.quads.push(quad_rect(
+            RenderLayer::UiPicture(20 + idx as i32),
+            hk.clone(),
+            [4.0 + idx as f32 * 22.0, 12.0, 20.0, 20.0],
+        ));
+    }
+    let _ = render_and_readback_gpu(&device, &queue, &mut comp, &f1);
+    assert!(
+        cold_standalone_keys
+            .iter()
+            .all(|k| comp.texture_dimensions(k).is_some()),
+        "all 16 cold standalone textures should remain resident under 84 MiB before compaction"
+    );
+
+    // Trigger 1 single overflow small upload (64 KiB) -> marks `needs_compaction = true` while
+    // total resident bytes stays 82.06 MiB <= 84 MiB (upload burst itself does NOT evict cold!).
+    let overflow_key = TextureRef::ImagePath("Picture/tight_overflow_trigger.png".into());
+    comp.upload_rgba_texture(&device, &queue, overflow_key, 128, 128, &cold_atlas_rgba);
+    assert!(
+        cold_standalone_keys
+            .iter()
+            .all(|k| comp.texture_dimensions(k).is_some()),
+        "upload burst should still be <= 84 MiB before compaction"
+    );
+
+    // Frame 2: keep ONLY `active_bg` + 4 rotated `Linear` hero glyphs active -> triggers
+    // `compact_atlas_page` at frame end, which MUST pre-evict cold standalone headroom BEFORE
+    // allocating the temporary 16 MiB compaction page so peak VRAM never exceeds 84 MiB!
+    let mut active_scene = RenderScene::new(viewport[0], viewport[1]);
+    active_scene.smooth_scaling = true;
+    active_scene.quads.push(quad_rect(
+        RenderLayer::MapTilePriority0,
+        active_bg_key.clone(),
+        [0.0, 0.0, 96.0, 64.0],
+    ));
+    for (idx, hk) in hero_keys.iter().enumerate() {
+        let mut hq = quad_rect(
+            RenderLayer::UiPicture(20 + idx as i32),
+            hk.clone(),
+            [4.0 + idx as f32 * 22.0, 14.0, 21.5, 21.5],
+        );
+        hq.rotation = (15.0 + idx as f32 * 11.0).to_radians();
+        active_scene.quads.push(hq);
+    }
+    let _ = render_and_readback_gpu(&device, &queue, &mut comp, &active_scene);
+
+    let st = comp.atlas_stats();
+    assert!(
+        st.page_resets >= 4,
+        "expected all 4 mixed pages compacted, got {}",
+        st.page_resets
+    );
+    assert!(
+        st.last_compaction_peak_bytes > 0 && st.last_compaction_peak_bytes <= tight_budget,
+        "compaction peak {} exceeded tight budget {}",
+        st.last_compaction_peak_bytes,
+        tight_budget
+    );
+    assert!(comp.texture_cache_stats().resident_bytes <= tight_budget);
+    // Cold standalone textures were pre-evicted for headroom while active bg & all 4 heroes survived!
+    assert!(
+        cold_standalone_keys
+            .iter()
+            .any(|k| comp.texture_dimensions(k).is_none()),
+        "expected cold standalone textures to be pre-evicted for compaction headroom"
+    );
+    assert!(comp.texture_dimensions(&active_bg_key).is_some());
+    for hk in &hero_keys {
+        assert!(comp.texture_dimensions(hk).is_some());
+    }
+
+    // Final render after compaction is pixel-exact (`max_diff == 0`) vs Atlas-disabled reference.
+    let gpu_after = render_and_readback_gpu(&device, &queue, &mut comp, &active_scene);
+    let gpu_ref = render_and_readback_gpu(&device, &queue, &mut comp_ref, &active_scene);
+    assert_rgba_diff(
+        "tight_budget_compaction_headroom_vs_no_atlas",
+        &gpu_after,
+        &gpu_ref,
+        0,
+        0.0,
+    );
+}

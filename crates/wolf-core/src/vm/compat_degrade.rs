@@ -81,6 +81,18 @@ const fn classify_fallback_fault_risk(_code: &str) -> CompatDegradeRisk {
     CompatDegradeRisk::LogicHazard
 }
 
+/// Returns `true` when `opcode` is a pure visual/audio/font/mask presentation command whose
+/// missing external file lookup (`HostError::NotFound`) degrades presentation without breaking
+/// VM control flow, data tables, or file/save progression.
+///
+/// Data/file/CSV/script/save opcodes (`122` string file read, `130` map transfer, `220..=222`
+/// save I/O, `240..=242` map chip/tileset data, `250..=252` DB CSV import, `255..=257` XY CSV
+/// import, `1000` Pro file copy/delete) return `false` so missing files are graded as
+/// [`CompatDegradeRisk::LogicHazard`] and surfaced to [`crate::stuck::StuckDetector`].
+const fn is_pure_media_asset_opcode(opcode: u32) -> bool {
+    matches!(opcode, 101 | 102 | 140 | 150 | 151 | 160..=162 | 280 | 290)
+}
+
 /// Classifies an opcode-level [`VmError`] for [`crate::host::ExecutionMode::Compat`] degradation.
 ///
 /// Returns `Some(CompatDegradation)` for recoverable script/content errors so the VM emits a
@@ -186,7 +198,9 @@ pub(super) fn classify_compat_opcode_error(
         }),
         VmError::World(werr) => {
             let risk = match werr {
-                WorldError::Host(HostError::NotFound(_)) => CompatDegradeRisk::AssetMissing,
+                WorldError::Host(HostError::NotFound(_)) if is_pure_media_asset_opcode(opcode) => {
+                    CompatDegradeRisk::AssetMissing
+                }
                 _ => CompatDegradeRisk::LogicHazard,
             };
             Some(CompatDegradation {

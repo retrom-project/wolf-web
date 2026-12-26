@@ -22,9 +22,10 @@ pub use wolf_render::wgpu_backend::{
 pub use recovery::{
     DIAG_GPU_BACKEND_FALLBACK, DIAG_GPU_DEVICE_LOST, DIAG_GPU_DEVICE_RECOVERED,
     DIAG_GPU_UNCAPTURED_ERROR, GPU_RECOVERY_BACKOFF_MS, GpuRecoveryPhase, GpuRecoveryStep,
-    MAX_CONSECUTIVE_SURFACE_FAILURES, MAX_GPU_RECOVERY_ATTEMPTS, SurfaceFailureTracker,
-    build_recovery_plan, diag_backend_fallback, diag_device_lost, diag_device_recovered,
-    diag_uncaptured_error, next_fallback_backend, recommended_texture_cache_bytes,
+    MAX_CONSECUTIVE_SURFACE_FAILURES, MAX_GPU_RECOVERY_ATTEMPTS, RecoveryViewportState,
+    SurfaceFailureTracker, build_recovery_plan, diag_backend_fallback, diag_device_lost,
+    diag_device_recovered, diag_uncaptured_error, next_fallback_backend,
+    recommended_texture_cache_bytes,
 };
 pub use software::SoftwareTarget;
 #[cfg(target_arch = "wasm32")]
@@ -223,6 +224,20 @@ impl WebRenderer {
         }
         let _ = diagnostics_out;
         false
+    }
+
+    /// Records updated logical/backing viewport dimensions, synchronizing the active GPU surface
+    /// immediately or preserving the latest viewport while async device-lost recovery is in flight.
+    pub fn resize(&mut self, viewport: [u32; 2]) {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.resize(viewport),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.resize(viewport),
+            Self::Software(_) => {
+                let _ = viewport;
+            }
+        }
     }
 
     /// Configures the GPU ordinary texture cache byte budget (no-op on `Software2d`).

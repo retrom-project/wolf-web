@@ -641,12 +641,13 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
   };
   // Load startup browser assets as blob: URLs, matching retrom-runtime's loadCoreModule
   // (font.ttf and soundfont.sf2 are NOT downloaded eagerly at startup!).
-  const [wolfURL, blobWorkerURL, wasmURL, workletURL] = await Promise.all([
-    loadBlob("/assets/wolf.mjs", "text/javascript"),
+  const [blobWolfURL, blobWorkerURL, wasmURL, workletURL] = await Promise.all([
+    useDevWorker ? Promise.resolve(null) : loadBlob("/assets/wolf.mjs", "text/javascript"),
     useDevWorker ? Promise.resolve(null) : loadBlob("/assets/wolf-worker.mjs", "text/javascript"),
     loadBlob("/assets/wolf_bg.wasm", "application/wasm"),
     loadBlob("/assets/audio-worklet.mjs", "text/javascript"),
   ]);
+  const wolfURL = useDevWorker ? "/dev/wolf.mjs" : blobWolfURL;
   const workerURL = useDevWorker ? "/dev/wolf-worker.mjs" : blobWorkerURL;
   const wasmGlueOption = useDevWorker ? {wasmGlueURL: "/dev/pkg/wolf_web.js"} : {};
 
@@ -760,7 +761,7 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
     failure,
   };
   await session.close();
-  for (const u of [wolfURL, blobWorkerURL, wasmURL, workletURL]) {
+  for (const u of [blobWolfURL, blobWorkerURL, wasmURL, workletURL]) {
     if (u) URL.revokeObjectURL(u);
   }
   return result;
@@ -804,7 +805,11 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
       const rel = url.pathname.slice("/dev/".length);
       const target = resolve(repoPlatformWebDir, rel);
       if (
-        (rel === "wolf-worker.mjs" || /^worker\/[a-z0-9_-]+\.mjs$/.test(rel)) &&
+        (rel === "wolf.mjs" ||
+          rel === "dialogs.mjs" ||
+          rel === "wolf-worker.mjs" ||
+          rel === "ogv-worker.mjs" ||
+          /^(?:worker|host)\/[a-z0-9_-]+\.mjs$/.test(rel)) &&
         target.startsWith(repoPlatformWebDir + "/") &&
         existsSync(target)
       ) {
@@ -980,6 +985,14 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
     if (devWorkerGlueBytes) {
       assert.deepEqual(devNotFoundPaths, [], `unexpected 404s in dev worker HTTP mode: ${JSON.stringify(devNotFoundPaths)}`);
       for (const reqPath of [
+        "wolf.mjs",
+        "dialogs.mjs",
+        "host/asset-loader.mjs",
+        "host/audio-host.mjs",
+        "host/gamepad-mapper.mjs",
+        "host/input-controller.mjs",
+        "host/viewport-manager.mjs",
+        "host/virtual-keys.mjs",
         "wolf-worker.mjs",
         "worker/sab-content-io.mjs",
         "worker/audio-ring-pump.mjs",

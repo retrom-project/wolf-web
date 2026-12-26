@@ -4,6 +4,7 @@ use super::WgpuCompositor;
 use super::pipelines::{
     GpuTextureEntry, GpuTextureTile, create_texture_bind_groups, fnv1a_hash_bytes,
 };
+use super::texture_cache::{GpuTextureCache, compute_tiled_byte_size};
 use super::tiling::{TextureTileRect, compute_texture_tiles, extract_tile_rgba};
 use super::uniforms::QuadInstance;
 use crate::RenderError;
@@ -11,7 +12,8 @@ use crate::software::SoftwareTexture;
 use std::collections::BTreeMap;
 use wgpu::util::DeviceExt;
 use wolf_core::render_scene::{
-    DynamicRgbaImage, GradientSpec, QuadGeometry, ScreenMaskOp, TextureRef, UvRect,
+    DynamicRgbaImage, GradientSpec, QuadGeometry, RenderScene, ScreenMaskOp, TextureRef,
+    TransitionKind, UvRect,
 };
 
 impl WgpuCompositor {
@@ -20,6 +22,12 @@ impl WgpuCompositor {
     /// Automatically splits textures whose width or height exceeds `device.limits().max_texture_dimension_2d`
     /// into virtual GPU texture tiles (e.g., `320×14640` tilesets or `12800×960` spritesheets) while
     /// preserving exact 1:1 texels and zero overhead on normal-sized textures.
+    ///
+    /// When the GPU ordinary texture cache exceeds its configured byte budget, each upload evicts
+    /// strictly older cold textures (`last_used_frame < self.frame_generation`) in LRU order.
+    /// Callers performing a multi-texture upload burst for a scene that also reuses resident
+    /// textures from earlier frames (`N-2` or older) must call [`Self::pin_scene_textures`] for
+    /// that scene beforehand so those reused textures are pinned before any upload-burst eviction.
     pub fn upload_rgba_texture(
         &mut self,
         device: &wgpu::Device,
@@ -110,18 +118,26 @@ impl WgpuCompositor {
                 linear_bind_group,
             });
         }
+        let byte_size = compute_tiled_byte_size(&tile_rects, 4);
         let revision = self.allocate_texture_revision();
+        let pin_frame = self.frame_generation;
         self.baked_filters.invalidate_texture(&key);
         self.textures.insert(
             key,
             GpuTextureEntry {
                 width,
                 height,
+                byte_size,
                 revision,
                 tile_rects,
                 tiles,
             },
+            byte_size,
+            pin_frame,
         );
+        // Reclaim strictly older cold textures during multi-texture upload bursts without ever
+        // evicting textures from the immediately preceding frame or the active upload burst.
+        self.evict_cold_textures_below(self.frame_generation);
     }
 
     fn try_reuse_video_texture(
@@ -136,14 +152,9 @@ impl WgpuCompositor {
         let [width, height] = dims;
         let w = width.max(1);
         let h = height.max(1);
-        let old_keys: Vec<TextureRef> = self
-            .textures
-            .keys()
-            .filter(
-                |k| matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id),
-            )
-            .cloned()
-            .collect();
+        let old_keys = self.textures.keys_matching(
+            |k| matches!(k, TextureRef::Video { picture_id: pid, .. } if *pid == picture_id),
+        );
         let mut reusable: Option<GpuTextureEntry> = None;
         for old_key in old_keys {
             if let Some(entry) = self.textures.remove(&old_key)
@@ -181,8 +192,11 @@ impl WgpuCompositor {
             },
         );
         existing.revision = self.allocate_texture_revision();
+        let byte_size = existing.byte_size;
+        let pin_frame = self.frame_generation;
         self.baked_filters.invalidate_texture(key);
-        self.textures.insert(key.clone(), existing);
+        self.textures
+            .insert(key.clone(), existing, byte_size, pin_frame);
         true
     }
 
@@ -255,6 +269,51 @@ impl WgpuCompositor {
         self.baked_filters
             .invalidate_matching(|k| matches!(k, TextureRef::DynamicRgba { .. }));
         self.dynamic_hashes.clear();
+    }
+
+    /// Evicts all cached GPU `ScreenCapture` and `MapCapture` textures (e.g., on reset / `ReturnToTitle`).
+    pub fn clear_capture_textures(&mut self) {
+        self.textures.retain(|k, _| {
+            !matches!(
+                k,
+                TextureRef::ScreenCapture { .. } | TextureRef::MapCapture { .. }
+            )
+        });
+        self.baked_filters.invalidate_matching(|k| {
+            matches!(
+                k,
+                TextureRef::ScreenCapture { .. } | TextureRef::MapCapture { .. }
+            )
+        });
+    }
+
+    /// Pins every currently resident texture referenced by `scene` to the current frame generation
+    /// so pre-frame texture uploads never evict assets needed by the upcoming render pass.
+    pub fn pin_scene_textures(&mut self, scene: &RenderScene) {
+        let pin_frame = self.frame_generation;
+        self.touch_scene_textures(scene, pin_frame);
+    }
+
+    pub(super) fn touch_scene_textures(&mut self, scene: &RenderScene, frame_gen: u64) {
+        for quad in &scene.quads {
+            if quad.opacity != 0 {
+                self.textures.touch_for_frame(&quad.texture, frame_gen);
+            }
+        }
+        if let Some(transition) = &scene.transition {
+            self.textures
+                .touch_for_frame(&transition.captured, frame_gen);
+            if let TransitionKind::Mask { texture } = &transition.kind {
+                self.textures.touch_for_frame(texture, frame_gen);
+            }
+        }
+        for op in &scene.screen_mask_ops {
+            if let ScreenMaskOp::AndImage { texture, .. } | ScreenMaskOp::OrImage { texture, .. } =
+                op
+            {
+                self.textures.touch_for_frame(texture, frame_gen);
+            }
+        }
     }
 
     /// Generates and caches a GPU texture for a WOLF `<GRADX/Y>` specification on demand.
@@ -400,13 +459,17 @@ impl WgpuCompositor {
             width: w,
             height: h,
         };
+        let bpp = self.target_format.block_copy_size(None).unwrap_or(4) as usize;
+        let byte_size = compute_tiled_byte_size(std::slice::from_ref(&rect), bpp);
         let revision = self.allocate_texture_revision();
+        let pin_frame = self.frame_generation.max(1);
         self.baked_filters.invalidate_texture(&key);
         self.textures.insert(
             key,
             GpuTextureEntry {
                 width: w,
                 height: h,
+                byte_size,
                 revision,
                 tile_rects: vec![rect],
                 tiles: vec![GpuTextureTile {
@@ -417,6 +480,8 @@ impl WgpuCompositor {
                     linear_bind_group,
                 }],
             },
+            byte_size,
+            pin_frame,
         );
     }
 
@@ -424,7 +489,7 @@ impl WgpuCompositor {
     /// `TextureRef::Video { picture_id, .. }` when a newer decoded frame superseded `frame_index`
     /// in-place before `last_scene` / `<SCREENSHOT>` re-materialized (`時空王国クロナドミノ` P0).
     pub(super) fn lookup_texture_in<'a>(
-        textures: &'a BTreeMap<TextureRef, GpuTextureEntry>,
+        textures: &'a GpuTextureCache<GpuTextureEntry>,
         key: &TextureRef,
     ) -> Option<&'a GpuTextureEntry> {
         if let Some(entry) = textures.get(key) {

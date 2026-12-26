@@ -140,7 +140,7 @@ impl WgpuCompositor {
             return Ok(());
         }
 
-        let frame_id = self.frame_serial;
+        let frame_id = self.frame_generation;
         let mut to_bake: Vec<BakedFilterKey> = Vec::new();
         for quad in &scene.quads {
             if quad.opacity == 0 {
@@ -254,6 +254,7 @@ impl WgpuCompositor {
             GpuTextureEntry {
                 width,
                 height,
+                byte_size: total_bytes,
                 revision: key.source_revision,
                 tile_rects,
                 tiles: baked_tiles,

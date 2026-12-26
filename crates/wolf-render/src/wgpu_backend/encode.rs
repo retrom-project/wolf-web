@@ -251,8 +251,25 @@ impl WgpuCompositor {
         output_view: Option<&wgpu::TextureView>,
         scene: &RenderScene,
     ) -> Result<(), RenderError> {
+        let result = self.encode_scene_passes(ctx, output_view, scene);
+        // Evict cold evictable textures (`last_used_frame < frame_generation`) at the end of
+        // every presented frame so active-frame textures stay resident while total VRAM stays
+        // within budget. Offscreen-only helper renders (e.g. map-only `<MAP_SCREENSHOT>`) skip
+        // eviction so UI textures used moments later in the same frame are not thrashed.
+        if result.is_ok() && output_view.is_some() {
+            self.evict_cold_textures();
+        }
+        result
+    }
+
+    fn encode_scene_passes(
+        &mut self,
+        ctx: &mut EncodeContext<'_>,
+        output_view: Option<&wgpu::TextureView>,
+        scene: &RenderScene,
+    ) -> Result<(), RenderError> {
         let mut post_slot = 0usize;
-        self.prepare_frame_resources(ctx, scene, &mut post_slot)?;
+        self.prepare_frame_resources(ctx, scene, output_view.is_some(), &mut post_slot)?;
 
         let partitioned = PartitionedQuads::from_scene(scene);
         let flags = ScenePostFlags::from_scene(scene, output_view.is_some());
@@ -388,11 +405,21 @@ impl WgpuCompositor {
         &mut self,
         ctx: &mut EncodeContext<'_>,
         scene: &RenderScene,
+        advance_generation: bool,
         post_slot: &mut usize,
     ) -> Result<(), RenderError> {
         let logical_w = scene.viewport[0].max(1) as f32;
         let logical_h = scene.viewport[1].max(1) as f32;
         self.resize(ctx.device, ctx.queue, scene.backing_dimensions());
+
+        // Advance `frame_generation` on presented frames and pin every already-resident texture
+        // referenced by `scene` BEFORE gradient/dynamic uploads or filter baking so active-frame
+        // assets can never be evicted mid-frame.
+        if advance_generation || self.frame_generation == 0 {
+            self.frame_generation = self.frame_generation.wrapping_add(1).max(1);
+        }
+        let frame_gen = self.frame_generation;
+        self.touch_scene_textures(scene, frame_gen);
 
         // Ensure procedural gradients and dynamic RGBA images exist on the GPU.
         for quad in &scene.quads {
@@ -406,7 +433,6 @@ impl WgpuCompositor {
 
         // Bake any uncached ordered `290[pic]` conversion filter stacks ONCE on GPU before
         // drawing quads so filtered pictures hit the 1-tap `fs_normal_fast` path every frame.
-        self.frame_serial = self.frame_serial.wrapping_add(1).max(1);
         self.prepare_baked_filters(ctx, scene, post_slot)?;
 
         ctx.queue.write_buffer(

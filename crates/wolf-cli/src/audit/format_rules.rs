@@ -90,6 +90,15 @@ pub(super) fn format_param_domain_section(out: &mut String, r: &AuditReport) {
             pa.attached_choice_101_102.sample
         );
     }
+    if pa.choice_sys20_in_branch.hits > 0 {
+        let _ = writeln!(
+            out,
+            "  [102 branch Sys[20] reads]: games={} hits={} | sample: {}",
+            pa.choice_sys20_in_branch.games.len(),
+            pa.choice_sys20_in_branch.hits,
+            pa.choice_sys20_in_branch.sample
+        );
+    }
     if pa.indirect_str_122_mode2.hits > 0 {
         let _ = writeln!(
             out,

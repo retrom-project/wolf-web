@@ -315,6 +315,12 @@ pub struct Vm {
     /// actually consumed input and resumed execution during the current tick (`#69`).
     #[serde(skip)]
     input_wait_resumed_this_tick: bool,
+    /// Resolved `Sys[20]` (`[読]選択中の選択肢番号`) cursor value latched when a `102` choice
+    /// closes (`advance_waits`, `op=104`, or programmatic `select_choice`/`cancel_choice`),
+    /// preserved across the resolving tick's fiber execution and cleared to `-1` at end-of-tick
+    /// (matching native `Game.exe` `0x6ac8c0..0x6ad108`, #124).
+    #[serde(skip)]
+    pub(super) tick_resolved_choice_cursor: Option<i32>,
     /// Snapshot of `prev_input` as it existed entering the most recent `tick()` (`#56`).
     #[serde(skip)]
     prev_input_before_tick: InputState,
@@ -391,6 +397,7 @@ impl Vm {
             polled_123_edge_this_tick: false,
             polled_input_device_mask_this_tick: 0,
             input_wait_resumed_this_tick: false,
+            tick_resolved_choice_cursor: None,
             prev_input_before_tick: InputState::default(),
             pending_pro_freeze_ms: 0,
             pending_pro_screenshots: Vec::new(),
@@ -614,6 +621,7 @@ impl Vm {
         self.polled_123_edge_this_tick = false;
         self.polled_input_device_mask_this_tick = 0;
         self.input_wait_resumed_this_tick = false;
+        self.tick_resolved_choice_cursor = None;
         self.pending_pro_freeze_ms = 0;
         self.pending_pro_screenshots.clear();
         self.pending_haptic_commands.clear();
@@ -754,6 +762,7 @@ impl Vm {
                     frame.pc = target_pc;
                 }
                 fiber.wait = FiberWait::Ready;
+                self.tick_resolved_choice_cursor = Some(index as i32);
                 return true;
             }
         }
@@ -764,17 +773,19 @@ impl Vm {
     pub fn cancel_choice(&mut self) -> bool {
         for fiber in &mut self.fibers {
             if let FiberWait::Choice(choice) = &fiber.wait {
-                let target_pc = match choice.cancel_mode {
+                let (target_pc, resolved_cursor) = match choice.cancel_mode {
                     ChoiceCancelMode::Disallow => return false,
-                    ChoiceCancelMode::SelectOption(idx) => {
-                        choice.targets.get(idx).copied().unwrap_or(choice.exit_pc)
-                    }
-                    ChoiceCancelMode::CancelBranch(pc) => pc,
+                    ChoiceCancelMode::SelectOption(idx) => (
+                        choice.targets.get(idx).copied().unwrap_or(choice.exit_pc),
+                        idx as i32,
+                    ),
+                    ChoiceCancelMode::CancelBranch(pc) => (pc, -2),
                 };
                 if let Some(frame) = fiber.stack.last_mut() {
                     frame.pc = target_pc;
                 }
                 fiber.wait = FiberWait::Ready;
+                self.tick_resolved_choice_cursor = Some(resolved_cursor);
                 return true;
             }
         }
@@ -870,8 +881,11 @@ impl Vm {
         allow_clear_message_flag: bool,
     ) {
         let msg_active = self.active_message().is_some();
-        let choice_cursor = self.active_choice().map_or(-1, |c| c.cursor as i32);
-        let event_active = self.is_main_active() || msg_active || choice_cursor >= 0;
+        let active_choice_cursor = self.active_choice().map(|c| c.cursor as i32);
+        let choice_cursor = active_choice_cursor
+            .or(self.tick_resolved_choice_cursor)
+            .unwrap_or(-1);
+        let event_active = self.is_main_active() || msg_active || active_choice_cursor.is_some();
         if msg_active || allow_clear_message_flag {
             world.systems.set_number(12, i32::from(msg_active));
         }

@@ -117,9 +117,12 @@ impl Vm {
         self.input_policy.clear_simulated();
 
         // 3. Synchronize Sys[12] (message active), Sys[13] (event/UI active), and Sys[20] (choice cursor).
-        // When a `101` message was just dismissed this tick, keep Sys[12]=1 until post-parallel
-        // end-of-tick so parallel `123` menu listeners (e.g. `if Sys[12]==0 && KeyX`) do not
-        // falsely open the pause menu on the exact frame `KeyX` dismissed the dialogue.
+        // - When a `101` message was just dismissed this tick, keep Sys[12]=1 until post-parallel
+        //   end-of-tick so parallel `123` menu listeners (e.g. `if Sys[12]==0 && KeyX`) do not
+        //   falsely open the pause menu on the exact frame `KeyX` dismissed the dialogue.
+        // - When a `102` choice just resolved in `advance_waits`, `tick_resolved_choice_cursor`
+        //   preserves `Sys[20]` across Step 4 fiber execution so `ChoiceCase`/`CancelCase`/`402`
+        //   branches observe the chosen index before end-of-tick resets `Sys[20]` to `-1` (#124).
         self.sync_ui_and_event_status(world, true, !message_dismissed);
 
         // 4. Execute runnable fibers within global instruction budget.
@@ -148,7 +151,10 @@ impl Vm {
         // Prune finished fibers (retain faulted fibers so callers can inspect errors).
         self.fibers.retain(|f| !matches!(f.wait, FiberWait::Done));
 
-        // Finalize Sys[12]/Sys[13]/Sys[20] after pruning finished fibers.
+        // Finalize Sys[12]/Sys[13]/Sys[20] after pruning finished fibers; clear any transient
+        // resolved `Sys[20]` choice cursor so `Sys[20]` becomes `-1` unless a new `102` opened
+        // during Step 4 (matching native `Game.exe` `0x6ad0f6`, #124).
+        self.tick_resolved_choice_cursor = None;
         self.sync_ui_and_event_status(world, true, true);
 
         // Latch current tick's effective input for next tick's rising/falling edge & `123` wait-mode gating.

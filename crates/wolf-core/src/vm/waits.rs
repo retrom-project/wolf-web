@@ -5,8 +5,8 @@ use super::input::{
     mask_cancel_input, pov_direction_value, sample_input_123_ctx, simulated_direction_for_selector,
 };
 use super::{
-    CallFrame, ChoiceResolution, ChoiceState, FiberWait, Vm, VmError, VmSubsystems,
-    decode_write_numeric_compat_logged, write_numeric_with_scene,
+    CallFrame, ChoiceCancelMode, ChoiceResolution, ChoiceState, FiberWait, Vm, VmError,
+    VmSubsystems, decode_write_numeric_compat_logged, write_numeric_with_scene,
 };
 use crate::audio::AudioController;
 use crate::host::{ExecutionMode, InputPolicy, InputState};
@@ -122,7 +122,7 @@ impl Vm {
                 }
                 FiberWait::Choice(choice) => {
                     let prev_cursor = choice.cursor;
-                    if advance_choice_wait(
+                    if let Some(resolved_cursor) = advance_choice_wait(
                         choice,
                         &mut fiber.stack,
                         &self.choice_row_rects,
@@ -132,6 +132,7 @@ impl Vm {
                     ) {
                         fiber.wait = FiberWait::Ready;
                         input_wait_resumed = true;
+                        self.tick_resolved_choice_cursor = Some(resolved_cursor);
                     } else if choice.cursor != prev_cursor {
                         input_wait_resumed = true;
                     }
@@ -395,7 +396,7 @@ fn advance_choice_wait(
     ui: &ChoiceUiInputs,
     world: &WorldState,
     audio: Option<&mut AudioController>,
-) -> bool {
+) -> Option<i32> {
     let prev_cursor = choice.cursor;
     if ui.sys73_mouse {
         let [px, py] = ui.mouse_pos_px;
@@ -437,16 +438,28 @@ fn advance_choice_wait(
         {
             let _ = audio.play_system_se(world, se_row);
         }
-        let target_pc = match res {
-            ChoiceResolution::Selected { target_pc, .. }
-            | ChoiceResolution::Cancelled { target_pc }
-            | ChoiceResolution::Left { target_pc }
-            | ChoiceResolution::Right { target_pc } => target_pc,
+        // Native `Game.exe` (`0x6acba0..0x6acf75`): after `ChoiceWindow::Close` unblocks
+        // the fiber, `Sys[20]` (`0x107aaac`) holds the resolved cursor value (`0..N-1` on
+        // confirm or SelectOption cancel, `-2` on CancelBranch, `-1` on empty-Disallow,
+        // `98` on Left, `99` on Right) throughout the resumed branch tick until end-of-tick
+        // resets it to `-1` (`0x6ad0f6`, #124).
+        let (target_pc, resolved_sys20) = match res {
+            ChoiceResolution::Selected { index, target_pc } => (target_pc, index as i32),
+            ChoiceResolution::Cancelled { target_pc } => {
+                let cancel_val = match choice.cancel_mode {
+                    ChoiceCancelMode::Disallow => -1,
+                    ChoiceCancelMode::SelectOption(idx) => idx as i32,
+                    ChoiceCancelMode::CancelBranch(_) => -2,
+                };
+                (target_pc, cancel_val)
+            }
+            ChoiceResolution::Left { target_pc } => (target_pc, 98),
+            ChoiceResolution::Right { target_pc } => (target_pc, 99),
         };
         if let Some(frame) = stack.last_mut() {
             frame.pc = target_pc;
         }
-        return true;
+        return Some(resolved_sys20);
     }
     if choice.cursor != prev_cursor
         && let Some(audio) = audio
@@ -455,7 +468,7 @@ fn advance_choice_wait(
     {
         let _ = audio.play_system_se(world, se_row);
     }
-    false
+    None
 }
 
 fn advance_input_wait(

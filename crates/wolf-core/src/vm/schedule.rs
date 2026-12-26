@@ -98,6 +98,7 @@ impl Vm {
                 };
                 effective_input.pointer.position = [cx as f32, cy as f32];
                 effective_input.pointer.inside_viewport = true;
+                world.script_mouse_override = None;
                 world.systems.set_number(71, cx);
                 world.systems.set_number(72, cy);
             }

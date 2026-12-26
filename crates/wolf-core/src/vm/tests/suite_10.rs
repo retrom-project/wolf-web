@@ -260,6 +260,10 @@ fn issue_105_op125_mode2_mouse_pos_native_draw_scale_matrix() {
             prog.clone(),
             "op125_scale",
             vec![
+                // Pre-write Sys[71/72] directly so `script_mouse_override` is armed; op=125 mode 2
+                // must clear that stale override so op=124 0x3000 sel=20/21 matches op=123 & Sys[71/72].
+                cmd(121, vec![9_000_071, 77, 0, 0x04], 0, vec![]),
+                cmd(121, vec![9_000_072, 88, 0, 0x04], 0, vec![]),
                 cmd(125, vec![0x2000_0008, ix, iy], 0, vec![]),
                 cmd(180, vec![1], 0, vec![]),
                 cmd(123, vec![2_000_000, 0x301], 0, vec![]),

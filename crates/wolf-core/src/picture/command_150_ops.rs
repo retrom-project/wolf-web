@@ -399,20 +399,18 @@ impl PictureManager {
         entry.to = to;
         // Native WOLF (`GamePro.exe 3.73`) `op=150` Move (`operation == 1`): `args[5]` updates
         // the picture pattern immediately (even when `duration > 0`) unless `-1_000_000` ("keep").
-        // `0` hides File pictures (divided & undivided); `< 0` resolves to the last cell (`total`).
+        // Store raw `move_pattern` matching `op=150 Show` (`0` hides File pictures, `< 0` renders
+        // last cell, `> total` renders transparent without desyncing `entry.pattern` vs `frames`).
+        // While a `290` pattern animation is active (`frames.duration > 0`), `GamePro.exe 3.73`
+        // updates only `frames.base` and leaves `frames.current` untouched so the active animation
+        // keeps cycling inside `first..=last` cleanly and falls back to `frames.base` once stopped.
         let move_pattern = args[5];
         if move_pattern != -1_000_000 {
             entry.pattern = move_pattern;
             if let Some(frames) = entry.frames.as_mut() {
-                let cell = if move_pattern > 0 {
-                    let total = frames.columns.saturating_mul(frames.rows).max(1);
-                    move_pattern.clamp(1, total)
-                } else {
-                    move_pattern
-                };
-                if frames.duration == 0 || cell != frames.base {
-                    frames.base = cell;
-                    frames.current = cell;
+                frames.base = move_pattern;
+                if frames.duration == 0 {
+                    frames.current = move_pattern;
                 }
             }
         }

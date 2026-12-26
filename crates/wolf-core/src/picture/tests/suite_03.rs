@@ -871,3 +871,114 @@ fn odd_dimension_fractional_anchor_floor_and_hit_test_match_native() {
     assert_eq!(find_rect(12), rect([-81.0, -40.0, 141.0, 59.0]));
     assert_eq!(find_rect(30), rect([249.5, 422.5, 141.0, 59.0]));
 }
+
+#[test]
+fn verifier_199_undivided_pattern_native_export_roundtrip_and_move_anim_oob_consistency() {
+    use crate::picture::{NativeImagePicRestore, NativePicCommon};
+
+    let mut mgr = PictureManager::new(320, 240).unwrap();
+
+    // 1. Undivided File pictures with pattern=0 (hidden) and pattern=-2 (visible) must roundtrip
+    //    through `export_native_pictures` -> `restore_native_image_picture` preserving pattern & visibility.
+    let show_zero = [0, 40, 0, 1, 1, 0, 255, 10, 10, 100, 0];
+    let show_neg = [0, 41, 0, 1, 1, -2, 255, 50, 10, 100, 0];
+    mgr.execute(150, &show_zero, &show_zero, "Picture/solid.png", |_| {
+        Ok([32, 32])
+    })
+    .unwrap();
+    mgr.execute(150, &show_neg, &show_neg, "Picture/solid.png", |_| {
+        Ok([32, 32])
+    })
+    .unwrap();
+
+    let exported =
+        mgr.export_native_pictures(&|s| s.as_bytes().to_vec(), &|s| s.as_bytes().to_vec(), true);
+    let nat_40 = exported.iter().find(|p| p.id == 40).unwrap();
+    let nat_41 = exported.iter().find(|p| p.id == 41).unwrap();
+    assert_eq!(nat_40.pattern, 0);
+    assert_eq!(nat_41.pattern, -2);
+
+    let mut restored = PictureManager::new(320, 240).unwrap();
+    for nat in [nat_40, nat_41] {
+        restored.restore_native_image_picture(NativeImagePicRestore {
+            id: nat.id,
+            path: String::from_utf8(nat.content.raw.clone()).unwrap(),
+            sheet_size: [32, 32],
+            crop: None,
+            div: [1, 1],
+            pattern: nat.pattern,
+            common: NativePicCommon {
+                anchor: 0,
+                blend: BlendMode::Normal,
+                pos: [10, 10],
+                scale: [100, 100],
+                rotation: 0,
+                opacity: 255,
+                color: [100, 100, 100],
+                masked: false,
+                map_relative: false,
+            },
+        });
+    }
+    assert_eq!(restored.picture_pattern_cell(40), Some(0));
+    assert_eq!(restored.picture_pattern_cell(41), Some(-2));
+    let sc_restored = restored.emit_render_scene(vec![]).unwrap();
+    let layers: Vec<RenderLayer> = sc_restored.quads.iter().map(|q| q.layer).collect();
+    assert!(
+        !layers.contains(&RenderLayer::for_picture_id(40)),
+        "exported/re-imported undivided pattern=0 must stay hidden"
+    );
+    assert!(
+        layers.contains(&RenderLayer::for_picture_id(41)),
+        "exported/re-imported undivided pattern=-2 must stay visible"
+    );
+
+    // 2. Active `op=290` loop (`0x90`) & ping-pong (`0xA0`) animations interrupted by `Move(pat=0)`
+    //    must keep cycling cleanly inside `first..=last` (never diverging `0 -> -1 -> -2`!), and
+    //    fall back to hidden `base = 0` once `0x190` stops the animation (verified on GamePro.exe 3.73).
+    for (anim_mode, dur) in [(0x90, 2), (0xA0, 1)] {
+        let mut amgr = PictureManager::new(320, 240).unwrap();
+        let show = [0, 10, 0, 2, 2, 1, 255, 10, 10, 100, 0];
+        amgr.execute(150, &show, &show, "Picture/grid2x2.png", |_| Ok([64, 64]))
+            .unwrap();
+        let anim = [anim_mode, dur, 10, 10, 1, 3, 0];
+        amgr.execute(290, &anim, &anim, "", |_| unreachable!())
+            .unwrap();
+        amgr.tick(1).unwrap();
+        amgr.tick(1).unwrap();
+        amgr.tick(1).unwrap();
+        let mv0 = [1, 10, 0, 0, 0, 0, 255, 10, 10, 100, 0];
+        amgr.execute(150, &mv0, &mv0, "", |_| unreachable!())
+            .unwrap();
+        for _ in 0..8 {
+            amgr.tick(1).unwrap();
+            let cell = amgr.picture_pattern_cell(10).unwrap();
+            assert!(
+                (1..=3).contains(&cell),
+                "mode 0x{anim_mode:x} cell {cell} must stay within 1..=3 while animating"
+            );
+            assert_eq!(amgr.emit_render_scene(vec![]).unwrap().quads.len(), 1);
+        }
+        // Stop animation (`0x190`): falls back to `frames.base == 0` -> hidden!
+        let stop = [0x190, 0, 10, 10, 0, 0, 0];
+        amgr.execute(290, &stop, &stop, "", |_| unreachable!())
+            .unwrap();
+        assert_eq!(amgr.picture_pattern_cell(10), Some(0));
+        assert!(amgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
+    }
+
+    // 3. `Move(pat > total)` matches `Show(pat > total)`: stores raw `5`, renders transparent,
+    //    and stays consistent with `entry.pattern` / `export_native_pictures`.
+    let mut omgr = PictureManager::new(320, 240).unwrap();
+    let show = [0, 10, 0, 2, 2, 1, 255, 10, 10, 100, 0];
+    omgr.execute(150, &show, &show, "Picture/grid2x2.png", |_| Ok([64, 64]))
+        .unwrap();
+    let mv5 = [1, 10, 0, 0, 0, 5, 255, 10, 10, 100, 0];
+    omgr.execute(150, &mv5, &mv5, "", |_| unreachable!())
+        .unwrap();
+    assert_eq!(omgr.picture_pattern_cell(10), Some(5));
+    assert!(omgr.emit_render_scene(vec![]).unwrap().quads.is_empty());
+    let exp_oob =
+        omgr.export_native_pictures(&|s| s.as_bytes().to_vec(), &|s| s.as_bytes().to_vec(), true);
+    assert_eq!(exp_oob[0].pattern, 5);
+}

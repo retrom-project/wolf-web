@@ -468,11 +468,39 @@ impl WolfWebSession {
     }
 
     /// Export the live booted engine state as an encrypted PC native WOLF `.sav` binary encoded as
-    /// JSON (`{ data, byteLength, midEventLossyWarning }`).
+    /// JSON (`{ data, byteLength, midEventLossyWarning, filename }`), inferring WOLF 2.x/3.x
+    /// schema and encoding defaults from the booted game.
     pub fn export_native_sav_json(&self) -> Result<String, JsValue> {
         let exported = self
             .bridge
-            .export_native_sav_payload(&wolf_core::native_sav::NativeSavExportOptions::default())
+            .export_native_sav_with_request(
+                &crate::host_bridge::NativeSavHostExportRequest::default(),
+            )
+            .map_err(to_js_err)?;
+        serde_json::to_string(&exported).map_err(to_js_err)
+    }
+
+    /// Export either the live booted engine state or a specific `WebSaveStore` slot/path as a PC
+    /// native WOLF `.sav` binary encoded as JSON (`{ data, byteLength, midEventLossyWarning, filename }`).
+    /// `options_json` accepts an optional camelCase JSON object matching [`crate::host_bridge::NativeSavHostExportRequest`].
+    pub fn export_native_sav_with_options_json(
+        &self,
+        options_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let req = match options_json.as_deref().map(str::trim) {
+            None | Some("") | Some("null") => {
+                crate::host_bridge::NativeSavHostExportRequest::default()
+            }
+            Some(raw) => {
+                serde_json::from_str::<crate::host_bridge::NativeSavHostExportRequest>(raw)
+                    .map_err(|err| {
+                        JsValue::from_str(&format!("invalid native save options: {err}"))
+                    })?
+            }
+        };
+        let exported = self
+            .bridge
+            .export_native_sav_with_request(&req)
             .map_err(to_js_err)?;
         serde_json::to_string(&exported).map_err(to_js_err)
     }

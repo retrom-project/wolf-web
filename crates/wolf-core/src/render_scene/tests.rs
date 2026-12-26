@@ -300,3 +300,88 @@ fn issue24_gradient_spec_clamps_dimensions_and_detects_empty() {
     assert_eq!(huge.height, 48);
     assert!(!huge.is_empty());
 }
+
+#[test]
+fn collect_capture_ids_covers_requests_quads_masks_and_transitions() {
+    let mut scene = RenderScene::new(320, 240);
+    scene.capture_requests.push(CaptureRequest {
+        capture_id: 1,
+        viewport: [320, 240],
+        map_only: false,
+    });
+    scene.capture_requests.push(CaptureRequest {
+        capture_id: 2,
+        viewport: [320, 240],
+        map_only: true,
+    });
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::MapFloorPicture(-5),
+        texture: TextureRef::MapCapture { capture_id: 2 },
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 240.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::MapTilePriority0,
+        texture: TextureRef::SolidWhite,
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 240.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, -255, -255],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(100_001),
+        texture: TextureRef::ScreenCapture { capture_id: 3 },
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 160.0,
+            height: 120.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    scene.screen_mask_ops.push(ScreenMaskOp::AndImage {
+        texture: TextureRef::ScreenCapture { capture_id: 4 },
+        x: 0,
+        y: 0,
+        centered: false,
+    });
+    scene.transition = Some(TransitionState {
+        kind: TransitionKind::Fade,
+        captured: TextureRef::ScreenCapture { capture_id: 5 },
+        progress: 0.5,
+        opacity: 128,
+        ink_offset: 0.0,
+        black_backdrop: false,
+    });
+
+    assert_eq!(scene.collect_screen_capture_ids(), vec![1, 3, 5, 4]);
+    assert_eq!(scene.collect_map_capture_ids(), vec![2]);
+
+    let without_self = scene.map_only_clone_without_capture(2);
+    assert!(without_self.capture_requests.is_empty());
+    assert_eq!(without_self.quads.len(), 1);
+    assert_eq!(without_self.quads[0].layer, RenderLayer::MapTilePriority0);
+}

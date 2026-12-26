@@ -409,6 +409,8 @@ pub fn inspect_native_sav_header_with_encoding(
 
 #[cfg(test)]
 mod cdb_diag_tests;
+#[cfg(test)]
+mod compat_roundtrip_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod corpus_tests;
 #[cfg(test)]

@@ -337,6 +337,19 @@ export function createHostCommandDispatcher({post, now = () => performance.now()
     return new Blob([pngBytes], {type: "image/png"});
   }
 
+  function exportNativeSave(session, options = null) {
+    if (!session) throw new Error("WOLF_STOPPED");
+    const hasOptions = options != null && typeof options === "object";
+    const raw =
+      typeof session.export_native_sav_with_options_json === "function"
+        ? session.export_native_sav_with_options_json(hasOptions ? JSON.stringify(options) : null)
+        : !hasOptions && typeof session.export_native_sav_json === "function"
+          ? session.export_native_sav_json()
+          : null;
+    if (raw == null) throw new Error("WOLF_NATIVE_SAVE_EXPORT_UNAVAILABLE");
+    return JSON.parse(raw);
+  }
+
   function dispatchPostTick(session, vmTimeMs) {
     syncViewport(session);
     syncCursorVisibility(session);
@@ -361,6 +374,7 @@ export function createHostCommandDispatcher({post, now = () => performance.now()
     handleVideoChunkRequest,
     applyInputEvent,
     captureScreenshot,
+    exportNativeSave,
     dispatchPostTick,
   };
 }

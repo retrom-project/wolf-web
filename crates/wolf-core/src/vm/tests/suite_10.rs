@@ -226,3 +226,424 @@ fn pro_op1000_typed_screenshots_overflow_diag_virtual_mkdir_and_haptic_operands(
         ]
     );
 }
+
+#[test]
+fn issue_105_op125_mode2_mouse_pos_native_draw_scale_matrix() {
+    use crate::picture::PictureManager;
+
+    // Matrix verified directly against unmodified Windows GamePro.exe 3.73:
+    // (vw, vh, base_screen_scale, input_xy, expected_xy)
+    type MouseScaleCase = (u32, u32, u32, [i32; 2], [i32; 2]);
+    let cases: &[MouseScaleCase] = &[
+        (320, 240, 1, [240, 60], [120, 30]),
+        (320, 240, 1, [241, 61], [120, 30]),
+        (320, 240, 1, [-10, -20], [0, 0]),
+        (320, 240, 1, [999, 999], [320, 240]),
+        (480, 360, 1, [241, 61], [241, 61]),
+        (480, 360, 1, [999, 999], [480, 360]),
+        (640, 360, 1, [241, 61], [241, 61]),
+        (640, 360, 2, [241, 61], [120, 30]),
+        (640, 360, 2, [999, 999], [499, 360]),
+        (640, 480, 1, [241, 61], [241, 61]),
+        (640, 480, 2, [241, 61], [120, 30]),
+        (640, 480, 2, [999, 999], [499, 480]),
+        (800, 600, 1, [241, 61], [241, 61]),
+        (800, 600, 1, [999, 999], [800, 600]),
+        (1280, 720, 1, [240, 60], [240, 60]),
+        (1280, 720, 1, [640, 480], [640, 480]),
+    ];
+
+    for &(vw, vh, base_scale, [ix, iy], [ex, ey]) in cases {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("op125_scale".into());
+        lib.register_program(
+            prog.clone(),
+            "op125_scale",
+            vec![
+                // Pre-write Sys[71/72] directly so `script_mouse_override` is armed; op=125 mode 2
+                // must clear that stale override so op=124 0x3000 sel=20/21 matches op=123 & Sys[71/72].
+                cmd(121, vec![9_000_071, 77, 0, 0x04], 0, vec![]),
+                cmd(121, vec![9_000_072, 88, 0, 0x04], 0, vec![]),
+                cmd(125, vec![0x2000_0008, ix, iy], 0, vec![]),
+                cmd(180, vec![1], 0, vec![]),
+                cmd(123, vec![2_000_000, 0x301], 0, vec![]),
+                cmd(123, vec![2_000_001, 0x302], 0, vec![]),
+                cmd(124, vec![2_000_002, 0x3000, 20], 0, vec![]),
+                cmd(124, vec![2_000_003, 0x3000, 21], 0, vec![]),
+            ],
+        );
+        let mut world = WorldState::new();
+        let mut pictures = PictureManager::new(vw, vh).unwrap();
+        pictures.set_base_screen_scale(base_scale);
+        let mut vm = Vm::default();
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        for _ in 0..2 {
+            let mut subs = VmSubsystems {
+                pictures: Some(&mut pictures),
+                ..VmSubsystems::default()
+            };
+            vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+                .unwrap();
+        }
+        assert_eq!(
+            [world.globals.number(0), world.globals.number(1)],
+            [ex, ey],
+            "op=123 mouse pos mismatch for {vw}x{vh} sc={base_scale} input=({ix},{iy})"
+        );
+        assert_eq!(
+            [world.globals.number(2), world.globals.number(3)],
+            [ex, ey],
+            "op=124 mouse pos mismatch for {vw}x{vh} sc={base_scale} input=({ix},{iy})"
+        );
+        assert_eq!(
+            [world.systems.number(71), world.systems.number(72)],
+            [ex, ey],
+            "Sys[71/72] mismatch for {vw}x{vh} sc={base_scale} input=({ix},{iy})"
+        );
+    }
+}
+
+#[test]
+fn issue_123_op112_empty_string_and_full_string_regex_match_parity() {
+    // Verified directly against unmodified Windows GamePro.exe 3.73:
+    // (lhs, rhs, expected [op0..=op6])
+    let matrix: &[(&str, &str, [i32; 7])] = &[
+        ("hello", "", [0, 1, 0, 0, 1, 0, 0]),
+        ("", "", [1, 0, 0, 0, 1, 0, 1]),
+        ("hello", "hello", [1, 0, 1, 1, 0, 1, 1]),
+        ("hello", "he", [0, 1, 1, 1, 0, 0, 0]),
+        ("hello", "lo", [0, 1, 1, 0, 0, 1, 0]),
+        ("hello", "ell", [0, 1, 1, 0, 0, 0, 0]),
+        ("hello", "^h.*o$", [0, 1, 0, 0, 1, 0, 1]),
+        ("ab", "a|ab", [0, 1, 0, 0, 1, 0, 1]),
+    ];
+
+    assert_eq!(crate::world::wolf_find_substring("hello", ""), None);
+    assert_eq!(crate::world::wolf_find_substring("", ""), None);
+
+    for &(lhs, rhs, expected) in matrix {
+        for rhs_mode in [0u32, 1u32] {
+            let mut cmds = Vec::new();
+            for op in 0u32..7 {
+                let packed = ((op << 28) | (rhs_mode << 24) | 3_000_000) as i32;
+                let (args, strs) = if rhs_mode == 0 {
+                    (vec![1, packed], vec![rhs])
+                } else {
+                    (vec![1, packed, 3_000_001], vec![])
+                };
+                cmds.push(cmd(121, vec![2_000_000 + op as i32, 0, 0, 0x04], 0, vec![]));
+                cmds.push(cmd(112, args, 0, strs));
+                cmds.push(cmd(401, vec![1], 0, vec![]));
+                cmds.push(cmd(121, vec![2_000_000 + op as i32, 1, 0, 0x04], 1, vec![]));
+                cmds.push(cmd(499, vec![], 0, vec![]));
+            }
+            let mut lib = ProgramLibrary::new();
+            let prog = ProgramId::Named("op112_matrix".into());
+            lib.register_program(prog.clone(), "op112_matrix", cmds);
+
+            let mut world = WorldState::new();
+            world.globals.set_string(0, lhs.to_owned()).unwrap();
+            world.globals.set_string(1, rhs.to_owned()).unwrap();
+            let mut vm = Vm::default();
+            vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+                .unwrap();
+            vm.tick(
+                &lib,
+                &mut world,
+                &InputState::default(),
+                &mut VmSubsystems::default(),
+            )
+            .unwrap();
+
+            let actual: [i32; 7] = std::array::from_fn(|i| world.globals.number(i as i32));
+            assert_eq!(
+                actual, expected,
+                "op=112 mismatch for lhs={lhs:?} rhs={rhs:?} rhs_mode={rhs_mode}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue124_sys20_preserved_in_choice_branches_and_cleared_at_tick_end() {
+    // Native `Game.exe` (`0x6ac8c0..0x6ad108`): when `op=102` closes on Confirm, Cancel,
+    // Left, Right, or `op=104` ForceStopChoice, `Sys[20]` (`9_000_020`) holds the resolved
+    // cursor throughout the resumed branch tick (until Wait/end-of-tick resets it to `-1` or
+    // a chained `op=102` replaces it).
+    let mut lib = ProgramLibrary::new();
+
+    // 1. Confirm on option index 2 -> ChoiceCase reads Sys[20] == 2 before Wait(1), then -1 after Wait(1).
+    let confirm_prog = ProgramId::Named("sys20_confirm".into());
+    lib.register_program(
+        confirm_prog.clone(),
+        "sys20_confirm",
+        vec![
+            cmd(102, vec![0x03], 0, vec!["A", "B", "C"]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(121, vec![2_000_001, 9_000_020, 0, 0], 1, vec![]),
+            cmd(401, vec![2], 0, vec![]),
+            cmd(121, vec![2_000_001, 9_000_020, 0, 0], 1, vec![]),
+            cmd(401, vec![3], 0, vec![]),
+            cmd(121, vec![2_000_001, 9_000_020, 0, 0], 1, vec![]),
+            cmd(122, vec![3_000_001, 0], 1, vec!["idx=\\sys[20]"]),
+            cmd(180, vec![1], 1, vec![]),
+            cmd(121, vec![2_000_002, 9_000_020, 0, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ],
+    );
+    // Parallel observer that records Sys[20] into V[3] once V[1] has been written on the resolve tick.
+    lib.register_common_event(&common_event(
+        1,
+        "obs_sys20",
+        3,
+        0,
+        0,
+        vec![
+            cmd(111, vec![0x01, 2_000_001, 2, 0x10 | 2], 0, vec![]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(121, vec![2_000_003, 9_000_020, 0, 0], 1, vec![]),
+            cmd(121, vec![2_000_004, 1, 0, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+            cmd(180, vec![1], 0, vec![]),
+        ],
+        None,
+    ));
+
+    let mut vm = Vm::new(VmConfig::default());
+    let mut world = WorldState::new();
+    world.globals.set_number(1, -99);
+    world.globals.set_number(2, -99);
+    world.globals.set_number(3, -99);
+    vm.spawn(FiberKind::Main, confirm_prog, VarContext::default(), &lib)
+        .unwrap();
+
+    let empty = InputState::default();
+    let mut down = InputState::default();
+    down.logical.directions[0] = 2;
+    let mut confirm = InputState::default();
+    confirm.logical.buttons = 1;
+
+    // Tick 1: open choice (cursor=0)
+    vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.systems.number(20), 0);
+    // Move cursor 0 -> 1 -> 2
+    vm.tick(&lib, &mut world, &down, &mut VmSubsystems::default())
+        .unwrap();
+    vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+        .unwrap();
+    vm.tick(&lib, &mut world, &down, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.systems.number(20), 2);
+    // Confirm option 2: ChoiceCase AND same-tick parallel observer see Sys[20] == 2; tick ends at -1!
+    vm.tick(&lib, &mut world, &confirm, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.globals.number(1), 2);
+    assert_eq!(world.globals.string(1), "idx=2");
+    assert_eq!(world.globals.number(3), 2);
+    assert_eq!(world.systems.number(20), -1);
+    // Next tick after Wait(1): Sys[20] is -1 inside ChoiceCase.
+    vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(world.globals.number(2), -1);
+
+    // 2. CancelBranch (Sys[20] == -2), SelectOption cancel (Sys[20] == idx), Left (98), Right (99).
+    let special_prog = ProgramId::Named("sys20_special".into());
+    lib.register_program(
+        special_prog.clone(),
+        "sys20_special",
+        vec![
+            // flags: count=2, cancel_nibble=5 (CancelBranch), hi_nibble=3 (Left+Right)
+            cmd(102, vec![0x352], 0, vec!["X", "Y"]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(121, vec![2_000_010, 9_000_020, 0, 0], 1, vec![]),
+            cmd(401, vec![2], 0, vec![]),
+            cmd(121, vec![2_000_010, 9_000_020, 0, 0], 1, vec![]),
+            cmd(421, vec![], 0, vec![]),
+            cmd(121, vec![2_000_010, 9_000_020, 0, 0], 1, vec![]),
+            cmd(402, vec![100], 0, vec![]),
+            cmd(121, vec![2_000_010, 9_000_020, 0, 0], 1, vec![]),
+            cmd(402, vec![101], 0, vec![]),
+            cmd(121, vec![2_000_010, 9_000_020, 0, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ],
+    );
+    let mut cancel_in = InputState::default();
+    cancel_in.logical.buttons = 2;
+    let mut left_in = InputState::default();
+    left_in.logical.directions[0] = 4;
+    let mut right_in = InputState::default();
+    right_in.logical.directions[0] = 6;
+    for (inp, expected) in [(&cancel_in, -2), (&left_in, 98), (&right_in, 99)] {
+        let mut vm2 = Vm::new(VmConfig::default());
+        let mut w2 = WorldState::new();
+        w2.globals.set_number(10, -99);
+        vm2.spawn(
+            FiberKind::Main,
+            special_prog.clone(),
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+        vm2.tick(&lib, &mut w2, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        vm2.tick(&lib, &mut w2, inp, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(w2.globals.number(10), expected);
+        assert_eq!(w2.systems.number(20), -1);
+    }
+
+    // Cancel with SelectOption(1) (`flags=0x22`, cancel_nibble=2 -> option index 1)
+    let cancel_opt_prog = ProgramId::Named("sys20_cancel_opt".into());
+    lib.register_program(
+        cancel_opt_prog.clone(),
+        "sys20_cancel_opt",
+        vec![
+            cmd(102, vec![0x22], 0, vec!["Opt0", "Opt1"]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(121, vec![2_000_011, 9_000_020, 0, 0], 1, vec![]),
+            cmd(401, vec![2], 0, vec![]),
+            cmd(121, vec![2_000_011, 9_000_020, 0, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ],
+    );
+    let mut vm_co = Vm::new(VmConfig::default());
+    let mut w_co = WorldState::new();
+    vm_co
+        .spawn(
+            FiberKind::Main,
+            cancel_opt_prog,
+            VarContext::default(),
+            &lib,
+        )
+        .unwrap();
+    vm_co
+        .tick(&lib, &mut w_co, &empty, &mut VmSubsystems::default())
+        .unwrap();
+    vm_co
+        .tick(&lib, &mut w_co, &cancel_in, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(w_co.globals.number(11), 1);
+    assert_eq!(w_co.systems.number(20), -1);
+}
+
+#[test]
+fn issue124_sys20_chained_choice_force_stop_and_programmatic_cancel() {
+    let mut lib = ProgramLibrary::new();
+    let empty = InputState::default();
+    let mut down = InputState::default();
+    down.logical.directions[0] = 2;
+
+    // 1. Chained `op=102` inside `ChoiceCase`: outer reads `2`, inner opens at `Sys[7]=1` -> tick ends with Sys[20] == 1.
+    let chain_prog = ProgramId::Named("sys20_chain".into());
+    lib.register_program(
+        chain_prog.clone(),
+        "sys20_chain",
+        vec![
+            cmd(102, vec![0x03], 0, vec!["A", "B", "C"]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(401, vec![2], 0, vec![]),
+            cmd(401, vec![3], 0, vec![]),
+            cmd(121, vec![2_000_020, 9_000_020, 0, 0], 1, vec![]),
+            cmd(121, vec![9_000_007, 1, 0, 0], 1, vec![]),
+            cmd(102, vec![0x02], 1, vec!["Sub0", "Sub1"]),
+            cmd(401, vec![1], 1, vec![]),
+            cmd(401, vec![2], 1, vec![]),
+            cmd(499, vec![], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ],
+    );
+    let mut vm_ch = Vm::new(VmConfig::default());
+    let mut w_ch = WorldState::new();
+    vm_ch
+        .spawn(FiberKind::Main, chain_prog, VarContext::default(), &lib)
+        .unwrap();
+    vm_ch
+        .tick(&lib, &mut w_ch, &empty, &mut VmSubsystems::default())
+        .unwrap();
+    assert!(vm_ch.select_choice(2));
+    vm_ch
+        .tick(&lib, &mut w_ch, &empty, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(w_ch.globals.number(20), 2);
+    assert_eq!(w_ch.systems.number(20), 1);
+
+    // 2. `op=104` ForceStopChoice preserves pre-stop cursor in `402 [102]` branch, then clears to -1.
+    let mut lib_fs = ProgramLibrary::new();
+    let fs_main = ProgramId::Named("sys20_force_stop".into());
+    lib_fs.register_program(
+        fs_main.clone(),
+        "sys20_force_stop",
+        vec![
+            cmd(102, vec![0x402], 0, vec!["F0", "F1"]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(401, vec![2], 0, vec![]),
+            cmd(402, vec![102], 0, vec![]),
+            cmd(121, vec![2_000_030, 9_000_020, 0, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ],
+    );
+    lib_fs.register_common_event(&common_event(
+        1,
+        "force_stopper",
+        (2 << 4) | 2,
+        2_000_031,
+        1,
+        vec![
+            cmd(104, vec![], 0, vec![]),
+            cmd(121, vec![2_000_031, 0, 0, 0], 0, vec![]),
+        ],
+        None,
+    ));
+    let mut vm_fs = Vm::new(VmConfig::default());
+    let mut w_fs = WorldState::new();
+    w_fs.globals.set_number(30, -99);
+    vm_fs
+        .spawn(FiberKind::Main, fs_main, VarContext::default(), &lib_fs)
+        .unwrap();
+    vm_fs
+        .tick(&lib_fs, &mut w_fs, &empty, &mut VmSubsystems::default())
+        .unwrap();
+    vm_fs
+        .tick(&lib_fs, &mut w_fs, &down, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(w_fs.systems.number(20), 1);
+    w_fs.globals.set_number(31, 1);
+    vm_fs
+        .tick(&lib_fs, &mut w_fs, &empty, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(w_fs.globals.number(30), 1);
+    assert_eq!(w_fs.systems.number(20), -1);
+    assert_eq!(w_fs.systems.number(13), 0);
+
+    // 3. Programmatic `cancel_choice` on CancelBranch delivers Sys[20] == -2, then -1.
+    let cancel_prog = ProgramId::Named("sys20_prog_cancel".into());
+    lib.register_program(
+        cancel_prog.clone(),
+        "sys20_prog_cancel",
+        vec![
+            cmd(102, vec![0x52], 0, vec!["X", "Y"]),
+            cmd(401, vec![1], 0, vec![]),
+            cmd(401, vec![2], 0, vec![]),
+            cmd(421, vec![], 0, vec![]),
+            cmd(121, vec![2_000_010, 9_000_020, 0, 0], 1, vec![]),
+            cmd(499, vec![], 0, vec![]),
+        ],
+    );
+    let mut vm_pc = Vm::new(VmConfig::default());
+    let mut w_pc = WorldState::new();
+    w_pc.globals.set_number(10, -99);
+    vm_pc
+        .spawn(FiberKind::Main, cancel_prog, VarContext::default(), &lib)
+        .unwrap();
+    vm_pc
+        .tick(&lib, &mut w_pc, &empty, &mut VmSubsystems::default())
+        .unwrap();
+    assert!(vm_pc.cancel_choice());
+    vm_pc
+        .tick(&lib, &mut w_pc, &empty, &mut VmSubsystems::default())
+        .unwrap();
+    assert_eq!(w_pc.globals.number(10), -2);
+    assert_eq!(w_pc.systems.number(20), -1);
+}

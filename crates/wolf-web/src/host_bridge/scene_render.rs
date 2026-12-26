@@ -26,64 +26,6 @@ pub(super) enum CaptureKey {
     Map(u64),
 }
 
-pub(super) fn collect_scene_capture_ids(scene: &RenderScene) -> Vec<u64> {
-    let mut ids = Vec::new();
-    let mut push = |tex: &TextureRef| {
-        if let TextureRef::ScreenCapture { capture_id } = tex
-            && !ids.contains(capture_id)
-        {
-            ids.push(*capture_id);
-        }
-    };
-    for quad in &scene.quads {
-        push(&quad.texture);
-    }
-    if let Some(transition) = &scene.transition {
-        push(&transition.captured);
-        if let TransitionKind::Mask { texture } = &transition.kind {
-            push(texture);
-        }
-    }
-    for op in &scene.screen_mask_ops {
-        match op {
-            ScreenMaskOp::AndImage { texture, .. } | ScreenMaskOp::OrImage { texture, .. } => {
-                push(texture);
-            }
-            ScreenMaskOp::Clear | ScreenMaskOp::Fill => {}
-        }
-    }
-    ids
-}
-
-pub(super) fn collect_scene_map_capture_ids(scene: &RenderScene) -> Vec<u64> {
-    let mut ids = Vec::new();
-    let mut push = |tex: &TextureRef| {
-        if let TextureRef::MapCapture { capture_id } = tex
-            && !ids.contains(capture_id)
-        {
-            ids.push(*capture_id);
-        }
-    };
-    for quad in &scene.quads {
-        push(&quad.texture);
-    }
-    if let Some(transition) = &scene.transition {
-        push(&transition.captured);
-        if let TransitionKind::Mask { texture } = &transition.kind {
-            push(texture);
-        }
-    }
-    for op in &scene.screen_mask_ops {
-        match op {
-            ScreenMaskOp::AndImage { texture, .. } | ScreenMaskOp::OrImage { texture, .. } => {
-                push(texture);
-            }
-            ScreenMaskOp::Clear | ScreenMaskOp::Fill => {}
-        }
-    }
-    ids
-}
-
 pub(super) fn collect_capture_replay_order(
     scene: &RenderScene,
     captured_scenes: &BTreeMap<u64, RenderScene>,
@@ -91,7 +33,7 @@ pub(super) fn collect_capture_replay_order(
     visited: &mut BTreeSet<CaptureKey>,
     order: &mut Vec<CaptureKey>,
 ) {
-    for capture_id in collect_scene_capture_ids(scene) {
+    for capture_id in scene.collect_screen_capture_ids() {
         let key = CaptureKey::Screen(capture_id);
         if !visited.insert(key) {
             continue;
@@ -107,7 +49,7 @@ pub(super) fn collect_capture_replay_order(
             order.push(key);
         }
     }
-    for capture_id in collect_scene_map_capture_ids(scene) {
+    for capture_id in scene.collect_map_capture_ids() {
         let key = CaptureKey::Map(capture_id);
         if !visited.insert(key) {
             continue;
@@ -654,6 +596,61 @@ impl WebHostBridge {
         self.renderer.render_scene(scene)
     }
 
+    fn populate_aux_scene_textures(
+        &mut self,
+        aux_scene: &RenderScene,
+        mode: ExecutionMode,
+    ) -> Result<(), WebHostError> {
+        self.renderer.pin_scene_textures(aux_scene);
+        upload_cached_videos_to(&mut self.renderer, aux_scene, &self.gpu_video_textures);
+        let anime_tick = self.inline_anime_tick();
+        let mut ctx = SceneTextureContext {
+            vfs: self.assets.vfs.as_ref(),
+            font_bank: &mut self.font_bank,
+            image_dim_cache: &mut self.assets.image_dim_cache,
+            mode,
+            diagnostics: &mut self.diagnostics,
+            text_cache_out: None,
+            glyph_fallback_needed: None,
+            anime_tick,
+            animated_text_steps: None,
+        };
+        populate_scene_textures(aux_scene, &mut self.renderer, &mut ctx)
+    }
+
+    fn capture_pending_scene_snapshots(
+        &mut self,
+        screen_capture_ids: &[u64],
+        map_capture_ids: &[u64],
+        need_gpu_offscreen: bool,
+        mode: ExecutionMode,
+    ) -> Result<(), WebHostError> {
+        if !screen_capture_ids.is_empty() {
+            if self.has_rendered_frame
+                && need_gpu_offscreen
+                && self.renderer.needs_offscreen_for_capture()
+            {
+                let prev = self.last_scene.clone();
+                self.populate_aux_scene_textures(&prev, mode)?;
+                self.renderer.materialize_offscreen_scene(&prev)?;
+            }
+            for &capture_id in screen_capture_ids {
+                self.renderer.capture_screen(capture_id)?;
+            }
+        }
+        for &capture_id in map_capture_ids {
+            if !self
+                .renderer
+                .has_texture(&TextureRef::MapCapture { capture_id })
+                && let Some(map_scene) = self.captured_map_scenes.get(&capture_id).cloned()
+            {
+                self.populate_aux_scene_textures(&map_scene, mode)?;
+                self.renderer.capture_map_scene(capture_id, &map_scene)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn render_scene_with_mode(
         &mut self,
         scene: RenderScene,
@@ -663,25 +660,34 @@ impl WebHostBridge {
 
         // 1. Record any newly referenced `<SCREENSHOT>` / `<MAP_SCREENSHOT>` scenes BEFORE
         //    either the async-recovery early return or texture eviction so `self.last_scene`'s
-        //    exact pre-capture state is preserved even when a menu/transition starts mid-recovery.
-        let screen_capture_ids = collect_scene_capture_ids(&scene);
+        //    exact pre-capture state is preserved even when a menu/transition starts mid-recovery
+        //    or when a capture picture begins at `opacity == 0` / `delay > 0`.
+        let screen_capture_ids = scene.collect_screen_capture_ids();
         let mut need_gpu_offscreen = false;
-        if self.has_rendered_frame && !screen_capture_ids.is_empty() {
-            for &capture_id in &screen_capture_ids {
-                if !self.captured_scenes.contains_key(&capture_id) {
+        for &capture_id in &screen_capture_ids {
+            if !self.captured_scenes.contains_key(&capture_id) {
+                let snap = if self.has_rendered_frame {
                     need_gpu_offscreen = true;
-                    self.captured_scenes
-                        .insert(capture_id, self.last_scene.clone());
-                    while self.captured_scenes.len() > MAX_RETAINED_CAPTURE_SCENES {
-                        let _ = self.captured_scenes.pop_first();
-                    }
+                    self.last_scene.clone()
+                } else {
+                    let mut blank = RenderScene::new(scene.viewport[0], scene.viewport[1]);
+                    blank.render_scale = scene.effective_render_scale();
+                    blank
+                };
+                self.captured_scenes.insert(capture_id, snap);
+                while self.captured_scenes.len() > MAX_RETAINED_CAPTURE_SCENES {
+                    let _ = self.captured_scenes.pop_first();
                 }
             }
         }
-        let map_capture_ids = collect_scene_map_capture_ids(&scene);
+        let map_capture_ids = scene.collect_map_capture_ids();
         for &capture_id in &map_capture_ids {
             if !self.captured_map_scenes.contains_key(&capture_id) {
-                let map_scene = self.last_scene.map_only_clone();
+                let map_scene = if self.has_rendered_frame {
+                    self.last_scene.map_only_clone()
+                } else {
+                    scene.map_only_clone_without_capture(capture_id)
+                };
                 self.captured_map_scenes.insert(capture_id, map_scene);
                 while self.captured_map_scenes.len() > MAX_RETAINED_CAPTURE_SCENES {
                     let _ = self.captured_map_scenes.pop_first();
@@ -705,24 +711,12 @@ impl WebHostBridge {
         if rehydrated {
             self.rehydrate_recovered_renderer(&scene, mode)?;
         } else {
-            if self.has_rendered_frame && !screen_capture_ids.is_empty() {
-                if need_gpu_offscreen && self.renderer.needs_offscreen_for_capture() {
-                    self.renderer
-                        .materialize_offscreen_scene(&self.last_scene)?;
-                }
-                for capture_id in screen_capture_ids {
-                    self.renderer.capture_screen(capture_id)?;
-                }
-            }
-            for capture_id in map_capture_ids {
-                if !self
-                    .renderer
-                    .has_texture(&TextureRef::MapCapture { capture_id })
-                    && let Some(map_scene) = self.captured_map_scenes.get(&capture_id).cloned()
-                {
-                    self.renderer.capture_map_scene(capture_id, &map_scene)?;
-                }
-            }
+            self.capture_pending_scene_snapshots(
+                &screen_capture_ids,
+                &map_capture_ids,
+                need_gpu_offscreen,
+                mode,
+            )?;
         }
 
         // 2. Pin active-frame textures, populate static/dynamic/text assets, and render.

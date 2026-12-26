@@ -8,8 +8,8 @@ use wolf_core::host::{ExecutionMode, InMemorySaveStore, InputState};
 use wolf_core::render_scene::RenderScene;
 
 use crate::boot::{
-    DirSaveStore, EnterGameplayDriver, InvariantReport, InvariantViolation, VfsAssetHost,
-    evaluate_gameplay_render_samples,
+    CliCaptureHistory, DirSaveStore, EnterGameplayDriver, InvariantReport, InvariantViolation,
+    VfsAssetHost, evaluate_gameplay_render_samples,
 };
 use crate::input_script::{InputScript, InputScriptSampler};
 use crate::mount::mount_game_with_dxa_keys;
@@ -373,6 +373,7 @@ fn prepare_stress_tick_input(
 fn finalize_stress_gameplay_samples(
     engine: &WolfEngine,
     host: &mut VfsAssetHost<'_>,
+    captures: &CliCaptureHistory,
     tracker: &mut StressTracker,
     gameplay_samples: &mut Vec<(u64, Option<u32>, RenderScene)>,
     final_scene: Option<&RenderScene>,
@@ -392,7 +393,7 @@ fn finalize_stress_gameplay_samples(
         ..InvariantReport::default()
     };
     let mut px_opt = None;
-    evaluate_gameplay_render_samples(gameplay_samples, host, &mut gp_inv, &mut px_opt);
+    evaluate_gameplay_render_samples(gameplay_samples, host, captures, &mut gp_inv, &mut px_opt);
     tracker
         .report
         .black_gameplay_frames
@@ -426,6 +427,23 @@ fn reset_stress_engine(
     }
 }
 
+fn boot_stress_engine(
+    host: &mut VfsAssetHost<'_>,
+    dir_saves: &mut Option<DirSaveStore>,
+    mem_saves: &mut InMemorySaveStore,
+    mode: ExecutionMode,
+) -> Result<WolfEngine, wolf_core::engine::EngineError> {
+    let cfg = EngineConfig {
+        execution_mode: mode,
+        ..EngineConfig::default()
+    };
+    if let Some(ds) = dir_saves.as_mut() {
+        WolfEngine::boot(host, ds, cfg)
+    } else {
+        WolfEngine::boot(host, mem_saves, cfg)
+    }
+}
+
 /// Runs headless adversarial stress probing against a single game directory or `.zip`.
 pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameReport, String> {
     let mounted = mount_game_with_dxa_keys(path, &options.dxa_keys)?;
@@ -441,31 +459,23 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
         None => None,
     };
     let mut mem_saves = InMemorySaveStore::new();
-    let cfg = EngineConfig {
-        execution_mode: options.mode,
-        ..EngineConfig::default()
-    };
-    let engine_res = if let Some(ref mut ds) = dir_saves {
-        WolfEngine::boot(&mut host, ds, cfg)
-    } else {
-        WolfEngine::boot(&mut host, &mut mem_saves, cfg)
-    };
-    let mut engine = match engine_res {
-        Ok(e) => e,
-        Err(err) => {
-            return Ok(StressGameReport {
-                label,
-                boot_ok: false,
-                ticks_requested: options.ticks,
-                ticks_completed: 0,
-                final_map_id: None,
-                final_player_tile: None,
-                exit_requested: false,
-                error: Some(err.to_string()),
-                stress: StressInvariantReport::default(),
-            });
-        }
-    };
+    let mut engine =
+        match boot_stress_engine(&mut host, &mut dir_saves, &mut mem_saves, options.mode) {
+            Ok(e) => e,
+            Err(err) => {
+                return Ok(StressGameReport {
+                    label,
+                    boot_ok: false,
+                    ticks_requested: options.ticks,
+                    ticks_completed: 0,
+                    final_map_id: None,
+                    final_player_tile: None,
+                    exit_requested: false,
+                    error: Some(err.to_string()),
+                    stress: StressInvariantReport::default(),
+                });
+            }
+        };
 
     host.bind_game_font_slots(&engine.game_config);
     let initial_map_id = engine.scene.as_ref().map(|s| s.map_id);
@@ -475,6 +485,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
     let mut sampler = InputScriptSampler::new(&options.input_script);
     let mut tracker = StressTracker::default();
     let mut gameplay_samples: Vec<(u64, Option<u32>, RenderScene)> = Vec::new();
+    let mut captures = CliCaptureHistory::default();
     let mut ticks_since_map_change = 0u64;
     let mut final_scene: Option<RenderScene> = None;
     let mut completed = 0u64;
@@ -537,18 +548,22 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
                 &out,
             );
         }
+        captures.record_tick(final_scene.as_ref(), &out.render_scene);
         final_scene = Some(out.render_scene);
 
         if out.exit_requested {
             exit_requested = true;
             break;
         }
-        if out.return_to_title_requested
-            && let Err(err) =
+        if out.return_to_title_requested {
+            captures.clear();
+            final_scene = None;
+            if let Err(err) =
                 reset_stress_engine(&mut engine, &mut host, &mut dir_saves, &mut mem_saves)
-        {
-            error = Some(err.to_string());
-            break;
+            {
+                error = Some(err.to_string());
+                break;
+            }
         }
     }
 
@@ -556,6 +571,7 @@ pub fn stress_game(path: &Path, options: &StressOptions) -> Result<StressGameRep
         finalize_stress_gameplay_samples(
             &engine,
             &mut host,
+            &captures,
             &mut tracker,
             &mut gameplay_samples,
             final_scene.as_ref(),

@@ -599,7 +599,8 @@ fn issue_105_op125_mode2_mouse_simulation_buttons_pos_wheel_and_disable_bypass()
             // Disable physical mouse via op=126 (`0x1000_0101` = disable mouse) to prove
             // simulated mouse input still bypasses `mouse_enabled == false`.
             cmd(126, vec![0x1000_0101], 0, vec![]),
-            // Tick 1: simulate Left click + pos (123, 456 -> clamped to 240) + wheel (-3).
+            // Tick 1: simulate Left click + pos (123, 456 -> divided by native_draw_scale=2
+            // at 320x240 -> (61, 228)) + wheel (-3).
             cmd(125, vec![0x2000_0009, 123, 456], 0, vec![]),
             cmd(125, vec![0x2000_0010, -3], 0, vec![]),
             cmd(180, vec![1], 0, vec![]),
@@ -647,14 +648,18 @@ fn issue_105_op125_mode2_mouse_simulation_buttons_pos_wheel_and_disable_bypass()
         );
     }
 
-    assert_eq!(world.globals.number(0), 123, "simulated mouse X");
+    assert_eq!(
+        world.globals.number(0),
+        61,
+        "simulated mouse X scaled by native_draw_scale=2 at 320x240"
+    );
     assert_eq!(
         world.globals.number(1),
-        240,
-        "simulated mouse Y clamped to viewport"
+        228,
+        "simulated mouse Y scaled by native_draw_scale=2 at 320x240"
     );
-    assert_eq!(world.systems.number(71), 123, "Sys[71] updated");
-    assert_eq!(world.systems.number(72), 240, "Sys[72] updated");
+    assert_eq!(world.systems.number(71), 61, "Sys[71] updated");
+    assert_eq!(world.systems.number(72), 228, "Sys[72] updated");
     assert_eq!(world.globals.number(2), -3, "simulated mouse wheel");
     assert_eq!(world.globals.number(3), 20, "simulated Left button down");
     assert_eq!(

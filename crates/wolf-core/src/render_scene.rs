@@ -17,8 +17,8 @@ pub use geometry::{
     TextureRef, UvRect,
 };
 pub use overlay::{
-    DynamicTextOverlay, DynamicTextRun, DynamicTextRunKind, SceneZoom, ScreenFlash, ScreenMaskOp,
-    TransitionKind, TransitionState,
+    CaptureRequest, DynamicTextOverlay, DynamicTextRun, DynamicTextRunKind, SceneZoom, ScreenFlash,
+    ScreenMaskOp, TransitionKind, TransitionState,
 };
 
 use serde::{Deserialize, Serialize};
@@ -234,6 +234,10 @@ pub struct RenderScene {
     pub quads: Vec<DrawQuad>,
     /// Optional active screen transition overlay.
     pub transition: Option<TransitionState>,
+    /// Newly created `<SCREENSHOT>`, `<MAP_SCREENSHOT>`, or transition capture requests issued
+    /// during this tick (even when the owning picture starts at `opacity == 0` or `delay > 0`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capture_requests: Vec<CaptureRequest>,
     /// Dynamic text overlay descriptors referenced by [`TextureRef::DynamicText`] quads.
     #[serde(default)]
     pub text_overlays: Vec<DynamicTextOverlay>,
@@ -316,6 +320,7 @@ impl RenderScene {
             screen_mask_ops: Vec::new(),
             quads: Vec::new(),
             transition: None,
+            capture_requests: Vec::new(),
             text_overlays: Vec::new(),
             picture_conversion_filters: BTreeMap::new(),
             picture_filters: BTreeMap::new(),
@@ -535,6 +540,82 @@ impl RenderScene {
         !self.quad_conversion_ops(quad).is_empty()
     }
 
+    /// Collects all unique full-framebuffer `ScreenCapture` IDs required by this scene (from
+    /// creation-tick `capture_requests`, visible quads, active transitions, and screen mask ops).
+    pub fn collect_screen_capture_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        let mut push_id = |capture_id: u64| {
+            if !ids.contains(&capture_id) {
+                ids.push(capture_id);
+            }
+        };
+        for req in &self.capture_requests {
+            if !req.map_only {
+                push_id(req.capture_id);
+            }
+        }
+        let mut push_tex = |tex: &TextureRef| {
+            if let TextureRef::ScreenCapture { capture_id } = tex {
+                push_id(*capture_id);
+            }
+        };
+        for quad in &self.quads {
+            push_tex(&quad.texture);
+        }
+        if let Some(transition) = &self.transition {
+            push_tex(&transition.captured);
+            if let TransitionKind::Mask { texture } = &transition.kind {
+                push_tex(texture);
+            }
+        }
+        for op in &self.screen_mask_ops {
+            if let ScreenMaskOp::AndImage { texture, .. } | ScreenMaskOp::OrImage { texture, .. } =
+                op
+            {
+                push_tex(texture);
+            }
+        }
+        ids
+    }
+
+    /// Collects all unique pre-UI `MapCapture` IDs required by this scene (from creation-tick
+    /// `capture_requests`, visible quads, active transitions, and screen mask ops).
+    pub fn collect_map_capture_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        let mut push_id = |capture_id: u64| {
+            if !ids.contains(&capture_id) {
+                ids.push(capture_id);
+            }
+        };
+        for req in &self.capture_requests {
+            if req.map_only {
+                push_id(req.capture_id);
+            }
+        }
+        let mut push_tex = |tex: &TextureRef| {
+            if let TextureRef::MapCapture { capture_id } = tex {
+                push_id(*capture_id);
+            }
+        };
+        for quad in &self.quads {
+            push_tex(&quad.texture);
+        }
+        if let Some(transition) = &self.transition {
+            push_tex(&transition.captured);
+            if let TransitionKind::Mask { texture } = &transition.kind {
+                push_tex(texture);
+            }
+        }
+        for op in &self.screen_mask_ops {
+            if let ScreenMaskOp::AndImage { texture, .. } | ScreenMaskOp::OrImage { texture, .. } =
+                op
+            {
+                push_tex(texture);
+            }
+        }
+        ids
+    }
+
     /// Builds a map-only scene snapshot matching WOLF 3.72 `<MAP_SCREENSHOT>` (`sub_A25A20` L731):
     /// retains only map/event/background/fog quads affected by `screen_tone` (excluding standard
     /// pictures `0..`, UI pictures `>= 100_000`, built-in message/choice boxes, screen flash,
@@ -542,11 +623,23 @@ impl RenderScene {
     pub fn map_only_clone(&self) -> Self {
         let mut copy = self.clone();
         copy.quads.retain(|q| q.layer.affected_by_screen_tone());
+        copy.capture_requests.clear();
         copy.screen_flash = None;
         copy.transition = None;
         copy.screen_hsb_filter = [0.0, 0.0, 0.0];
         copy.screen_hsb_hue_lock = false;
         copy.screen_blur_radius = 0;
+        copy
+    }
+
+    /// Like [`Self::map_only_clone`], also excluding any quad referencing
+    /// `TextureRef::MapCapture { capture_id }` so a Tick-1 negative-ID `<MAP_SCREENSHOT>` picture
+    /// never self-references when snapshotting the initial map scene.
+    pub fn map_only_clone_without_capture(&self, capture_id: u64) -> Self {
+        let mut copy = self.map_only_clone();
+        copy.quads.retain(
+            |q| !matches!(q.texture, TextureRef::MapCapture { capture_id: id } if id == capture_id),
+        );
         copy
     }
 }

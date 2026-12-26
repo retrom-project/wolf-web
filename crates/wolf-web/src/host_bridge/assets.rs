@@ -12,10 +12,7 @@ use wolf_render::software::{SoftwareSurface, SoftwareTexture};
 use wolf_vfs::{RandomAccessSource, WolfVfs, decrypt_wolfx, is_wolfx};
 
 use super::audio::audio_extension_hint;
-use super::scene_render::{
-    CaptureKey, collect_capture_replay_order, collect_scene_capture_ids,
-    collect_scene_map_capture_ids,
-};
+use super::scene_render::{CaptureKey, collect_capture_replay_order};
 use crate::error::WebHostError;
 use crate::renderer::{SoftwareTarget, sample_surface_pixel_rgb};
 
@@ -313,12 +310,12 @@ impl TickAssetHost<'_> {
             }
         }
         self.populate_static_textures(&mut sw, self.last_scene);
-        for id in collect_scene_capture_ids(self.last_scene) {
+        for id in self.last_scene.collect_screen_capture_ids() {
             if !sw.has_texture(&TextureRef::ScreenCapture { capture_id: id }) {
                 let _ = sw.capture_screen(id);
             }
         }
-        for id in collect_scene_map_capture_ids(self.last_scene) {
+        for id in self.last_scene.collect_map_capture_ids() {
             if !sw.has_texture(&TextureRef::MapCapture { capture_id: id }) {
                 let _ = sw.upload_rgba_texture(
                     TextureRef::MapCapture { capture_id: id },

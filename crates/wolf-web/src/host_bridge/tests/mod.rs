@@ -398,4 +398,5 @@ fn make_mono_8bit_wav_bytes(sample_rate: u32, frames: usize) -> Vec<u8> {
 mod suite_01;
 mod suite_02;
 mod suite_03;
+mod suite_04;
 mod text_hook_tests;

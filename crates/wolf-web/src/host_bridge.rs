@@ -6,6 +6,7 @@ mod audio;
 mod fonts;
 mod input;
 mod lifecycle;
+mod native_sav;
 mod scene_render;
 mod telemetry;
 mod text_raster;
@@ -17,13 +18,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use wolf_core::engine::{EngineError, WolfEngine};
+use wolf_core::engine::WolfEngine;
 use wolf_core::host::{
     AssetHost, Diagnostic, DiagnosticSeverity, HapticCommand, HostError, InputState, PointerState,
     VideoCommand, push_diagnostic_dedup_deque,
-};
-use wolf_core::native_sav::{
-    NativeSavExportOptions, NativeSavExportResult, export_snapshot_to_native_sav_with_metadata,
 };
 use wolf_core::render_scene::{RenderScene, TextureRef};
 use wolf_core::text_hook::TextHook;
@@ -32,6 +30,7 @@ use wolf_render::software::SoftwareTexture;
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
 pub use assets::VfsAssetStore;
+pub use native_sav::{NativeSavHostExport, NativeSavHostExportRequest};
 pub use telemetry::{
     BakedFilterCacheTelemetry, CompatTelemetry, GameMetadataTelemetry, RuntimeTelemetrySnapshot,
     SanitizedDiagnosticEntry, TextureAtlasTelemetry, TextureCacheTelemetry,
@@ -41,7 +40,7 @@ pub use video::{MAX_VIDEO_CHUNK_BYTES, OGV_STREAMING_THRESHOLD_BYTES};
 use crate::error::WebHostError;
 use crate::renderer::{RenderBackendKind, WebRenderer};
 use crate::sab_source::SharedBlockCache;
-use crate::save_store::{SaveExport, SaveStatus, WebSaveStore, base64_encode};
+use crate::save_store::{SaveExport, SaveStatus, WebSaveStore};
 use audio::{BoundedByteLru, PendingMidiPlayback};
 
 /// Retrom browser host ABI string exported by `platform/web/wolf.mjs` and `wolf-web`.
@@ -125,19 +124,6 @@ pub struct TextInputRequest {
 pub struct TextInputAnswer {
     pub id: u32,
     pub text: Option<String>,
-}
-
-/// Host payload for exporting the live booted engine state as a PC native WOLF `.sav` binary,
-/// carrying `midEventLossyWarning` so frontends can advise using the in-game save menu (`op=220`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeSavHostExport {
-    /// Canonical RFC 4648 base64-encoded encrypted PC native `.sav` binary.
-    pub data: String,
-    /// Unencoded byte length of the encrypted `.sav` binary.
-    pub byte_length: usize,
-    /// `true` when exported mid-event with an active VM call stack or blocking event wait.
-    pub mid_event_lossy_warning: bool,
 }
 
 /// Combined Retrom browser/headless host bridge driving [`WolfEngine`] over
@@ -719,44 +705,6 @@ impl WebHostBridge {
     /// Export an uncompressed `GAME_SAVE` snapshot (`wolf-save-files` v1).
     pub fn export_save(&mut self) -> Result<SaveExport, WebHostError> {
         self.save_store.export()
-    }
-
-    /// Return `true` when the booted engine currently has an active mid-event VM call stack or
-    /// blocking event wait that PC native `.sav` export cannot serialize losslessly.
-    pub fn has_active_mid_event_stack(&self) -> bool {
-        self.engine
-            .as_ref()
-            .is_some_and(|engine| engine.create_snapshot().has_active_mid_event_stack())
-    }
-
-    /// Export the live booted engine snapshot as an encrypted PC native WOLF `.sav` binary with
-    /// fidelity metadata (`mid_event_lossy_warning`).
-    pub fn export_native_sav(
-        &self,
-        opts: &NativeSavExportOptions,
-    ) -> Result<NativeSavExportResult, WebHostError> {
-        let Some(engine) = self.engine.as_ref() else {
-            return Err(WebHostError::InvalidConfig(
-                "wolf engine is not booted".into(),
-            ));
-        };
-        let snapshot = engine.create_snapshot();
-        export_snapshot_to_native_sav_with_metadata(&snapshot, opts)
-            .map_err(|err| WebHostError::Engine(EngineError::Save(err)))
-    }
-
-    /// Export the live booted engine snapshot as a JSON-friendly base64 PC native `.sav` payload
-    /// carrying `midEventLossyWarning` metadata for frontend UI banners.
-    pub fn export_native_sav_payload(
-        &self,
-        opts: &NativeSavExportOptions,
-    ) -> Result<NativeSavHostExport, WebHostError> {
-        let exported = self.export_native_sav(opts)?;
-        Ok(NativeSavHostExport {
-            byte_length: exported.bytes.len(),
-            data: base64_encode(&exported.bytes),
-            mid_event_lossy_warning: exported.mid_event_lossy_warning,
-        })
     }
 
     /// Acknowledge a persisted `GAME_SAVE` revision.

@@ -896,9 +896,11 @@ fn rule3_hard_invariants_catch_black_map_no_file_missing_icon_and_text_overlap()
         ..InvariantReport::default()
     };
     let mut px_opt = None;
+    let captures = CliCaptureHistory::default();
     evaluate_gameplay_render_samples(
         &[(100, Some(1), black_scene)],
         &mut host,
+        &captures,
         &mut rep,
         &mut px_opt,
     );
@@ -932,6 +934,7 @@ fn rule3_hard_invariants_catch_black_map_no_file_missing_icon_and_text_overlap()
     evaluate_gameplay_render_samples(
         &[(100, Some(1), lit_scene)],
         &mut host,
+        &captures,
         &mut rep_ok,
         &mut px_ok,
     );

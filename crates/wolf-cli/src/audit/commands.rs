@@ -152,6 +152,7 @@ fn audit_command_sequence_state(
     cmds: &[RawCommand],
     ci: usize,
     transition_frozen_active: &mut bool,
+    open_non_loop_blocks: &mut Vec<(u32, u8)>,
 ) {
     let cmd = &cmds[ci];
     if cmd.opcode == 101 && cmds.get(ci + 1).is_some_and(|next| next.opcode == 102) {
@@ -162,7 +163,31 @@ fn audit_command_sequence_state(
                 format!("{loc_prefix}[{ci}..={}] 101->102", ci + 1)
             });
     }
+    if open_non_loop_blocks.iter().any(|&(op, _)| op == 102)
+        && !matches!(cmd.opcode, 401 | 402 | 420 | 421 | 499)
+        && (cmd.args.contains(&9_000_020)
+            || cmd
+                .strings
+                .iter()
+                .any(|s| s.as_str().contains("\\sys[20]") || s.as_str().contains("\\SYS[20]")))
+    {
+        report
+            .param_domain_audit
+            .choice_sys20_in_branch
+            .record(game_label, || {
+                format!("{loc_prefix}[{ci}] op={} args={:?}", cmd.opcode, cmd.args)
+            });
+    }
     match cmd.opcode {
+        102 | 111 | 112 => open_non_loop_blocks.push((cmd.opcode, cmd.indent)),
+        499 => {
+            if let Some(pos) = open_non_loop_blocks
+                .iter()
+                .rposition(|&(_, ind)| ind == cmd.indent)
+            {
+                open_non_loop_blocks.truncate(pos);
+            }
+        }
         161 => *transition_frozen_active = true,
         162 => *transition_frozen_active = false,
         220 if *transition_frozen_active && cmd.args.first().copied().unwrap_or(0) == 0 => {
@@ -198,6 +223,9 @@ pub(super) fn audit_command_list(
     let mut map_relative_pics: BTreeSet<i32> = BTreeSet::new();
     // Track `op=161` screen transition freeze active across `op=220` Save (`#78`).
     let mut transition_frozen_active = false;
+    // Track open non-loop control blocks (`102`/`111`/`112`) by indent to surface `Sys[20]`
+    // reads inside `op=102` choice branch bodies (`#124`).
+    let mut open_non_loop_blocks: Vec<(u32, u8)> = Vec::new();
     for (ci, cmd) in cmds.iter().enumerate() {
         audit_command_sequence_state(
             report,
@@ -206,6 +234,7 @@ pub(super) fn audit_command_list(
             cmds,
             ci,
             &mut transition_frozen_active,
+            &mut open_non_loop_blocks,
         );
         if cmd.opcode == 102 {
             let flags = cmd.args.first().copied().unwrap_or(0) as u32;

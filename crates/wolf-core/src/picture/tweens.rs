@@ -74,14 +74,23 @@ impl FrameAnimation {
         }
     }
 
-    /// Returns `true` when the active 1-based pattern cell falls within `1..=columns*rows`.
-    /// Out-of-range cells (e.g. pattern `0` or `> total`) render invisible in native WOLF.
+    /// Returns `true` when the active 1-based pattern cell renders visibly in native WOLF
+    /// (`GamePro.exe 3.73`): `0` renders transparent/hidden, `1..=total` renders that cell,
+    /// negative values (`< 0`) render the last cell (`total`), and values `> total` render
+    /// transparent without popping an error dialog.
     pub fn is_cell_visible(&self) -> bool {
-        (1..=self.total_cells()).contains(&self.active_cell_one_based())
+        let cell = self.active_cell_one_based();
+        cell < 0 || (1..=self.total_cells()).contains(&cell)
     }
 
     pub fn active_cell_zero_based(&self) -> u32 {
-        (self.active_cell_one_based() - 1).max(0) as u32
+        let active = self.active_cell_one_based();
+        let max_idx = (self.total_cells().max(1) as u32).saturating_sub(1);
+        if active < 0 {
+            max_idx
+        } else {
+            ((active - 1).max(0) as u32).min(max_idx)
+        }
     }
 
     pub fn uv_rect(&self) -> UvRect {

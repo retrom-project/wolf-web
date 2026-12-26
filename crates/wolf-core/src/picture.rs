@@ -18,7 +18,8 @@ mod transitions;
 mod tweens;
 mod video;
 
-pub use entry::{CaptureRequest, PictureSource, ShapeKind};
+pub use crate::render_scene::CaptureRequest;
+pub use entry::{PictureSource, ShapeKind};
 pub(crate) use native_io::{
     NativeDynamicRgbaPicRestore, NativeGeneratedPicRestore, NativeImagePicRestore, NativePicCommon,
     NativePicEffectsRestore, NativeTextPicRestore, NativeVideoPicRestore,
@@ -358,11 +359,20 @@ impl PictureManager {
     }
 
     pub(super) fn allocate_capture(&mut self) -> u64 {
+        self.allocate_capture_kind(false)
+    }
+
+    pub(super) fn allocate_map_capture(&mut self) -> u64 {
+        self.allocate_capture_kind(true)
+    }
+
+    fn allocate_capture_kind(&mut self, map_only: bool) -> u64 {
         let id = self.next_capture_id;
         self.next_capture_id = self.next_capture_id.saturating_add(1);
         self.pending_captures.push(CaptureRequest {
             capture_id: id,
             viewport: [self.width, self.height],
+            map_only,
         });
         id
     }

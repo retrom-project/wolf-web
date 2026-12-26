@@ -28,6 +28,8 @@ mod xy_array;
 pub use database::DatabaseBank;
 pub(crate) use database_mutate::is_db_oob_error as is_db_compat_degradable_error;
 pub(crate) use expansion::find_matching_closing_bracket;
+pub(crate) use regex::wolf_regex_matches;
+#[cfg(test)]
 pub(crate) use regex::wolf_regex_search;
 pub(crate) use text_utils::wolf_find_substring;
 pub(crate) use vars::resolve_actor_slot;

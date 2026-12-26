@@ -34,6 +34,10 @@ fn default_one_u32() -> u32 {
     1
 }
 
+const fn default_one_i32() -> i32 {
+    1
+}
+
 const fn default_video_hundred() -> i32 {
     100
 }
@@ -120,6 +124,16 @@ impl PictureSource {
         )
     }
 
+    /// Returns `true` when `pattern == 0` hides the picture in native WOLF (`GamePro.exe 3.73`).
+    /// File/image-backed sources hide on `pattern == 0` (even when undivided `1x1`), whereas
+    /// dynamic text and generated windows/shapes ignore `pattern == 0` and remain visible.
+    pub const fn hides_on_zero_pattern(&self) -> bool {
+        !matches!(
+            self,
+            Self::DynamicText { .. } | Self::Gradient(_) | Self::Shape { .. } | Self::NineSlice(_)
+        )
+    }
+
     /// Returns the logical pixel dimensions `[width, height]` of the picture (before frame division).
     pub const fn full_dimensions(&self) -> [u32; 2] {
         match self {
@@ -171,13 +185,6 @@ impl PictureSource {
     }
 }
 
-/// Pending framebuffer capture requested by `<SCREENSHOT>`, `161`, `162`, or `map_transition`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CaptureRequest {
-    pub capture_id: u64,
-    pub viewport: [u32; 2],
-}
-
 const fn default_true_bool() -> bool {
     true
 }
@@ -187,6 +194,9 @@ const fn default_true_bool() -> bool {
 pub(super) struct PictureEntry {
     pub source: PictureSource,
     pub frames: Option<FrameAnimation>,
+    /// Raw 1-based pattern value (`args[5]` from `op=150` Show/Move; default `1`).
+    #[serde(default = "default_one_i32")]
+    pub pattern: i32,
     pub text_reveal: Option<TextReveal>,
     pub path: String,
     pub anchor: u32,
@@ -258,6 +268,8 @@ pub(super) struct PictureEntry {
 struct PictureEntryDeser {
     source: PictureSource,
     frames: Option<FrameAnimation>,
+    #[serde(default = "default_one_i32")]
+    pattern: i32,
     text_reveal: Option<TextReveal>,
     path: String,
     anchor: u32,
@@ -334,6 +346,7 @@ impl From<PictureEntryDeser> for PictureEntry {
         Self {
             source: raw.source,
             frames: raw.frames,
+            pattern: raw.pattern,
             text_reveal: raw.text_reveal,
             path: raw.path,
             anchor: raw.anchor,

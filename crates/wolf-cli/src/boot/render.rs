@@ -10,6 +10,7 @@ use wolf_render::software::{
     SoftwareRenderer, SoftwareSurface, SoftwareTexture, SoftwareTextureStore,
 };
 
+use super::captures::{CliCaptureHistory, CliCaptureKey};
 use super::host::VfsAssetHost;
 use super::text_invariants::has_map_backdrop_quads;
 use super::tracker::{InvariantReport, InvariantViolation};
@@ -47,6 +48,7 @@ pub(super) fn dump_scene_png(
     dump_path: &Path,
     scene: &RenderScene,
     host: &mut VfsAssetHost<'_>,
+    captures: &CliCaptureHistory,
 ) -> (Option<String>, Option<usize>, Vec<String>) {
     let mut warnings = Vec::new();
     let mut dumped_frame = None;
@@ -58,7 +60,7 @@ pub(super) fn dump_scene_png(
         );
     }
 
-    match render_scene_to_surface(scene, host, &mut warnings) {
+    match render_scene_to_surface_with_captures(scene, host, captures, &mut warnings) {
         Ok(surface) => {
             let non_black = surface
                 .rgba
@@ -100,6 +102,7 @@ pub(super) fn dump_scene_png(
 pub(crate) fn evaluate_gameplay_render_samples(
     samples: &[(u64, Option<u32>, RenderScene)],
     host: &mut VfsAssetHost<'_>,
+    captures: &CliCaptureHistory,
     report: &mut InvariantReport,
     frame_non_black_pixels: &mut Option<usize>,
 ) {
@@ -109,16 +112,17 @@ pub(crate) fn evaluate_gameplay_render_samples(
 
     for (tick, map_id, scene) in samples.iter().rev() {
         let mut warnings = Vec::new();
-        let non_black = match render_scene_to_surface(scene, host, &mut warnings) {
-            Ok(surface) => surface
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
-                .count(),
-            Err(_) => 0,
-        };
+        let non_black =
+            match render_scene_to_surface_with_captures(scene, host, captures, &mut warnings) {
+                Ok(surface) => surface
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+                    .count(),
+                Err(_) => 0,
+            };
         if has_map_backdrop_quads(scene) {
             any_backdrop = true;
         }
@@ -183,56 +187,80 @@ fn insert_video_texture(
     );
 }
 
-pub(super) fn render_scene_to_surface(
-    scene: &RenderScene,
-    host: &mut VfsAssetHost<'_>,
-    warnings: &mut Vec<String>,
-) -> Result<SoftwareSurface, String> {
-    let mut store = SoftwareTextureStore::new();
-    let fallback_blank = SoftwareTexture::solid(1, 1, [0, 0, 0, 0]).map_err(|e| e.to_string())?;
-    let fallback_black = SoftwareTexture::solid(1, 1, [0, 0, 0, 255]).map_err(|e| e.to_string())?;
+struct ScenePopulateCtx<'a, 'vfs> {
+    store: &'a mut SoftwareTextureStore,
+    seen_paths: &'a mut BTreeSet<String>,
+    host: &'a mut VfsAssetHost<'vfs>,
+    fallback_blank: &'a SoftwareTexture,
+    fallback_black: &'a SoftwareTexture,
+    warnings: &'a mut Vec<String>,
+}
 
-    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+fn ensure_capture_fallback(
+    store: &mut SoftwareTextureStore,
+    key: TextureRef,
+    fallback_black: &SoftwareTexture,
+) {
+    if store.resolve(&key).is_err() {
+        store.insert(key, fallback_black.clone());
+    }
+}
+
+fn populate_scene_textures(scene: &RenderScene, ctx: &mut ScenePopulateCtx<'_, '_>) {
+    populate_quad_textures(scene, ctx);
+    populate_mask_and_transition_textures(scene, ctx);
+    populate_text_overlay_textures(scene, ctx);
+}
+
+fn populate_quad_textures(scene: &RenderScene, ctx: &mut ScenePopulateCtx<'_, '_>) {
     for quad in &scene.quads {
         match &quad.texture {
             TextureRef::ImagePath(path) => {
-                if seen_paths.insert(path.clone()) {
-                    match host.load_software_texture(path) {
-                        Ok(tex) => store.insert_image(path.clone(), tex),
+                if ctx.seen_paths.insert(path.clone()) {
+                    match ctx.host.load_software_texture(path) {
+                        Ok(tex) => ctx.store.insert_image(path.clone(), tex),
                         Err(err) => {
-                            warnings.push(format!("texture '{path}': {err}"));
-                            store.insert_image(path.clone(), fallback_blank.clone());
+                            ctx.warnings.push(format!("texture '{path}': {err}"));
+                            ctx.store
+                                .insert_image(path.clone(), ctx.fallback_blank.clone());
                         }
                     }
                 }
             }
             TextureRef::ScreenCapture { capture_id } => {
-                store.insert_capture(*capture_id, fallback_black.clone());
+                ensure_capture_fallback(
+                    ctx.store,
+                    TextureRef::ScreenCapture {
+                        capture_id: *capture_id,
+                    },
+                    ctx.fallback_black,
+                );
             }
             TextureRef::MapCapture { capture_id } => {
-                store.insert(
+                ensure_capture_fallback(
+                    ctx.store,
                     TextureRef::MapCapture {
                         capture_id: *capture_id,
                     },
-                    fallback_black.clone(),
+                    ctx.fallback_black,
                 );
             }
             TextureRef::DynamicRgba { image_id } => {
                 if let Some(img) = scene.dynamic_images.get(image_id)
                     && let Ok(tex) = SoftwareTexture::new(img.width, img.height, img.rgba.clone())
                 {
-                    store.insert(
+                    ctx.store.insert(
                         TextureRef::DynamicRgba {
                             image_id: *image_id,
                         },
                         tex,
                     );
                 } else {
-                    store.insert(
+                    ctx.store.insert(
                         TextureRef::DynamicRgba {
                             image_id: *image_id,
                         },
-                        fallback_blank.clone(),
+                        ctx.fallback_blank.clone(),
                     );
                 }
             }
@@ -240,10 +268,10 @@ pub(super) fn render_scene_to_surface(
                 picture_id,
                 frame_index,
             } => insert_video_texture(
-                &mut store,
-                host,
-                &fallback_black,
-                warnings,
+                ctx.store,
+                ctx.host,
+                ctx.fallback_black,
+                ctx.warnings,
                 "video picture",
                 *picture_id,
                 *frame_index,
@@ -251,7 +279,9 @@ pub(super) fn render_scene_to_surface(
             TextureRef::SolidWhite | TextureRef::Gradient(_) | TextureRef::DynamicText { .. } => {}
         }
     }
+}
 
+fn populate_mask_and_transition_textures(scene: &RenderScene, ctx: &mut ScenePopulateCtx<'_, '_>) {
     // Preload `op=290` ScreenMask image/capture textures (`#41`: missing mask textures must never
     // fail the entire CLI software frame dump).
     for op in &scene.screen_mask_ops {
@@ -262,26 +292,42 @@ pub(super) fn render_scene_to_surface(
             | wolf_core::render_scene::ScreenMaskOp::Fill => None,
         };
         match tex_ref {
-            Some(TextureRef::ImagePath(path)) if seen_paths.insert(path.clone()) => {
-                match host.load_software_texture(path) {
-                    Ok(tex) => store.insert_image(path.clone(), tex),
+            Some(TextureRef::ImagePath(path)) if ctx.seen_paths.insert(path.clone()) => {
+                match ctx.host.load_software_texture(path) {
+                    Ok(tex) => ctx.store.insert_image(path.clone(), tex),
                     Err(err) => {
-                        warnings.push(format!("screen mask '{path}': {err}"));
-                        store.insert_image(path.clone(), fallback_black.clone());
+                        ctx.warnings.push(format!("screen mask '{path}': {err}"));
+                        ctx.store
+                            .insert_image(path.clone(), ctx.fallback_black.clone());
                     }
                 }
             }
             Some(TextureRef::ScreenCapture { capture_id }) => {
-                store.insert_capture(*capture_id, fallback_black.clone());
+                ensure_capture_fallback(
+                    ctx.store,
+                    TextureRef::ScreenCapture {
+                        capture_id: *capture_id,
+                    },
+                    ctx.fallback_black,
+                );
+            }
+            Some(TextureRef::MapCapture { capture_id }) => {
+                ensure_capture_fallback(
+                    ctx.store,
+                    TextureRef::MapCapture {
+                        capture_id: *capture_id,
+                    },
+                    ctx.fallback_black,
+                );
             }
             Some(TextureRef::Video {
                 picture_id,
                 frame_index,
             }) => insert_video_texture(
-                &mut store,
-                host,
-                &fallback_black,
-                warnings,
+                ctx.store,
+                ctx.host,
+                ctx.fallback_black,
+                ctx.warnings,
                 "screen mask video picture",
                 *picture_id,
                 *frame_index,
@@ -291,35 +337,53 @@ pub(super) fn render_scene_to_surface(
     }
 
     if let Some(tr) = &scene.transition {
-        if let TextureRef::ScreenCapture { capture_id } = tr.captured {
-            store.insert_capture(capture_id, fallback_black.clone());
+        match tr.captured {
+            TextureRef::ScreenCapture { capture_id } => {
+                ensure_capture_fallback(
+                    ctx.store,
+                    TextureRef::ScreenCapture { capture_id },
+                    ctx.fallback_black,
+                );
+            }
+            TextureRef::MapCapture { capture_id } => {
+                ensure_capture_fallback(
+                    ctx.store,
+                    TextureRef::MapCapture { capture_id },
+                    ctx.fallback_black,
+                );
+            }
+            _ => {}
         }
         if let TransitionKind::Mask {
             texture: TextureRef::ImagePath(path),
         } = &tr.kind
-            && seen_paths.insert(path.clone())
+            && ctx.seen_paths.insert(path.clone())
         {
-            match host.load_software_texture(path) {
-                Ok(tex) => store.insert_image(path.clone(), tex),
+            match ctx.host.load_software_texture(path) {
+                Ok(tex) => ctx.store.insert_image(path.clone(), tex),
                 Err(err) => {
-                    warnings.push(format!("transition mask '{path}': {err}"));
-                    store.insert_image(path.clone(), fallback_black.clone());
+                    ctx.warnings
+                        .push(format!("transition mask '{path}': {err}"));
+                    ctx.store
+                        .insert_image(path.clone(), ctx.fallback_black.clone());
                 }
             }
         }
     }
+}
 
+fn populate_text_overlay_textures(scene: &RenderScene, ctx: &mut ScenePopulateCtx<'_, '_>) {
     let render_scale = scene.effective_render_scale();
     let font_weight = scene.font_weight;
     for overlay in &scene.text_overlays {
-        let tex = rasterize_overlay(overlay, host, render_scale, font_weight, warnings);
-        store.insert(
-            TextureRef::DynamicText {
-                picture_id: overlay.picture_id,
-                revision: overlay.revision,
-            },
-            tex,
-        );
+        let key = TextureRef::DynamicText {
+            picture_id: overlay.picture_id,
+            revision: overlay.revision,
+        };
+        if ctx.store.resolve(&key).is_err() {
+            let tex = rasterize_overlay(overlay, ctx.host, render_scale, font_weight, ctx.warnings);
+            ctx.store.insert(key, tex);
+        }
     }
 
     // Ensure any DynamicText quad lacking a matching overlay still resolves cleanly.
@@ -333,13 +397,72 @@ pub(super) fn render_scene_to_surface(
                 picture_id,
                 revision,
             };
-            if store.resolve(&key).is_err() {
-                store.insert(key, fallback_blank.clone());
+            if ctx.store.resolve(&key).is_err() {
+                ctx.store.insert(key, ctx.fallback_blank.clone());
             }
         }
     }
+}
 
-    SoftwareRenderer::new()
+#[cfg(test)]
+pub(super) fn render_scene_to_surface(
+    scene: &RenderScene,
+    host: &mut VfsAssetHost<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<SoftwareSurface, String> {
+    render_scene_to_surface_with_captures(scene, host, &CliCaptureHistory::default(), warnings)
+}
+
+pub(super) fn render_scene_to_surface_with_captures(
+    scene: &RenderScene,
+    host: &mut VfsAssetHost<'_>,
+    captures: &CliCaptureHistory,
+    warnings: &mut Vec<String>,
+) -> Result<SoftwareSurface, String> {
+    let mut store = SoftwareTextureStore::new();
+    let fallback_blank = SoftwareTexture::solid(1, 1, [0, 0, 0, 0]).map_err(|e| e.to_string())?;
+    let fallback_black = SoftwareTexture::solid(1, 1, [0, 0, 0, 255]).map_err(|e| e.to_string())?;
+    let mut seen_paths = BTreeSet::new();
+    let renderer = SoftwareRenderer::new();
+
+    // Replay transitive `<SCREENSHOT>`, `<MAP_SCREENSHOT>`, and transition captures in dependency
+    // order so target scene quads sample real captured pixels instead of black fallbacks.
+    for cap_key in captures.replay_order(scene) {
+        let Some(cap_scene) = captures.get(cap_key) else {
+            continue;
+        };
+        let mut ctx = ScenePopulateCtx {
+            store: &mut store,
+            seen_paths: &mut seen_paths,
+            host,
+            fallback_blank: &fallback_blank,
+            fallback_black: &fallback_black,
+            warnings,
+        };
+        populate_scene_textures(cap_scene, &mut ctx);
+        let tex = match renderer.render_scene(cap_scene, &store) {
+            Ok(surface) => surface.to_texture(),
+            Err(err) => {
+                warnings.push(format!("capture {cap_key:?} replay failed: {err}"));
+                fallback_black.clone()
+            }
+        };
+        match cap_key {
+            CliCaptureKey::Screen(capture_id) => store.insert_capture(capture_id, tex),
+            CliCaptureKey::Map(capture_id) => store.insert_map_capture(capture_id, tex),
+        }
+    }
+
+    let mut ctx = ScenePopulateCtx {
+        store: &mut store,
+        seen_paths: &mut seen_paths,
+        host,
+        fallback_blank: &fallback_blank,
+        fallback_black: &fallback_black,
+        warnings,
+    };
+    populate_scene_textures(scene, &mut ctx);
+    renderer
         .render_scene(scene, &store)
         .map_err(|e| e.to_string())
 }

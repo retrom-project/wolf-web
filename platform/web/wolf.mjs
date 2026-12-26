@@ -266,6 +266,23 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
   let activeOgvCount = 0;
   let lastSyncedVmTimeMs = -1;
   let ogvLedgerStats = null;
+  let peakOgvResidentBytes = 0;
+
+  const recordPeakOgvBytes = bytes => {
+    if (Number.isFinite(bytes) && bytes > peakOgvResidentBytes) {
+      peakOgvResidentBytes = Math.trunc(bytes);
+    }
+  };
+
+  const sumOpenEntryResidentBytes = () => {
+    let total = 0;
+    for (const entry of entries.values()) {
+      if (!entry.closed && Number.isFinite(entry.residentBytes) && entry.residentBytes > 0) {
+        total += Math.trunc(entry.residentBytes);
+      }
+    }
+    return total;
+  };
 
   const pumpOgvAudio = entry => {
     if (
@@ -342,6 +359,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
         activeStreams: Math.max(0, Math.trunc(Number(msg.ogvStats.activeStreams) || 0)),
         residentBytes: Math.max(0, Math.trunc(msg.ogvStats.residentBytes)),
       };
+      recordPeakOgvBytes(ogvLedgerStats.residentBytes);
     }
     if (msg.type === "closed") {
       return;
@@ -351,6 +369,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
       if (!entry || entry.closed || entry.kind !== "ogv") return;
       if (Number.isFinite(msg.residentBytes)) {
         entry.residentBytes = Math.max(0, Math.trunc(msg.residentBytes));
+        recordPeakOgvBytes(sumOpenEntryResidentBytes());
       }
       onFrame(entry.pictureId, msg.width >>> 0, msg.height >>> 0, msg.buffer);
     } else if (msg.type === "opened") {
@@ -358,6 +377,7 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
       if (!entry || entry.closed || entry.kind !== "ogv") return;
       if (Number.isFinite(msg.residentBytes)) {
         entry.residentBytes = Math.max(0, Math.trunc(msg.residentBytes));
+        recordPeakOgvBytes(sumOpenEntryResidentBytes());
       }
       entry.hasAudio = Boolean(msg.hasAudio);
       entry.audioSampleRate = msg.audioSampleRate >>> 0;
@@ -1132,13 +1152,20 @@ function createVideoController(canvas, audio, onFrame, onError, ogvOptions = {})
           fallbackResidentBytes += Math.trunc(entry.residentBytes);
         }
       }
+      const residentBytes = ogvLedgerStats ? ogvLedgerStats.residentBytes : fallbackResidentBytes;
+      recordPeakOgvBytes(residentBytes);
       if (ogvLedgerStats) {
         return {
           activeStreams: htmlStreams + Math.max(ogvStreams, ogvLedgerStats.activeStreams),
-          residentBytes: ogvLedgerStats.residentBytes,
+          residentBytes,
+          peakResidentBytes: peakOgvResidentBytes,
         };
       }
-      return {activeStreams: htmlStreams + ogvStreams, residentBytes: fallbackResidentBytes};
+      return {
+        activeStreams: htmlStreams + ogvStreams,
+        residentBytes,
+        peakResidentBytes: peakOgvResidentBytes,
+      };
     },
     closeAll() {
       closed = true;
@@ -1342,7 +1369,11 @@ export async function create(config) {
     const exportDiagnosticReport = async () => {
       if (stopped) throw new Error("WOLF_STOPPED");
       const workerSnap = await command("export-diagnostic-report");
-      const video = videoController?.getVideoStats?.() || {activeStreams: 0, residentBytes: 0};
+      const video = videoController?.getVideoStats?.() || {
+        activeStreams: 0,
+        residentBytes: 0,
+        peakResidentBytes: 0,
+      };
       const capabilities = probeBrowserCapabilities(canvas.ownerDocument?.defaultView || globalThis);
       return sanitizeDiagnosticReport({
         ...workerSnap,
@@ -1382,6 +1413,7 @@ export async function create(config) {
               asset: message.asset,
               loadedBytes: message.loadedBytes,
               totalBytes: message.totalBytes,
+              fromCache: Boolean(message.fromCache),
             });
           } catch {}
         } else if (message.type === "cursor") {
@@ -1601,6 +1633,7 @@ export async function create(config) {
           const video = videoController?.getVideoStats?.() || {
             activeStreams: 0,
             residentBytes: 0,
+            peakResidentBytes: 0,
           };
           diagnosticsHud?.update({...message.snapshot, video});
         } else if (message.type === "diagnostic") {

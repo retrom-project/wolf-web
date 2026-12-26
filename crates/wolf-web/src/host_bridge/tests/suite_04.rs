@@ -382,3 +382,82 @@ fn report_video_error_evicts_pre_error_opaque_black_frame_and_restores_transpare
         "screenshot must show restored background after video decode error eviction"
     );
 }
+
+#[test]
+fn host_bridge_set_text_encoding_parses_aliases_rejects_invalid_and_applies_to_boot() {
+    use wolf_data::TextEncoding;
+
+    let mut bridge = WebHostBridge::new("scope:text-encoding", 22_050).unwrap();
+    assert_eq!(bridge.text_encoding(), TextEncoding::Auto);
+
+    for (raw, expected) in [
+        ("", TextEncoding::Auto),
+        ("auto", TextEncoding::Auto),
+        ("UTF8", TextEncoding::Utf8),
+        ("utf-8", TextEncoding::Utf8),
+        ("cp932", TextEncoding::Cp932),
+        ("SJIS", TextEncoding::Cp932),
+        ("shift-jis", TextEncoding::Cp932),
+        ("shift_jis", TextEncoding::Cp932),
+        ("gbk", TextEncoding::Gbk),
+        ("Big5", TextEncoding::Big5),
+        ("cp1252", TextEncoding::Cp1252),
+        ("windows-1252", TextEncoding::Cp1252),
+    ] {
+        bridge.set_text_encoding(raw).expect(raw);
+        assert_eq!(bridge.text_encoding(), expected, "raw={raw}");
+    }
+    let err = bridge.set_text_encoding("latin9").unwrap_err();
+    assert!(matches!(err, WebHostError::InvalidConfig(_)), "err={err:?}");
+
+    // Patch synthetic Game.dat to non-UTF-8 (`0x00`) with ambiguous CJK bytes `0xBA 0xBA 0xD7 0xD6`
+    // (GBK "汉字" vs CP932 "ｺｺﾗﾖ") and verify set_text_encoding survives mount_sources() into boot.
+    let make_legacy_package = || {
+        let mut game_dat = suite_02::build_runtime_font_game_dat();
+        game_dat[9] = 0x00;
+        let pos = game_dat
+            .windows(4)
+            .position(|w| w == b"Runt")
+            .expect("locate title prefix");
+        game_dat[pos..pos + 4].copy_from_slice(&[0xBA, 0xBA, 0xD7, 0xD6]);
+        let mut pkg = suite_02::build_runtime_font_override_package();
+        for (path, src) in &mut pkg {
+            if path == "Data/BasicData/Game.dat" {
+                *src = Arc::new(MemorySource::new(game_dat.clone()));
+            }
+        }
+        pkg
+    };
+
+    let mut bridge_gbk = WebHostBridge::new("scope:enc-gbk", 22_050).unwrap();
+    bridge_gbk.set_text_encoding("gbk").unwrap();
+    bridge_gbk
+        .mount_sources(make_legacy_package(), &[])
+        .unwrap();
+    let boot_gbk = bridge_gbk.boot_engine(EngineConfig::default()).unwrap();
+    assert_eq!(boot_gbk.title, "汉字imeFontTest");
+    let snap_gbk = bridge_gbk.telemetry_snapshot();
+    assert_eq!(
+        snap_gbk
+            .game_metadata
+            .as_ref()
+            .map(|m| m.inferred_encoding.as_str()),
+        Some("gbk")
+    );
+
+    let mut bridge_cp932 = WebHostBridge::new("scope:enc-cp932", 22_050).unwrap();
+    bridge_cp932.set_text_encoding("cp932").unwrap();
+    bridge_cp932
+        .mount_sources(make_legacy_package(), &[])
+        .unwrap();
+    let boot_cp932 = bridge_cp932.boot_engine(EngineConfig::default()).unwrap();
+    assert_eq!(boot_cp932.title, "ｺｺﾗﾖimeFontTest");
+    let snap_cp932 = bridge_cp932.telemetry_snapshot();
+    assert_eq!(
+        snap_cp932
+            .game_metadata
+            .as_ref()
+            .map(|m| m.inferred_encoding.as_str()),
+        Some("cp932")
+    );
+}

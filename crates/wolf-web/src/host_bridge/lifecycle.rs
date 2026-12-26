@@ -218,7 +218,12 @@ impl WebHostBridge {
     /// Auto-discovers and registers game-bundled `.ttf`/`.otf`/`.ttc`/`.wolfx` fonts into
     /// `FontBank`, binds `Game.dat` primary/fallback family names to font slots `0..4` when
     /// matched, and initializes the logical viewport from `Game.dat`.
-    pub fn boot_engine(&mut self, config: EngineConfig) -> Result<BootSummary, WebHostError> {
+    pub fn boot_engine(&mut self, mut config: EngineConfig) -> Result<BootSummary, WebHostError> {
+        if config.text_encoding == wolf_data::TextEncoding::Auto
+            && self.text_encoding != wolf_data::TextEncoding::Auto
+        {
+            config.text_encoding = self.text_encoding;
+        }
         let loaded_font_faces = self.autoload_vfs_fonts();
         let mut engine = WolfEngine::boot(&mut self.assets, &mut self.save_store, config)?;
         if let Some((utc_secs, tz_offset_secs)) = self.wall_clock {

@@ -5,22 +5,225 @@
 
 import assert from "node:assert/strict";
 import {existsSync} from "node:fs";
-import {mkdir, mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
+import {lstat, mkdir, mkdtemp, open, readdir, readFile, rm, stat, writeFile} from "node:fs/promises";
 import http from "node:http";
 import {createRequire} from "node:module";
 import {tmpdir} from "node:os";
 import {dirname, join, resolve} from "node:path";
 import {execFile} from "node:child_process";
+import {pathToFileURL} from "node:url";
 import {promisify} from "node:util";
 import {deflateSync, gunzipSync} from "node:zlib";
+import {DIK_MAP} from "../platform/web/host/input-controller.mjs";
 
 const execFileAsync = promisify(execFile);
 
-function parseArgs(argv) {
+const TICK_MS = 1000 / 60;
+const DEFAULT_CLICK_HOLD_MS = Math.round(2 * TICK_MS);
+const DEFAULT_MOVE_HOLD_MS = Math.round(1 * TICK_MS);
+const ALLOWED_SCALING_MODES = new Set(["fit", "integer", "stretch"]);
+const ALLOWED_ENCODINGS = new Set(["auto", "utf8", "utf-8", "cp932", "gbk", "big5", "cp1252"]);
+
+const DIK_TO_DOM_CODE = new Map();
+for (const [domCode, dik] of Object.entries(DIK_MAP)) {
+  if (!DIK_TO_DOM_CODE.has(dik)) {
+    DIK_TO_DOM_CODE.set(dik, domCode);
+  }
+}
+
+const NAMED_KEY_ACTIONS = Object.freeze({
+  confirm: {code: "KeyZ", key: "z"},
+  cancel: {code: "KeyX", key: "x"},
+  sub: {code: "KeyC", key: "c"},
+  up: {code: "ArrowUp", key: "ArrowUp"},
+  down: {code: "ArrowDown", key: "ArrowDown"},
+  left: {code: "ArrowLeft", key: "ArrowLeft"},
+  right: {code: "ArrowRight", key: "ArrowRight"},
+  enter: {code: "Enter", key: "Enter"},
+  space: {code: "Space", key: " "},
+  escape: {code: "Escape", key: "Escape"},
+  esc: {code: "Escape", key: "Escape"},
+  insert: {code: "Insert", key: "Insert"},
+  ins: {code: "Insert", key: "Insert"},
+  num0: {code: "Numpad0", key: "0"},
+  numpad0: {code: "Numpad0", key: "0"},
+});
+
+function domCodeToKey(code) {
+  if (code.startsWith("Key") && code.length === 4) return code[3].toLowerCase();
+  if (code.startsWith("Digit") && code.length === 6) return code[5];
+  if (code === "Space") return " ";
+  return code;
+}
+
+function parseScriptTimeMs(raw, label, entry, {allowZero}) {
+  const tok = String(raw ?? "").trim();
+  if (!tok) {
+    throw new Error(`missing ${label} in --input-script entry '${entry}'`);
+  }
+  const msMatch = /^(\d+(?:\.\d+)?)ms$/i.exec(tok);
+  if (msMatch) {
+    const ms = Number(msMatch[1]);
+    if (!Number.isFinite(ms) || (allowZero ? ms < 0 : ms <= 0)) {
+      throw new Error(`invalid ${label} '${tok}' in --input-script entry '${entry}'`);
+    }
+    return Math.round(ms);
+  }
+  if (/^\d+$/.test(tok)) {
+    const ticks = Number.parseInt(tok, 10);
+    if (!Number.isSafeInteger(ticks) || (allowZero ? ticks < 0 : ticks <= 0)) {
+      throw new Error(`invalid ${label} '${tok}' in --input-script entry '${entry}'`);
+    }
+    return Math.round(ticks * TICK_MS);
+  }
+  throw new Error(`invalid ${label} '${tok}' in --input-script entry '${entry}'`);
+}
+
+function parseScriptCoord(raw, label, entry) {
+  const tok = String(raw ?? "").trim();
+  if (!tok) throw new Error(`missing ${label} in --input-script entry '${entry}'`);
+  const val = Number(tok);
+  if (!Number.isFinite(val)) {
+    throw new Error(`invalid ${label} '${tok}' in --input-script entry '${entry}'`);
+  }
+  return val;
+}
+
+function parseDikScanCode(raw, entry) {
+  const tok = String(raw ?? "").trim();
+  let code = Number.NaN;
+  if (/^0x[0-9a-f]+$/i.test(tok)) {
+    code = Number.parseInt(tok.slice(2), 16);
+  } else if (/^\d+$/.test(tok)) {
+    code = Number.parseInt(tok, 10);
+  }
+  if (!Number.isInteger(code) || code < 0 || code > 255) {
+    throw new Error(`invalid DIK code '${tok}' in --input-script entry '${entry}'`);
+  }
+  const domCode = DIK_TO_DOM_CODE.get(code);
+  if (!domCode) {
+    throw new Error(`unmapped DIK code ${tok} in --input-script entry '${entry}'`);
+  }
+  return {code: domCode, key: domCodeToKey(domCode), dik: code};
+}
+
+export function parseBrowserInputScript(spec) {
+  const trimmed = String(spec ?? "").trim();
+  if (!trimmed) {
+    return {events: [], scriptEndMs: 0};
+  }
+  const events = [];
+  let scriptEndMs = 0;
+  for (const rawEntry of trimmed.split(",")) {
+    const entry = rawEntry.trim();
+    if (!entry) {
+      throw new Error(`empty entry in --input-script '${spec}'`);
+    }
+    const parts = entry.split(":").map(p => p.trim());
+    if (parts.length < 3) {
+      throw new Error(
+        `invalid --input-script entry '${entry}' (expected <tick:action:hold>)`,
+      );
+    }
+    const startMs = parseScriptTimeMs(parts[0], "start time", entry, {allowZero: true});
+    const kind = parts[1].toLowerCase();
+    let ev;
+    if (kind === "key") {
+      if (parts.length !== 4) {
+        throw new Error(`invalid key entry '${entry}' (expected <tick:key:dik:hold>)`);
+      }
+      const mapped = parseDikScanCode(parts[2], entry);
+      const holdMs = parseScriptTimeMs(parts[3], "hold duration", entry, {allowZero: false});
+      ev = {kind: "key", startMs, holdMs, code: mapped.code, key: mapped.key, dik: mapped.dik};
+    } else if (kind === "click" || kind === "rclick") {
+      if (parts.length !== 4 && parts.length !== 5) {
+        throw new Error(
+          `invalid ${kind} entry '${entry}' (expected <tick:${kind}:x:y[:hold]>)`,
+        );
+      }
+      const x = parseScriptCoord(parts[2], "mouse x", entry);
+      const y = parseScriptCoord(parts[3], "mouse y", entry);
+      const holdMs =
+        parts.length === 5
+          ? parseScriptTimeMs(parts[4], "hold duration", entry, {allowZero: false})
+          : DEFAULT_CLICK_HOLD_MS;
+      ev = {
+        kind: "pointer",
+        startMs,
+        holdMs,
+        x,
+        y,
+        button: kind === "rclick" ? "right" : "left",
+      };
+    } else if (kind === "mouse") {
+      if (parts.length < 4 || parts.length > 6) {
+        throw new Error(
+          `invalid mouse entry '${entry}' (expected <tick:mouse:x:y[:button][:hold]>)`,
+        );
+      }
+      const x = parseScriptCoord(parts[2], "mouse x", entry);
+      const y = parseScriptCoord(parts[3], "mouse y", entry);
+      let button = "move";
+      let holdMs = DEFAULT_MOVE_HOLD_MS;
+      if (parts.length === 5) {
+        const p4 = parts[4].toLowerCase();
+        if (p4 === "left" || p4 === "right" || p4 === "middle" || p4 === "move") {
+          button = p4;
+          holdMs = button === "move" ? DEFAULT_MOVE_HOLD_MS : DEFAULT_CLICK_HOLD_MS;
+        } else {
+          holdMs = parseScriptTimeMs(parts[4], "hold duration", entry, {allowZero: false});
+        }
+      } else if (parts.length === 6) {
+        const p4 = parts[4].toLowerCase();
+        if (p4 !== "left" && p4 !== "right" && p4 !== "middle" && p4 !== "move") {
+          throw new Error(
+            `unsupported mouse button '${parts[4]}' in '${entry}' (expected left|right|middle|move)`,
+          );
+        }
+        button = p4;
+        holdMs = parseScriptTimeMs(parts[5], "hold duration", entry, {allowZero: false});
+      }
+      ev = {kind: "pointer", startMs, holdMs, x, y, button};
+    } else if (Object.prototype.hasOwnProperty.call(NAMED_KEY_ACTIONS, kind)) {
+      if (parts.length !== 3) {
+        throw new Error(
+          `invalid --input-script entry '${entry}' (expected <tick:${kind}:hold>)`,
+        );
+      }
+      const mapped = NAMED_KEY_ACTIONS[kind];
+      const holdMs = parseScriptTimeMs(parts[2], "hold duration", entry, {allowZero: false});
+      ev = {kind: "key", startMs, holdMs, code: mapped.code, key: mapped.key};
+    } else {
+      throw new Error(`unknown action '${kind}' in --input-script entry '${entry}'`);
+    }
+    scriptEndMs = Math.max(scriptEndMs, ev.startMs + ev.holdMs);
+    events.push(ev);
+  }
+  events.sort((a, b) => a.startMs - b.startMs);
+  return {events, scriptEndMs};
+}
+
+function requireArgValue(argv, idx, flag) {
+  if (idx + 1 >= argv.length) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return argv[idx + 1];
+}
+
+export function parseArgs(argv) {
   const opts = {
     candidate: null,
     screenshot: null,
     gameZip: null,
+    gamePath: null,
+    dumpDiagReport: null,
+    inputScript: null,
+    parsedInputScript: {events: [], scriptEndMs: 0},
+    scalingMode: null,
+    maxDpr: null,
+    encoding: null,
+    allowCompatWarnings: false,
+    httpWasm: false,
     midiSmoke: false,
     ogvSmoke: false,
     bundledFont: false,
@@ -28,25 +231,95 @@ function parseArgs(argv) {
     devWorkerGlue: null,
     renderer: "auto",
     ticksWaitMs: 900,
+    explicitWaitMs: false,
     chromiumPath: process.env.WOLF_CHROMIUM_PATH || null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--candidate") opts.candidate = argv[++i];
-    else if (arg === "--screenshot") opts.screenshot = argv[++i];
-    else if (arg === "--game-zip") opts.gameZip = argv[++i];
-    else if (arg === "--midi-smoke") opts.midiSmoke = true;
-    else if (arg === "--ogv-smoke") opts.ogvSmoke = true;
-    else if (arg === "--bundled-font") opts.bundledFont = true;
-    else if (arg === "--legacy-font-url") opts.legacyFontUrl = true;
-    else if (arg === "--dev-worker-glue") opts.devWorkerGlue = argv[++i];
-    else if (arg === "--renderer") opts.renderer = argv[++i];
-    else if (arg === "--wait-ms") opts.ticksWaitMs = Number(argv[++i]);
-    else if (arg === "--chromium") opts.chromiumPath = argv[++i];
-    else throw new Error(`Unknown argument: ${arg}`);
+    if (arg === "--candidate") {
+      opts.candidate = requireArgValue(argv, i, arg);
+      i += 1;
+    } else if (arg === "--screenshot") {
+      opts.screenshot = requireArgValue(argv, i, arg);
+      i += 1;
+    } else if (arg === "--game-zip" || arg === "--game-path") {
+      const val = requireArgValue(argv, i, arg);
+      opts.gamePath = val;
+      opts.gameZip = val;
+      i += 1;
+    } else if (arg === "--dump-diag-report") {
+      opts.dumpDiagReport = requireArgValue(argv, i, arg);
+      i += 1;
+    } else if (arg === "--input-script") {
+      const spec = requireArgValue(argv, i, arg);
+      opts.inputScript = spec;
+      opts.parsedInputScript = parseBrowserInputScript(spec);
+      i += 1;
+    } else if (arg === "--scaling-mode") {
+      const mode = requireArgValue(argv, i, arg);
+      if (!ALLOWED_SCALING_MODES.has(mode)) {
+        throw new Error(`Invalid --scaling-mode '${mode}' (expected fit|integer|stretch)`);
+      }
+      opts.scalingMode = mode;
+      i += 1;
+    } else if (arg === "--max-dpr") {
+      const raw = requireArgValue(argv, i, arg);
+      const val = Number(raw);
+      if (!Number.isFinite(val) || val <= 0) {
+        throw new Error(`Invalid --max-dpr '${raw}' (expected positive finite number)`);
+      }
+      opts.maxDpr = val;
+      i += 1;
+    } else if (arg === "--encoding") {
+      const raw = requireArgValue(argv, i, arg).trim().toLowerCase();
+      if (!ALLOWED_ENCODINGS.has(raw)) {
+        throw new Error(
+          `Invalid --encoding '${raw}' (expected auto|utf8|cp932|gbk|big5|cp1252)`,
+        );
+      }
+      opts.encoding = raw === "utf-8" ? "utf8" : raw;
+      i += 1;
+    } else if (arg === "--allow-compat-warnings") {
+      opts.allowCompatWarnings = true;
+    } else if (arg === "--http-wasm") {
+      opts.httpWasm = true;
+    } else if (arg === "--midi-smoke") {
+      opts.midiSmoke = true;
+    } else if (arg === "--ogv-smoke") {
+      opts.ogvSmoke = true;
+    } else if (arg === "--bundled-font") {
+      opts.bundledFont = true;
+    } else if (arg === "--legacy-font-url") {
+      opts.legacyFontUrl = true;
+    } else if (arg === "--dev-worker-glue") {
+      opts.devWorkerGlue = requireArgValue(argv, i, arg);
+      i += 1;
+    } else if (arg === "--renderer") {
+      opts.renderer = requireArgValue(argv, i, arg);
+      i += 1;
+    } else if (arg === "--wait-ms") {
+      const raw = requireArgValue(argv, i, arg);
+      const val = Number(raw);
+      if (!Number.isFinite(val) || val < 0) {
+        throw new Error(`Invalid --wait-ms '${raw}' (expected non-negative number)`);
+      }
+      opts.ticksWaitMs = val;
+      opts.explicitWaitMs = true;
+      i += 1;
+    } else if (arg === "--chromium") {
+      opts.chromiumPath = requireArgValue(argv, i, arg);
+      i += 1;
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
   }
   if (!opts.candidate) {
-    throw new Error("Usage: browser_smoke.mjs --candidate <candidate-dir> [--screenshot <png>] [--game-zip <zip>]");
+    throw new Error(
+      "Usage: browser_smoke.mjs --candidate <candidate-dir> [--screenshot <png>] [--game-path <dir-or-zip>] [--dump-diag-report <json>] [--input-script <spec>]",
+    );
+  }
+  if (opts.parsedInputScript.events.length > 0 && !opts.explicitWaitMs) {
+    opts.ticksWaitMs = Math.max(900, opts.parsedInputScript.scriptEndMs + 500);
   }
   return opts;
 }
@@ -226,15 +499,20 @@ function buildSyntheticAsciiTtf(family = "SmokeAsciiFont") {
   hhea.writeInt16BE(800, 4);
   hhea.writeInt16BE(-200, 6);
   hhea.writeUInt16BE(700, 10);
-  hhea.writeUInt16BE(3, 34);
+  hhea.writeUInt16BE(4, 34);
 
   const maxp = Buffer.alloc(32);
   maxp.writeUInt32BE(0x00010000, 0);
-  maxp.writeUInt16BE(3, 4);
+  maxp.writeUInt16BE(4, 4);
   maxp.writeUInt16BE(4, 6);
   maxp.writeUInt16BE(1, 8);
 
-  const hmtx = Buffer.concat([u16be(600), i16be(0), u16be(400), i16be(0), u16be(700), i16be(100)]);
+  const hmtx = Buffer.concat([
+    u16be(600), i16be(0),
+    u16be(400), i16be(0),
+    u16be(700), i16be(100),
+    u16be(650), i16be(80),
+  ]);
 
   const g2Raw = Buffer.concat([
     i16be(1), i16be(100), i16be(0), i16be(600), i16be(700),
@@ -244,11 +522,24 @@ function buildSyntheticAsciiTtf(family = "SmokeAsciiFont") {
     i16be(0), i16be(700), i16be(0), i16be(-700),
   ]);
   const g2 = Buffer.concat([g2Raw, Buffer.alloc((4 - (g2Raw.length % 4)) % 4)]);
-  const loca = Buffer.concat([u32be(0), u32be(0), u32be(0), u32be(g2.length)]);
+  const g3Raw = Buffer.concat([
+    i16be(1), i16be(80), i16be(0), i16be(560), i16be(640),
+    u16be(3), u16be(0),
+    Buffer.from([0x01, 0x01, 0x01, 0x01]),
+    i16be(80), i16be(0), i16be(480), i16be(0),
+    i16be(0), i16be(640), i16be(0), i16be(-640),
+  ]);
+  const g3 = Buffer.concat([g3Raw, Buffer.alloc((4 - (g3Raw.length % 4)) % 4)]);
+  const glyf = Buffer.concat([g2, g3]);
+  const loca = Buffer.concat([u32be(0), u32be(0), u32be(0), u32be(g2.length), u32be(glyf.length)]);
 
-  // Format 4 cmap: ' ' (0x20) -> gid 1; printable ASCII 0x21..=0x7E -> gid 2 via glyphIdArray.
+  // Format 4 cmap: ' ' (0x20) -> gid 1; '!'..'9' (0x21..=0x39) -> gid 2; ':'..'~' (0x3A..=0x7E) -> gid 3
+  // (distinct glyph outlines prevent placeholder/notdef font rejection).
   const glyphIds = Buffer.alloc((0x7e - 0x21 + 1) * 2);
-  for (let i = 0; i < 0x7e - 0x21 + 1; i += 1) glyphIds.writeUInt16BE(2, i * 2);
+  for (let i = 0; i < 0x7e - 0x21 + 1; i += 1) {
+    const cp = 0x21 + i;
+    glyphIds.writeUInt16BE(cp <= 0x39 ? 2 : 3, i * 2);
+  }
   const segCount = 3;
   const f4 = Buffer.concat([
     u16be(4), u16be(0), u16be(0), u16be(segCount * 2), u16be(4), u16be(1), u16be(segCount * 2 - 4),
@@ -271,7 +562,7 @@ function buildSyntheticAsciiTtf(family = "SmokeAsciiFont") {
   ]);
 
   const tables = [
-    ["cmap", cmap], ["glyf", g2], ["head", head], ["hhea", hhea],
+    ["cmap", cmap], ["glyf", glyf], ["head", head], ["hhea", hhea],
     ["hmtx", hmtx], ["loca", loca], ["maxp", maxp], ["name", name],
   ];
   const checksum = buf => {
@@ -542,58 +833,181 @@ function buildSyntheticWolfGame({withMidiBgm = false, withBundledFont = false, w
   return map;
 }
 
-async function extractZipToMap(zipPath) {
-  const dir = await mkdtemp(join(tmpdir(), "wolf-smoke-zip-"));
-  try {
-    await execFileAsync("python3", [
-      "-c",
-      `import sys, zipfile, pathlib
-z, out = sys.argv[1], pathlib.Path(sys.argv[2])
-with zipfile.ZipFile(z) as zf:
-    zf.extractall(out)`,
-      zipPath,
-      dir,
-    ]);
-    const out = new Map();
-    const walk = async (cur, prefix) => {
-      const {readdir, lstat} = await import("node:fs/promises");
-      for (const entry of await readdir(cur, {withFileTypes: true})) {
-        const full = join(cur, entry.name);
-        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-        const info = await lstat(full);
-        if (info.isDirectory()) {
-          await walk(full, rel);
-        } else if (info.isFile()) {
-          out.set(rel, await readFile(full));
-        }
+async function indexDirectoryForRangeIo(rootDir) {
+  const files = new Map();
+  let totalBytes = 0;
+  const walk = async (cur, prefix) => {
+    for (const entry of await readdir(cur, {withFileTypes: true})) {
+      const full = join(cur, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const info = await lstat(full);
+      if (info.isDirectory()) {
+        await walk(full, rel);
+      } else if (info.isFile()) {
+        files.set(rel, {absPath: full, sizeBytes: info.size});
+        totalBytes += info.size;
       }
+    }
+  };
+  await walk(rootDir, "");
+  return {files, totalBytes};
+}
+
+async function prepareGameSource(gamePath, synthOpts) {
+  if (!gamePath) {
+    const memFiles = buildSyntheticWolfGame(synthOpts);
+    let totalBytes = 0;
+    const manifest = [];
+    for (const [path, buf] of memFiles.entries()) {
+      manifest.push({path, sizeBytes: buf.length});
+      totalBytes += buf.length;
+    }
+    return {
+      mode: "memory",
+      files: memFiles,
+      manifest,
+      totalBytes,
+      cleanup: async () => {},
     };
-    await walk(dir, "");
-    return out;
+  }
+
+  const resolved = resolve(gamePath);
+  const st = await stat(resolved);
+  let rootDir = resolved;
+  let tempDir = null;
+  if (!st.isDirectory()) {
+    tempDir = await mkdtemp(join(tmpdir(), "wolf-smoke-zip-"));
+    try {
+      await execFileAsync("python3", [
+        "-c",
+        `import os, pathlib, sys, zipfile
+z, out = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
+out_prefix = str(out) + os.sep
+with zipfile.ZipFile(z) as zf:
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        if info.flag_bits & 0x800:
+            name = info.filename
+        else:
+            raw = info.filename.encode("cp437")
+            try:
+                name = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                try:
+                    name = raw.decode("cp932")
+                except UnicodeDecodeError:
+                    name = raw.decode("cp437", errors="replace")
+        norm = name.replace("\\\\", "/").lstrip("/")
+        parts = [p for p in norm.split("/") if p and p != "."]
+        if not parts or any(p == ".." for p in parts):
+            continue
+        dest = (out / pathlib.Path(*parts)).resolve()
+        if not str(dest).startswith(out_prefix):
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info, "r") as src, open(dest, "wb") as dst:
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                dst.write(chunk)`,
+        resolved,
+        tempDir,
+      ]);
+      rootDir = tempDir;
+    } catch (err) {
+      await rm(tempDir, {recursive: true, force: true});
+      throw err;
+    }
+  }
+
+  const {files, totalBytes} = await indexDirectoryForRangeIo(rootDir);
+  const manifest = [...files.entries()].map(([path, entry]) => ({
+    path,
+    sizeBytes: entry.sizeBytes,
+  }));
+  return {
+    mode: "disk",
+    files,
+    manifest,
+    totalBytes,
+    cleanup: async () => {
+      if (tempDir) {
+        await rm(tempDir, {recursive: true, force: true});
+      }
+    },
+  };
+}
+
+async function readDiskSlice(absPath, start, length) {
+  const fh = await open(absPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(length);
+    let off = 0;
+    while (off < length) {
+      const {bytesRead} = await fh.read(buf, off, length - off, start + off);
+      if (bytesRead <= 0) break;
+      off += bytesRead;
+    }
+    return off === length ? buf : buf.subarray(0, off);
   } finally {
-    await rm(dir, {recursive: true, force: true});
+    await fh.close();
   }
 }
 
-function expectedRenderScale(size) {
+function buildDiagSummary(diagReport) {
+  if (!diagReport || typeof diagReport !== "object") return null;
+  return {
+    fps: diagReport.performance?.fps ?? null,
+    p95FrameMs: diagReport.performance?.p95FrameMs ?? null,
+    backend: diagReport.renderer?.backend ?? null,
+    textureCacheUsedBytes: diagReport.renderer?.textureCache?.usedBytes ?? null,
+    textureCacheEvictions: diagReport.renderer?.textureCache?.evictionCount ?? null,
+    atlasActivePages: diagReport.renderer?.textureAtlas?.activePages ?? null,
+    audioUnderrunCount: diagReport.audio?.underrunCount ?? null,
+    videoResidentBytes: diagReport.video?.residentBytes ?? null,
+    videoPeakResidentBytes: diagReport.video?.peakResidentBytes ?? null,
+    compat: diagReport.compat
+      ? {
+          cosmetic: diagReport.compat.cosmetic ?? 0,
+          assetMissing: diagReport.compat.assetMissing ?? 0,
+          logicHazard: diagReport.compat.logicHazard ?? 0,
+        }
+      : null,
+  };
+}
+
+export function expectedRenderScale(size, diagReport = null) {
+  const reported = Number(diagReport?.runtime?.renderScale);
+  if (Number.isInteger(reported) && reported >= 1 && reported <= 4) {
+    return reported;
+  }
   return size.width <= 480 && size.height <= 360 ? 2 : 1;
 }
 
-function assertValidSaveThumbnail(result) {
+export function assertValidSaveThumbnail(result, opts = {}) {
   assert.equal(result.shotIsPng, true, "expected PNG magic header from session.screenshot()");
-  const scale = expectedRenderScale(result.size);
-  const expectedWidth = result.size.width * scale;
-  const expectedHeight = result.size.height * scale;
-  assert.equal(
-    result.shotWidth,
-    expectedWidth,
-    `expected screenshot width ${expectedWidth} (${result.size.width}x${scale}), got ${result.shotWidth}`,
-  );
-  assert.equal(
-    result.shotHeight,
-    expectedHeight,
-    `expected screenshot height ${expectedHeight} (${result.size.height}x${scale}), got ${result.shotHeight}`,
-  );
+  if (opts.scalingMode || opts.maxDpr != null) {
+    assert.ok(
+      result.shotWidth > 0 && result.shotHeight > 0,
+      `expected positive screenshot dimensions under custom viewport scaling/DPR, got ${result.shotWidth}x${result.shotHeight}`,
+    );
+  } else {
+    const scale = expectedRenderScale(result.size, result.diagReport);
+    const expectedWidth = result.size.width * scale;
+    const expectedHeight = result.size.height * scale;
+    assert.equal(
+      result.shotWidth,
+      expectedWidth,
+      `expected screenshot width ${expectedWidth} (${result.size.width}x${scale}), got ${result.shotWidth}`,
+    );
+    assert.equal(
+      result.shotHeight,
+      expectedHeight,
+      `expected screenshot height ${expectedHeight} (${result.size.height}x${scale}), got ${result.shotHeight}`,
+    );
+  }
   const totalPixels = Math.max(result.shotWidth * result.shotHeight, 1);
   const minVisiblePixels = Math.max(100, Math.floor(totalPixels * 0.01));
   assert.ok(
@@ -615,10 +1029,12 @@ async function main() {
   const repoPlatformWebDir = resolve(dirname(new URL(import.meta.url).pathname), "../platform/web");
   const devWorkerRequests = new Set();
   const devNotFoundPaths = [];
-  const gameFiles = opts.gameZip
-    ? await extractZipToMap(resolve(opts.gameZip))
-    : buildSyntheticWolfGame({withMidiBgm: opts.midiSmoke, withBundledFont: opts.bundledFont, withOgvVideo: opts.ogvSmoke});
-  const manifest = [...gameFiles.entries()].map(([path, buf]) => ({path, sizeBytes: buf.length}));
+  const gameSource = await prepareGameSource(opts.gamePath, {
+    withMidiBgm: opts.midiSmoke,
+    withBundledFont: opts.bundledFont,
+    withOgvVideo: opts.ogvSmoke,
+  });
+  const manifest = gameSource.manifest;
 
   let rangeRequests = 0;
   let rangeBytes = 0;
@@ -632,23 +1048,36 @@ async function main() {
 <body style="margin:0;background:#111;display:flex;align-items:center;justify-content:center;min-height:100vh;">
 <canvas id="screen" width="320" height="240" style="width:640px;height:480px;image-rendering:pixelated;"></canvas>
 <script type="module">
-window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker) => {
+window.__smokeRun = async (runOpts) => {
+  const {
+    rendererPref,
+    waitMs,
+    useLegacyFontUrl,
+    useDevWorker,
+    useHttpWasm,
+    scalingMode,
+    maxDpr,
+    textEncoding,
+    inputEvents,
+  } = runOpts;
   if (!window.crossOriginIsolated) throw new Error("NOT_CROSS_ORIGIN_ISOLATED");
   const loadBlob = async (url, type) => {
     const res = await fetch(url);
     if (!res.ok) throw new Error("ASSET_FETCH_FAILED:" + url);
     return URL.createObjectURL(new Blob([await res.arrayBuffer()], {type}));
   };
+  const coldStartT0 = performance.now();
   // Load startup browser assets as blob: URLs, matching retrom-runtime's loadCoreModule
   // (font.ttf and soundfont.sf2 are NOT downloaded eagerly at startup!).
-  const [blobWolfURL, blobWorkerURL, wasmURL, workletURL] = await Promise.all([
+  const [blobWolfURL, blobWorkerURL, blobWasmURL, workletURL] = await Promise.all([
     useDevWorker ? Promise.resolve(null) : loadBlob("/assets/wolf.mjs", "text/javascript"),
     useDevWorker ? Promise.resolve(null) : loadBlob("/assets/wolf-worker.mjs", "text/javascript"),
-    loadBlob("/assets/wolf_bg.wasm", "application/wasm"),
+    useHttpWasm ? Promise.resolve(null) : loadBlob("/assets/wolf_bg.wasm", "application/wasm"),
     loadBlob("/assets/audio-worklet.mjs", "text/javascript"),
   ]);
   const wolfURL = useDevWorker ? "/dev/wolf.mjs" : blobWolfURL;
   const workerURL = useDevWorker ? "/dev/wolf-worker.mjs" : blobWorkerURL;
+  const wasmURL = useHttpWasm ? new URL("/assets/wolf_bg.wasm", window.location.href).href : blobWasmURL;
   const wasmGlueOption = useDevWorker ? {wasmGlueURL: "/dev/pkg/wolf_web.js"} : {};
 
   const mod = await import(wolfURL);
@@ -659,6 +1088,7 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
 
   const files = await (await fetch("/game-manifest.json")).json();
   const readFile = async (path, offset, length) => {
+    if (length <= 0) return new Uint8Array(0);
     const res = await fetch("/game/" + encodeURIComponent(path), {
       headers: {Range: "bytes=" + offset + "-" + (offset + length - 1)},
     });
@@ -673,6 +1103,36 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
   let loadFontCalls = 0;
   let loadSoundfontCalls = 0;
   let loadOgvDecoderCalls = 0;
+  const loadProgress = {
+    totalBytes: 0,
+    events: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    byAsset: {},
+  };
+  const onLoadProgress = ev => {
+    if (!ev || typeof ev !== "object") return;
+    loadProgress.events += 1;
+    const key = String(ev.asset || ev.phase || "unknown");
+    const prev = loadProgress.byAsset[key];
+    const loaded = Math.max(0, Number(ev.loadedBytes) || 0);
+    const total = ev.totalBytes == null ? null : Math.max(0, Number(ev.totalBytes) || 0);
+    const fromCache = Boolean(ev.fromCache);
+    if (!prev) {
+      loadProgress.byAsset[key] = {
+        phase: String(ev.phase || ""),
+        loadedBytes: loaded,
+        totalBytes: total,
+        fromCache,
+        events: 1,
+      };
+    } else {
+      prev.loadedBytes = Math.max(prev.loadedBytes, loaded);
+      if (total !== null) prev.totalBytes = total;
+      prev.fromCache = prev.fromCache || fromCache;
+      prev.events += 1;
+    }
+  };
   const canvas = document.getElementById("screen");
   const fontOption = useLegacyFontUrl
     ? {fontURL: "/assets/font.ttf"}
@@ -705,6 +1165,10 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
       if (!res.ok) throw new Error("OGV_WASM_HTTP_" + res.status);
       return new Uint8Array(await res.arrayBuffer());
     },
+    ...(scalingMode ? {scalingMode} : {}),
+    ...(maxDpr != null ? {maxDevicePixelRatio: maxDpr} : {}),
+    ...(textEncoding ? {textEncoding} : {}),
+    onLoadProgress,
     identity: "chrome-smoke",
     executionMode: "compat",
     renderer: rendererPref,
@@ -712,11 +1176,109 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
     onFailure: err => { failure = String(err?.stack || err); },
   });
 
-  await new Promise(r => setTimeout(r, waitMs));
+  let coldStartToFirstFrameMs = null;
+  const runStartT = performance.now();
+  const scheduledTimers = [];
+  const dispatchPointer = (type, ev, buttonNum, buttonsMask) => {
+    const rect = canvas.getBoundingClientRect();
+    const sz = session.size() || {width: canvas.width || 320, height: canvas.height || 240};
+    const w = Math.max(1, sz.width || 320);
+    const h = Math.max(1, sz.height || 240);
+    const clientX = rect.left + (ev.x / w) * rect.width;
+    const clientY = rect.top + (ev.y / h) * rect.height;
+    canvas.dispatchEvent(
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true,
+        clientX,
+        clientY,
+        button: buttonNum,
+        buttons: buttonsMask,
+      }),
+    );
+  };
+  for (const ev of Array.isArray(inputEvents) ? inputEvents : []) {
+    if (ev.kind === "key") {
+      scheduledTimers.push(
+        setTimeout(() => {
+          window.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              code: ev.code,
+              key: ev.key,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }, ev.startMs),
+      );
+      scheduledTimers.push(
+        setTimeout(() => {
+          window.dispatchEvent(
+            new KeyboardEvent("keyup", {
+              code: ev.code,
+              key: ev.key,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }, ev.startMs + ev.holdMs),
+      );
+    } else if (ev.kind === "pointer") {
+      const btnMap = {left: [0, 1], middle: [1, 4], right: [2, 2], move: [0, 0]};
+      const [btnNum, btnMask] = btnMap[ev.button] || [0, 0];
+      scheduledTimers.push(
+        setTimeout(() => {
+          dispatchPointer("pointermove", ev, 0, 0);
+          if (ev.button !== "move") {
+            dispatchPointer("pointerdown", ev, btnNum, btnMask);
+          }
+        }, ev.startMs),
+      );
+      if (ev.button !== "move") {
+        scheduledTimers.push(
+          setTimeout(() => {
+            dispatchPointer("pointerup", ev, btnNum, 0);
+          }, ev.startMs + ev.holdMs),
+        );
+      }
+    }
+  }
+
+  try {
+    await new Promise(resolveWait => {
+      const checkFrame = () => {
+        if (coldStartToFirstFrameMs === null && session.frames() > 0) {
+          coldStartToFirstFrameMs = Math.round((performance.now() - coldStartT0) * 100) / 100;
+        }
+        if (performance.now() - runStartT >= waitMs) {
+          if (coldStartToFirstFrameMs === null && session.frames() > 0) {
+            coldStartToFirstFrameMs = Math.round((performance.now() - coldStartT0) * 100) / 100;
+          }
+          resolveWait();
+          return;
+        }
+        requestAnimationFrame(checkFrame);
+      };
+      requestAnimationFrame(checkFrame);
+    });
+  } finally {
+    for (const id of scheduledTimers) clearTimeout(id);
+  }
+  const byAssetEntries = Object.values(loadProgress.byAsset);
+  loadProgress.totalBytes = byAssetEntries.reduce((acc, a) => acc + (a.loadedBytes || 0), 0);
+  loadProgress.cacheHits = byAssetEntries.filter(a => a.fromCache).length;
+  loadProgress.cacheMisses = byAssetEntries.filter(a => !a.fromCache).length;
+
   // Verify Batch D.1/D.2 zero-overhead hidden HUD + on-demand sanitized report + HUD toggle.
   const hudHiddenCountBefore = document.querySelectorAll("[data-wolf-debug-hud]").length;
   const hudVisibleBefore = session.isDebugHudVisible();
-  const diagReport = await session.exportDiagnosticReport();
+  let diagReport = null;
+  try {
+    diagReport = await session.exportDiagnosticReport();
+  } catch {}
   session.setDebugHudVisible(true);
   await new Promise(r => setTimeout(r, 80));
   const hudVisibleDuring = session.isDebugHudVisible();
@@ -729,25 +1291,36 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
 
   // Capture screenshot asynchronously between frames so WebGL2/WebGPU backbuffer-clearing
   // regressions are caught reliably by this gate.
-  const shotBlob = await session.screenshot();
-  const shotPngBytes = new Uint8Array(await shotBlob.arrayBuffer());
-  const pngMagic = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-  const shotIsPng =
-    shotPngBytes.length >= pngMagic.length &&
-    pngMagic.every((byte, idx) => shotPngBytes[idx] === byte);
-  const bitmap = await createImageBitmap(shotBlob);
-  const probe = new OffscreenCanvas(bitmap.width, bitmap.height);
-  const ctx = probe.getContext("2d");
-  ctx.drawImage(bitmap, 0, 0);
-  const rgba = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+  let shotIsPng = false;
+  let shotWidth = 0;
+  let shotHeight = 0;
   let nonBlack = 0;
   let brightPixels = 0;
   let magentaPixels = 0;
-  for (let i = 0; i < rgba.length; i += 4) {
-    const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
-    if (r > 0 || g > 0 || b > 0) nonBlack += 1;
-    if (r + g + b > 60) brightPixels += 1;
-    if (r > 180 && g < 80 && b > 180) magentaPixels += 1;
+  let shotBase64 = "";
+  try {
+    const shotBlob = await session.screenshot();
+    const shotPngBytes = new Uint8Array(await shotBlob.arrayBuffer());
+    const pngMagic = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    shotIsPng =
+      shotPngBytes.length >= pngMagic.length &&
+      pngMagic.every((byte, idx) => shotPngBytes[idx] === byte);
+    const bitmap = await createImageBitmap(shotBlob);
+    shotWidth = bitmap.width;
+    shotHeight = bitmap.height;
+    const probe = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const ctx = probe.getContext("2d");
+    ctx.drawImage(bitmap, 0, 0);
+    const rgba = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+    for (let i = 0; i < rgba.length; i += 4) {
+      const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+      if (r > 0 || g > 0 || b > 0) nonBlack += 1;
+      if (r + g + b > 60) brightPixels += 1;
+      if (r > 180 && g < 80 && b > 180) magentaPixels += 1;
+    }
+    shotBase64 = btoa(Array.from(shotPngBytes, b => String.fromCharCode(b)).join(""));
+  } catch (shotErr) {
+    if (!failure) failure = String(shotErr?.stack || shotErr);
   }
   const result = {
     crossOriginIsolated: window.crossOriginIsolated,
@@ -757,6 +1330,8 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
     size: session.size(),
     lastSize,
     status: session.status(),
+    coldStartToFirstFrameMs,
+    loadProgress,
     fontLoaded: session.fontLoaded(),
     fallbackFontLoaded: session.fallbackFontLoaded(),
     loadFontCalls,
@@ -766,12 +1341,12 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
     loadOgvDecoderCalls,
     magentaPixels,
     shotIsPng,
-    shotWidth: bitmap.width,
-    shotHeight: bitmap.height,
+    shotWidth,
+    shotHeight,
     nonBlackPixels: nonBlack,
     brightPixels,
-    nonBlackRatio: Number((nonBlack / Math.max(bitmap.width * bitmap.height, 1)).toFixed(4)),
-    shotBase64: btoa(Array.from(shotPngBytes, b => String.fromCharCode(b)).join("")),
+    nonBlackRatio: Number((nonBlack / Math.max(shotWidth * shotHeight, 1)).toFixed(4)),
+    shotBase64,
     hudHiddenCountBefore,
     hudVisibleBefore,
     hudVisibleDuring,
@@ -779,13 +1354,16 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
     hudPerfText,
     hudHiddenCountAfter,
     hudVisibleAfter,
+    diagReport,
     diagReportSchema: diagReport?.schemaVersion || null,
     diagReportBackend: diagReport?.renderer?.backend || null,
     diagReportEncoding: diagReport?.gameMetadata?.inferredEncoding || null,
     failure,
   };
-  await session.close();
-  for (const u of [blobWolfURL, blobWorkerURL, wasmURL, workletURL]) {
+  try {
+    await session.close();
+  } catch {}
+  for (const u of [blobWolfURL, blobWorkerURL, blobWasmURL, workletURL]) {
     if (u) URL.revokeObjectURL(u);
   }
   return result;
@@ -875,38 +1453,84 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
         : name.endsWith(".mjs")
           ? "text/javascript; charset=utf-8"
           : "application/octet-stream";
-      res.writeHead(200, {"Content-Type": mime, "Content-Length": data.length});
+      const headers = {"Content-Type": mime, "Content-Length": data.length};
+      if (opts.httpWasm && name === "wolf_bg.wasm") {
+        const etag = `"wolf-bg-${data.length}"`;
+        headers["Cache-Control"] = "public, max-age=3600";
+        headers.ETag = etag;
+        if (req.headers["if-none-match"] === etag) {
+          res.writeHead(304, headers);
+          res.end();
+          return;
+        }
+      }
+      res.writeHead(200, headers);
       res.end(data);
       return;
     }
     if (url.pathname.startsWith("/game/")) {
       const rel = decodeURIComponent(url.pathname.slice("/game/".length));
-      const data = gameFiles.get(rel);
-      if (!data) {
+      const entry = gameSource.files.get(rel);
+      if (!entry) {
         res.writeHead(404);
         res.end("not found");
         return;
       }
+      const totalSize = gameSource.mode === "memory" ? entry.length : entry.sizeBytes;
       const range = req.headers.range;
+      let start = 0;
+      let end = totalSize - 1;
+      let isPartial = false;
       if (range && range.startsWith("bytes=")) {
         const [startStr, endStr] = range.slice(6).split("-");
-        const start = Number(startStr);
-        const end = Math.min(Number(endStr), data.length - 1);
-        const slice = data.subarray(start, end + 1);
+        start = Number(startStr);
+        end = endStr === "" || endStr === undefined ? totalSize - 1 : Math.min(Number(endStr), totalSize - 1);
+        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || end >= totalSize) {
+          res.writeHead(416, {"Content-Range": `bytes */${totalSize}`});
+          res.end();
+          return;
+        }
+        isPartial = true;
+      }
+      const length = totalSize === 0 ? 0 : end - start + 1;
+      if (gameSource.mode === "memory") {
+        const slice = isPartial ? entry.subarray(start, end + 1) : entry;
         rangeRequests += 1;
         rangeBytes += slice.length;
-        res.writeHead(206, {
-          "Content-Type": "application/octet-stream",
-          "Content-Range": `bytes ${start}-${end}/${data.length}`,
-          "Content-Length": slice.length,
-        });
+        res.writeHead(
+          isPartial ? 206 : 200,
+          isPartial
+            ? {
+                "Content-Type": "application/octet-stream",
+                "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+                "Content-Length": slice.length,
+              }
+            : {"Content-Type": "application/octet-stream", "Content-Length": slice.length},
+        );
         res.end(slice);
         return;
       }
-      rangeRequests += 1;
-      rangeBytes += data.length;
-      res.writeHead(200, {"Content-Type": "application/octet-stream", "Content-Length": data.length});
-      res.end(data);
+      readDiskSlice(entry.absPath, start, length).then(
+        slice => {
+          rangeRequests += 1;
+          rangeBytes += slice.length;
+          res.writeHead(
+            isPartial ? 206 : 200,
+            isPartial
+              ? {
+                  "Content-Type": "application/octet-stream",
+                  "Content-Range": `bytes ${start}-${start + slice.length - 1}/${totalSize}`,
+                  "Content-Length": slice.length,
+                }
+              : {"Content-Type": "application/octet-stream", "Content-Length": slice.length},
+          );
+          res.end(slice);
+        },
+        () => {
+          res.writeHead(500);
+          res.end("read error");
+        },
+      );
       return;
     }
     res.writeHead(404);
@@ -949,16 +1573,63 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
     });
 
     await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
-    const result = await page.evaluate(
-      ({renderer, waitMs, legacyFontUrl, devWorker}) =>
-        window.__smokeRun(renderer, waitMs, legacyFontUrl, devWorker),
-      {
-        renderer: opts.renderer,
-        waitMs: opts.ticksWaitMs,
-        legacyFontUrl: opts.legacyFontUrl,
-        devWorker: Boolean(devWorkerGlueBytes),
-      },
-    );
+    let result;
+    try {
+      result = await page.evaluate(
+        runOpts => window.__smokeRun(runOpts),
+        {
+          rendererPref: opts.renderer,
+          waitMs: opts.ticksWaitMs,
+          useLegacyFontUrl: opts.legacyFontUrl,
+          useDevWorker: Boolean(devWorkerGlueBytes),
+          useHttpWasm: opts.httpWasm,
+          scalingMode: opts.scalingMode,
+          maxDpr: opts.maxDpr,
+          textEncoding: opts.encoding,
+          inputEvents: opts.parsedInputScript.events,
+        },
+      );
+    } catch (evalErr) {
+      if (opts.dumpDiagReport) {
+        const diagOutPath = resolve(opts.dumpDiagReport);
+        await mkdir(dirname(diagOutPath), {recursive: true});
+        await writeFile(
+          diagOutPath,
+          `${JSON.stringify(
+            {
+              schemaVersion: "wolf-browser-smoke-report/v1",
+              coldStartToFirstFrameMs: null,
+              loadProgress: null,
+              viewportConfig: {scalingMode: opts.scalingMode, maxDpr: opts.maxDpr},
+              diagReport: null,
+              error: String(evalErr?.stack || evalErr),
+              consoleIssues,
+              pageErrors,
+            },
+            null,
+            2,
+          )}\n`,
+          "utf8",
+        );
+      }
+      throw evalErr;
+    }
+
+    if (opts.dumpDiagReport) {
+      const diagOutPath = resolve(opts.dumpDiagReport);
+      await mkdir(dirname(diagOutPath), {recursive: true});
+      const smokeDiagPayload = {
+        schemaVersion: "wolf-browser-smoke-report/v1",
+        coldStartToFirstFrameMs: result.coldStartToFirstFrameMs,
+        loadProgress: result.loadProgress,
+        viewportConfig: {
+          scalingMode: opts.scalingMode,
+          maxDpr: opts.maxDpr,
+        },
+        diagReport: result.diagReport,
+      };
+      await writeFile(diagOutPath, `${JSON.stringify(smokeDiagPayload, null, 2)}\n`, "utf8");
+    }
 
     if (opts.screenshot) {
       const outPath = resolve(opts.screenshot);
@@ -966,7 +1637,7 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
       await writeFile(outPath, Buffer.from(result.shotBase64, "base64"));
     }
 
-    const totalGameBytes = [...gameFiles.values()].reduce((acc, b) => acc + b.length, 0);
+    const totalGameBytes = gameSource.totalBytes;
     const summary = {
       crossOriginIsolated: result.crossOriginIsolated,
       abi: result.abi,
@@ -974,6 +1645,8 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
       frames: result.frames,
       size: result.size,
       status: result.status,
+      coldStartToFirstFrameMs: result.coldStartToFirstFrameMs,
+      loadProgress: result.loadProgress,
       shotIsPng: result.shotIsPng,
       shotDimensions: [result.shotWidth, result.shotHeight],
       nonBlackPixels: result.nonBlackPixels,
@@ -999,6 +1672,7 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
       diagReportSchema: result.diagReportSchema,
       diagReportBackend: result.diagReportBackend,
       diagReportEncoding: result.diagReportEncoding,
+      diagSummary: buildDiagSummary(result.diagReport),
       ...(devWorkerGlueBytes
         ? {devWorkerRequests: [...devWorkerRequests].sort(), devNotFoundPaths}
         : {}),
@@ -1008,10 +1682,17 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
     };
     console.log(JSON.stringify(summary, null, 2));
 
+    const blockingConsoleIssues = opts.allowCompatWarnings
+      ? consoleIssues.filter(issue => issue.type === "error")
+      : consoleIssues;
     assert.equal(result.crossOriginIsolated, true, "expected crossOriginIsolated");
     assert.equal(result.failure, null, `session failure: ${result.failure}`);
     assert.equal(pageErrors.length, 0, `unexpected page errors: ${JSON.stringify(pageErrors)}`);
-    assert.equal(consoleIssues.length, 0, `unexpected browser console warnings/errors: ${JSON.stringify(consoleIssues)}`);
+    assert.equal(
+      blockingConsoleIssues.length,
+      0,
+      `unexpected browser console ${opts.allowCompatWarnings ? "errors" : "warnings/errors"}: ${JSON.stringify(blockingConsoleIssues)}`,
+    );
     if (devWorkerGlueBytes) {
       assert.deepEqual(devNotFoundPaths, [], `unexpected 404s in dev worker HTTP mode: ${JSON.stringify(devNotFoundPaths)}`);
       for (const reqPath of [
@@ -1052,13 +1733,15 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
     assert.match(result.hudPerfText, /^FPS:/, `expected HUD perf row populated, got ${result.hudPerfText}`);
     assert.equal(result.hudVisibleAfter, false, "expected isDebugHudVisible() === false after toggle off");
     assert.equal(result.hudHiddenCountAfter, 0, "expected 0 HUD DOM nodes after hiding");
-    assert.equal(
-      result.status?.progress,
-      false,
-      `expected passive boot without player input to keep progress === false, got ${JSON.stringify(result.status)}`,
-    );
-    assertValidSaveThumbnail(result);
-    if (!opts.gameZip) {
+    if (opts.parsedInputScript.events.length === 0) {
+      assert.equal(
+        result.status?.progress,
+        false,
+        `expected passive boot without player input to keep progress === false, got ${JSON.stringify(result.status)}`,
+      );
+    }
+    assertValidSaveThumbnail(result, opts);
+    if (!opts.gamePath) {
       assert.equal(result.fontLoaded, true, "expected fontLoaded() === true");
       if (opts.bundledFont) {
         assert.equal(fontRequests, 0, "expected 0 font.ttf requests when game bundles a covering font");
@@ -1076,7 +1759,7 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
       assert.equal(soundfontRequests, 1, "expected exactly 1 lazy soundfont.sf2 request for MIDI game");
       assert.equal(result.loadSoundfontCalls, 1, "expected exactly 1 loadSoundfont() invocation for MIDI game");
       assert.equal(result.soundfontLoaded, true, "expected TimGM6mb.sf2 to load and activate RustySynthMidi");
-    } else if (!opts.gameZip) {
+    } else if (!opts.gamePath) {
       assert.equal(soundfontRequests, 0, "expected 0 soundfont.sf2 requests for non-MIDI fixture");
       assert.equal(result.loadSoundfontCalls, 0, "expected 0 loadSoundfont() invocations for non-MIDI fixture");
       assert.equal(result.soundfontLoaded, false, "expected soundfont to stay unloaded for non-MIDI fixture");
@@ -1089,7 +1772,7 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
         result.magentaPixels >= 4000,
         `expected visible decoded magenta .ogv pixels (>= 4000), got ${result.magentaPixels}`,
       );
-    } else if (!opts.gameZip) {
+    } else if (!opts.gamePath) {
       assert.equal(ogvDecoderRequests, 0, "expected 0 wolf-ogv.wasm requests for non-OGV fixture");
       assert.equal(result.loadOgvDecoderCalls, 0, "expected 0 loadOgvDecoder() invocations for non-OGV fixture");
       assert.equal(result.ogvDecoderLoaded, false, "expected wolf-ogv.wasm to stay unloaded for non-OGV fixture");
@@ -1097,7 +1780,10 @@ window.__smokeRun = async (rendererPref, waitMs, useLegacyFontUrl, useDevWorker)
   } finally {
     await browser.close();
     server.close();
+    await gameSource.cleanup();
   }
 }
 
-await main();
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  await main();
+}

@@ -152,6 +152,34 @@ pub struct StuckRenderSummary {
     pub black_screen: bool,
 }
 
+/// Privacy-safe summary of one active VM fiber's numeric location and wait tag (zero user text).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StuckWaitStackEntry {
+    pub fiber_id: u64,
+    pub kind: String,
+    pub wait_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc: Option<usize>,
+    pub stack_depth: usize,
+}
+
+/// Privacy-safe live status of [`StuckDetector`] for telemetry HUD and sanitized diagnostic reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StuckDetectorSummary {
+    pub threshold_ticks: u64,
+    pub consecutive_stuck_ticks: u64,
+    pub unanswered_input_ticks: u64,
+    pub reported_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_severity: Option<StuckSeverity>,
+    pub active_fiber_count: usize,
+    pub wait_stack: Vec<StuckWaitStackEntry>,
+}
+
 /// Severity distinguishing genuine non-progressing soft-locks from benign player-input waits (`#61`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -266,6 +294,8 @@ pub struct StuckDetector {
     last_fiber_pc_sig: Option<String>,
     last_scene_sig: Option<u64>,
     last_main_program: Option<String>,
+    last_reported_severity: Option<StuckSeverity>,
+    reported_count: u32,
     reported_signatures: BTreeSet<String>,
 }
 
@@ -323,6 +353,8 @@ impl StuckDetector {
             last_fiber_pc_sig: None,
             last_scene_sig: None,
             last_main_program: None,
+            last_reported_severity: None,
+            reported_count: 0,
             reported_signatures: BTreeSet::new(),
         }
     }
@@ -360,7 +392,71 @@ impl StuckDetector {
         self.last_fiber_pc_sig = None;
         self.last_scene_sig = None;
         self.last_main_program = None;
+        self.last_reported_severity = None;
+        self.reported_count = 0;
         self.reported_signatures.clear();
+    }
+
+    /// Returns a privacy-safe numeric/enum summary of the detector state and active wait stack.
+    pub fn summary(&self, fibers: &[Fiber]) -> StuckDetectorSummary {
+        let wait_stack = fibers
+            .iter()
+            .take(16)
+            .map(|f| {
+                let kind = match f.kind {
+                    FiberKind::Main => "Main".to_owned(),
+                    FiberKind::ParallelCommon { common_id } => {
+                        format!("ParallelCommon:{common_id}")
+                    }
+                    FiberKind::ParallelMapEvent {
+                        map_id,
+                        event_id,
+                        page_index,
+                    } => format!("ParallelMap:{map_id}:{event_id}:{page_index}"),
+                };
+                let wait_type = match &f.wait {
+                    FiberWait::Ready => "Ready",
+                    FiberWait::Ticks(_) => "Ticks",
+                    FiberWait::Input { .. } => "Input",
+                    FiberWait::Message(_) => "Message",
+                    FiberWait::Choice(_) => "Choice",
+                    FiberWait::TextInput { .. } => "TextInput",
+                    FiberWait::MoveRoute | FiberWait::MoveRouteActor(_) => "MoveRoute",
+                    FiberWait::CameraScroll => "CameraScroll",
+                    FiberWait::Retry => "Retry",
+                    FiberWait::Done => "Done",
+                    FiberWait::Fault(_) => "Fault",
+                }
+                .to_owned();
+                let top = f.stack.last();
+                let program_id = top.map(|fr| match fr.program {
+                    ProgramId::Common(cid) => format!("CE:{cid}"),
+                    ProgramId::MapPage {
+                        map_id,
+                        event_id,
+                        page_index,
+                    } => format!("Map:{map_id}:Ev{event_id}:P{page_index}"),
+                    ProgramId::Named(_) => "Named".to_owned(),
+                });
+                StuckWaitStackEntry {
+                    fiber_id: f.id,
+                    kind,
+                    wait_type,
+                    program_id,
+                    pc: top.map(|fr| fr.pc),
+                    stack_depth: f.stack.len(),
+                }
+            })
+            .collect();
+        StuckDetectorSummary {
+            threshold_ticks: self.threshold_ticks,
+            consecutive_stuck_ticks: self.consecutive_stuck_ticks,
+            unanswered_input_ticks: self.unanswered_input_ticks,
+            reported_count: self.reported_count,
+            last_severity: self.last_reported_severity,
+            active_fiber_count: fibers.len(),
+            wait_stack,
+        }
     }
 
     /// Evaluates one completed tick and returns `Some(StuckReport)` at most once per unique
@@ -523,6 +619,8 @@ impl StuckDetector {
         if self.reported_signatures.len() < MAX_REPORTED_SIGNATURES {
             self.reported_signatures.insert(signature.clone());
         }
+        self.last_reported_severity = Some(severity);
+        self.reported_count = self.reported_count.saturating_add(1);
 
         Some(build_stuck_report(
             obs,

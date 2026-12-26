@@ -25,6 +25,7 @@ mod step;
 mod ui_state;
 mod waits;
 
+pub use compat_degrade::{CompatDegradeCounts, CompatDegradeRisk, classify_diagnostic_risk};
 pub(crate) use input::apply_system_button_bindings;
 pub use library::{CommonProgramMeta, Program, ProgramId, ProgramIndex, ProgramLibrary};
 pub(crate) use picture_cmd::AssetBackedTextMetrics;
@@ -326,6 +327,9 @@ pub struct Vm {
     /// Gamepad haptic vibration commands queued by WOLF Pro `op=1000` `sub=9`.
     #[serde(skip)]
     pub(super) pending_haptic_commands: Vec<crate::host::HapticCommand>,
+    /// Cumulative Compat-mode degradation counts partitioned by risk tier.
+    #[serde(skip)]
+    pub(super) compat_counts: CompatDegradeCounts,
 }
 
 /// Snapshot of a live VM fiber's execution location and wait condition for diagnostics (`--trace-waits`).
@@ -391,7 +395,14 @@ impl Vm {
             pending_pro_freeze_ms: 0,
             pending_pro_screenshots: Vec::new(),
             pending_haptic_commands: Vec::new(),
+            compat_counts: CompatDegradeCounts::default(),
         }
+    }
+
+    /// Returns cumulative Compat-mode degradation counts grouped by risk tier.
+    #[inline]
+    pub const fn compat_degrade_counts(&self) -> CompatDegradeCounts {
+        self.compat_counts
     }
 
     /// Returns the previous tick's input snapshot as seen by the most recently completed tick (`#56`).

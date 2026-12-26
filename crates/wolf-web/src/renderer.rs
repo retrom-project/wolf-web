@@ -4,7 +4,7 @@
 mod recovery;
 mod software;
 #[cfg(test)]
-mod test_fixtures;
+pub(crate) mod test_fixtures;
 #[cfg(target_arch = "wasm32")]
 mod wgpu_target;
 
@@ -16,7 +16,8 @@ use wolf_core::render_scene::{DynamicRgbaImage, RenderScene, TextureRef};
 use wolf_media::{RgbaImage, encode_jpeg, encode_png};
 use wolf_render::software::SoftwareSurface;
 pub use wolf_render::wgpu_backend::{
-    CONSERVATIVE_MAX_TEXTURE_CACHE_BYTES, DEFAULT_MAX_TEXTURE_CACHE_BYTES, TextureCacheStats,
+    BakedFilterCacheStats, CONSERVATIVE_MAX_TEXTURE_CACHE_BYTES, DEFAULT_MAX_TEXTURE_CACHE_BYTES,
+    TextureAtlasStats, TextureCacheStats,
 };
 
 pub use recovery::{
@@ -52,6 +53,16 @@ impl RenderBackendKind {
             Self::WebGpu => "webgpu",
             Self::WebGl2 => "webgl2",
             Self::Software2d => "software2d",
+        }
+    }
+
+    /// Canonical human-facing backend identifier for telemetry HUD & diagnostic reports.
+    #[inline]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::WebGpu => "WebGPU",
+            Self::WebGl2 => "WebGL2",
+            Self::Software2d => "Software2D",
         }
     }
 }
@@ -260,6 +271,28 @@ impl WebRenderer {
             Self::Gpu(gpu) => Some(gpu.texture_cache_stats()),
             #[cfg(test)]
             Self::SimulatedGpu(sim) => Some(sim.texture_cache_stats()),
+            Self::Software(_) => None,
+        }
+    }
+
+    /// Returns dynamic small-texture shelf atlas telemetry when running on a GPU backend.
+    pub fn atlas_stats(&self) -> Option<TextureAtlasStats> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => Some(gpu.atlas_stats()),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => Some(sim.atlas_stats()),
+            Self::Software(_) => None,
+        }
+    }
+
+    /// Returns `(used_bytes, stats)` for the GPU-baked conversion filter cache on GPU backends.
+    pub fn baked_filter_telemetry(&self) -> Option<(usize, BakedFilterCacheStats)> {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => Some(gpu.baked_filter_telemetry()),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => Some(sim.baked_filter_telemetry()),
             Self::Software(_) => None,
         }
     }

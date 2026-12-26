@@ -433,6 +433,12 @@ impl WolfWebSession {
         serde_json::to_string(self.bridge.diagnostics()).unwrap_or_else(|_| "[]".into())
     }
 
+    /// Capture a read-only, privacy-safe runtime telemetry and game binary metadata snapshot on
+    /// demand as JSON (zero overhead when not called).
+    pub fn telemetry_snapshot_json(&self) -> String {
+        serde_json::to_string(&self.bridge.telemetry_snapshot()).unwrap_or_else(|_| "{}".into())
+    }
+
     /// Query current `GAME_SAVE` status as JSON (`{ progress, revision, changed }`).
     pub fn save_status_json(&self) -> String {
         serde_json::to_string(&self.bridge.save_status())

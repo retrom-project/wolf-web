@@ -39,11 +39,25 @@ pub struct TextureAtlasStats {
     pub allocated_pages: usize,
     pub resident_bytes: usize,
     pub packed_entries: usize,
+    pub used_area_px: u64,
+    pub total_area_px: u64,
     pub page_resets: u64,
     pub last_compaction_peak_bytes: usize,
     pub last_frame_batches: usize,
     pub last_frame_atlas_batches: usize,
     pub last_frame_atlas_instances: u32,
+}
+
+impl TextureAtlasStats {
+    /// Fraction of allocated atlas texels currently occupied by live packed slots (`0.0..=1.0`).
+    #[inline]
+    pub fn utilization(&self) -> f64 {
+        if self.total_area_px == 0 {
+            0.0
+        } else {
+            (self.used_area_px as f64 / self.total_area_px as f64).clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// Immutable placement metadata describing one texture packed inside an atlas page.
@@ -82,6 +96,12 @@ impl AtlasPlacement {
     #[inline]
     pub const fn padded_height(self) -> u32 {
         self.height.saturating_add(ATLAS_GUTTER_PX * 2)
+    }
+
+    /// Padded cell area in texels including the `1px` clamped gutters on all sides.
+    #[inline]
+    pub const fn padded_area_px(self) -> u64 {
+        (self.padded_width() as u64).saturating_mul(self.padded_height() as u64)
     }
 
     /// Affine-maps local normalized `uv` (`[0, 1]`) into this slot's atlas page normalized rect.
@@ -284,6 +304,7 @@ pub(super) struct AtlasPage {
     pub(super) packer: ShelfPacker,
     pub(super) live_slots: usize,
     pub(super) allocated_slots: usize,
+    pub(super) used_area_px: u64,
 }
 
 impl AtlasPage {
@@ -322,6 +343,7 @@ impl AtlasPage {
             packer: ShelfPacker::new(size),
             live_slots: 0,
             allocated_slots: 0,
+            used_area_px: 0,
         }
     }
 
@@ -330,6 +352,11 @@ impl AtlasPage {
         (self.size as usize)
             .saturating_mul(self.size as usize)
             .saturating_mul(4)
+    }
+
+    #[inline]
+    pub(super) const fn total_area_px(&self) -> u64 {
+        (self.size as u64).saturating_mul(self.size as u64)
     }
 
     #[inline]
@@ -451,9 +478,10 @@ impl ShelfTextureAtlas {
         self.needs_compaction = false;
     }
 
-    pub(super) fn mark_slot_freed(&mut self, page_index: usize) {
-        if let Some(page) = self.page_mut(page_index) {
+    pub(super) fn mark_slot_freed(&mut self, placement: AtlasPlacement) {
+        if let Some(page) = self.page_mut(placement.page_index) {
             page.live_slots = page.live_slots.saturating_sub(1);
+            page.used_area_px = page.used_area_px.saturating_sub(placement.padded_area_px());
         }
     }
 
@@ -462,6 +490,7 @@ impl ShelfTextureAtlas {
             page.packer.clear();
             page.live_slots = 0;
             page.allocated_slots = 0;
+            page.used_area_px = 0;
             self.page_resets = self.page_resets.saturating_add(1);
         }
     }
@@ -505,6 +534,12 @@ impl ShelfTextureAtlas {
     }
 
     pub(super) fn stats(&self) -> TextureAtlasStats {
+        let mut used_area_px = 0u64;
+        let mut total_area_px = 0u64;
+        for page in self.pages.iter().flatten() {
+            used_area_px = used_area_px.saturating_add(page.used_area_px);
+            total_area_px = total_area_px.saturating_add(page.total_area_px());
+        }
         TextureAtlasStats {
             enabled: self.enabled,
             page_size: self.page_size,
@@ -512,6 +547,8 @@ impl ShelfTextureAtlas {
             allocated_pages: self.allocated_pages(),
             resident_bytes: self.resident_bytes(),
             packed_entries: self.packed_entries(),
+            used_area_px,
+            total_area_px,
             page_resets: self.page_resets,
             last_compaction_peak_bytes: self.last_compaction_peak_bytes,
             last_frame_batches: self.last_frame_batches,
@@ -619,6 +656,7 @@ impl ShelfTextureAtlas {
             );
             page.live_slots = page.live_slots.saturating_add(1);
             page.allocated_slots = page.allocated_slots.saturating_add(1);
+            page.used_area_px = page.used_area_px.saturating_add(placement.padded_area_px());
         }
         Some(placement)
     }
@@ -709,7 +747,7 @@ impl WgpuCompositor {
         };
         let byte_size = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         let pin_frame = self.frame_generation;
-        self.atlas.mark_slot_freed(placement.page_index);
+        self.atlas.mark_slot_freed(placement);
         self.textures.insert(
             key.clone(),
             GpuTextureEntry {
@@ -922,6 +960,9 @@ impl WgpuCompositor {
 
         new_page.live_slots = repacked.len();
         new_page.allocated_slots = repacked.len();
+        new_page.used_area_px = repacked.iter().fold(0u64, |acc, (_, _, pl)| {
+            acc.saturating_add(pl.padded_area_px())
+        });
         self.evict_atlas_keys(&cold_keys);
         self.atlas.replace_page(page_index, new_page);
         for (key, _, new_pl) in repacked {

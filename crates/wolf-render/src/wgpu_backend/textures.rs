@@ -104,7 +104,7 @@ impl WgpuCompositor {
                     pin_frame,
                 ) && let Some(old_placement) = prev.atlas
                 {
-                    self.atlas.mark_slot_freed(old_placement.page_index);
+                    self.atlas.mark_slot_freed(old_placement);
                 }
                 self.evict_cold_textures_below(self.frame_generation);
                 return;
@@ -188,7 +188,7 @@ impl WgpuCompositor {
             pin_frame,
         ) && let Some(old_placement) = prev.atlas
         {
-            self.atlas.mark_slot_freed(old_placement.page_index);
+            self.atlas.mark_slot_freed(old_placement);
         }
         // Reclaim strictly older cold textures during multi-texture upload bursts without ever
         // evicting textures from the immediately preceding frame or the active upload burst.
@@ -536,7 +536,7 @@ impl WgpuCompositor {
             pin_frame,
         ) && let Some(old_placement) = prev.atlas
         {
-            self.atlas.mark_slot_freed(old_placement.page_index);
+            self.atlas.mark_slot_freed(old_placement);
         }
     }
 

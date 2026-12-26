@@ -19,9 +19,11 @@ pub mod wasm_api;
 
 pub use error::WebHostError;
 pub use host_bridge::{
-    BootSummary, DEFAULT_AUDIO_CACHE_BYTES, DEFAULT_ENCODED_AUDIO_CACHE_BYTES,
-    MAX_CACHED_SE_PCM_BYTES, ManifestFileEntry, MountSummary, StepSummary, TextInputAnswer,
-    TextInputRequest, VfsAssetStore, WOLF_HOST_ABI, WebHostBridge,
+    BakedFilterCacheTelemetry, BootSummary, CompatTelemetry, DEFAULT_AUDIO_CACHE_BYTES,
+    DEFAULT_ENCODED_AUDIO_CACHE_BYTES, GameMetadataTelemetry, MAX_CACHED_SE_PCM_BYTES,
+    ManifestFileEntry, MountSummary, RuntimeTelemetrySnapshot, SanitizedDiagnosticEntry,
+    StepSummary, TextInputAnswer, TextInputRequest, TextureAtlasTelemetry, TextureCacheTelemetry,
+    VfsAssetStore, WOLF_HOST_ABI, WebHostBridge,
 };
 pub use renderer::{RenderBackendKind, RendererPreference, SoftwareTarget, WebRenderer};
 #[cfg(target_arch = "wasm32")]

@@ -309,6 +309,12 @@ impl WgpuCompositor {
         self.baked_filters.stats()
     }
 
+    /// Returns total estimated VRAM bytes occupied by resident GPU-baked conversion filter textures.
+    #[inline]
+    pub const fn baked_filter_bytes(&self) -> usize {
+        self.baked_filters.total_bytes()
+    }
+
     /// Clears all cached GPU-baked filtered textures.
     pub fn clear_baked_filters(&mut self) {
         self.baked_filters.clear();

@@ -1,5 +1,7 @@
 //! Stateful Ogg Theora + optional Vorbis decoder with keyframe/sample seeking.
 
+use std::mem::size_of;
+
 use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::{CODEC_TYPE_VORBIS, CodecParameters, Decoder, DecoderOptions};
 use symphonia::core::formats::Packet as SymphoniaPacket;
@@ -8,7 +10,9 @@ use theora_rs::{
     th_decode_ycbcr_ref, th_granule_frame,
 };
 
-use crate::ogg::{OggIndex, OggStreamCursor, index_theora_keyframes, scan_ogg};
+use crate::ogg::{
+    KeyframeEntry, OggIndex, OggPageRef, OggStreamCursor, index_theora_keyframes, scan_ogg,
+};
 use crate::yuv::{FrameRect, ycbcr_to_rgba};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +23,8 @@ pub enum DecodeVideoResult {
     DecodedFrame = 1,
     /// A 0-byte duplicate/dropped frame advanced PTS while keeping previous RGBA pixels unchanged.
     DuplicateFrame = 2,
+    /// Streaming decoder requires additional input chunks before the next frame can be decoded.
+    NeedMoreData = 3,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +75,10 @@ pub struct OgvPlayer {
 
 impl OgvPlayer {
     pub fn open(data: Vec<u8>) -> Result<Self, String> {
+        Self::open_with_memory_limit(data, usize::MAX)
+    }
+
+    pub(crate) fn open_with_memory_limit(data: Vec<u8>, max_bytes: usize) -> Result<Self, String> {
         let mut index = scan_ogg(&data)?;
 
         // Parse the 3 Theora header packets from the video stream.
@@ -169,6 +179,23 @@ impl OgvPlayer {
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| "video frame buffer size overflow".to_string())?;
 
+        let index_bytes = compute_index_bytes(&index);
+        let projected_bytes = data
+            .capacity()
+            .saturating_add(rgba_len)
+            .saturating_add(index_bytes);
+        if projected_bytes > max_bytes {
+            return Err(format!(
+                "OGV memory quota exceeded: buffered player requires {projected_bytes} bytes (available {max_bytes})"
+            ));
+        }
+
+        let mut rgba_buf = Vec::new();
+        rgba_buf
+            .try_reserve_exact(rgba_len)
+            .map_err(|_| format!("failed to allocate {rgba_len} bytes for OGV RGBA frame"))?;
+        rgba_buf.resize(rgba_len, 0);
+
         Ok(Self {
             data,
             index,
@@ -180,12 +207,30 @@ impl OgvPlayer {
             video_packetno,
             next_frame_index: 0,
             last_video_pts_ms: 0.0,
-            rgba_buf: vec![0u8; rgba_len],
+            rgba_buf,
             has_rgba_frame: false,
             audio,
             audio_out_buf: Vec::new(),
             last_audio_pts_ms: 0.0,
         })
+    }
+
+    /// Total heap bytes currently retained by this buffered player (`data`, page/keyframe index,
+    /// decoded RGBA frame buffer, and audio PCM buffers).
+    pub fn resident_bytes(&self) -> usize {
+        let audio_pending = self.audio.as_ref().map_or(0, |t| {
+            t.pending_stereo.capacity().saturating_mul(size_of::<f32>())
+        });
+        self.data
+            .capacity()
+            .saturating_add(compute_index_bytes(&self.index))
+            .saturating_add(self.rgba_buf.capacity())
+            .saturating_add(
+                self.audio_out_buf
+                    .capacity()
+                    .saturating_mul(size_of::<f32>()),
+            )
+            .saturating_add(audio_pending)
     }
 
     #[inline]
@@ -384,7 +429,7 @@ impl OgvPlayer {
             // converts that held frame!
             let is_exact_target = self.next_frame_index == target_frame;
             match self.decode_video_frame(!is_exact_target)? {
-                DecodeVideoResult::Eof => break,
+                DecodeVideoResult::Eof | DecodeVideoResult::NeedMoreData => break,
                 DecodeVideoResult::DecodedFrame => {
                     decoded_any = true;
                     if is_exact_target {
@@ -536,7 +581,26 @@ impl OgvPlayer {
     }
 }
 
-fn init_vorbis_track(data: &[u8], pages: &[crate::ogg::OggPageRef]) -> Result<VorbisTrack, String> {
+fn compute_index_bytes(index: &OggIndex) -> usize {
+    index
+        .theora_pages
+        .capacity()
+        .saturating_mul(size_of::<OggPageRef>())
+        .saturating_add(
+            index
+                .vorbis_pages
+                .capacity()
+                .saturating_mul(size_of::<OggPageRef>()),
+        )
+        .saturating_add(
+            index
+                .video_keyframes
+                .capacity()
+                .saturating_mul(size_of::<KeyframeEntry>()),
+        )
+}
+
+fn init_vorbis_track(data: &[u8], pages: &[OggPageRef]) -> Result<VorbisTrack, String> {
     let mut cursor = OggStreamCursor::new();
     let mut ident: Option<Vec<u8>> = None;
     let mut setup: Option<Vec<u8>> = None;
@@ -561,31 +625,7 @@ fn init_vorbis_track(data: &[u8], pages: &[crate::ogg::OggPageRef]) -> Result<Vo
 
     let ident = ident.ok_or_else(|| "missing Vorbis ident header".to_string())?;
     let setup = setup.ok_or_else(|| "missing Vorbis setup header".to_string())?;
-    if ident.len() < 30 {
-        return Err("truncated Vorbis ident header".to_string());
-    }
-    let Ok(rate_bytes) = ident[12..16].try_into() else {
-        return Err("truncated Vorbis ident header".to_string());
-    };
-    let sample_rate = u32::from_le_bytes(rate_bytes);
-    if sample_rate == 0 {
-        return Err("invalid Vorbis sample rate 0".to_string());
-    }
-
-    let mut extra_data = Vec::with_capacity(ident.len() + setup.len());
-    extra_data.extend_from_slice(&ident);
-    extra_data.extend_from_slice(&setup);
-
-    let mut params = CodecParameters::new();
-    params
-        .for_codec(CODEC_TYPE_VORBIS)
-        .with_sample_rate(sample_rate)
-        .with_extra_data(extra_data.into_boxed_slice());
-
-    let decoder = symphonia::default::get_codecs()
-        .make(&params, &DecoderOptions::default())
-        .map_err(|err| format!("vorbis decoder init failed: {err}"))?;
-
+    let (decoder, sample_rate) = init_vorbis_from_headers(&ident, &setup)?;
     let first_data_page_idx = cursor.current_page_idx().min(pages.len());
 
     Ok(VorbisTrack {
@@ -599,7 +639,42 @@ fn init_vorbis_track(data: &[u8], pages: &[crate::ogg::OggPageRef]) -> Result<Vo
     })
 }
 
-fn append_audio_buffer_stereo(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
+pub(crate) fn init_vorbis_from_headers(
+    ident: &[u8],
+    setup: &[u8],
+) -> Result<(Box<dyn Decoder>, u32), String> {
+    if ident.len() < 30 {
+        return Err("truncated Vorbis ident header".to_string());
+    }
+    let Ok(rate_bytes) = ident[12..16].try_into() else {
+        return Err("truncated Vorbis ident header".to_string());
+    };
+    let sample_rate = u32::from_le_bytes(rate_bytes);
+    if sample_rate == 0 {
+        return Err("invalid Vorbis sample rate 0".to_string());
+    }
+
+    let mut extra_data = Vec::new();
+    extra_data
+        .try_reserve_exact(ident.len().saturating_add(setup.len()))
+        .map_err(|_| "vorbis header buffer allocation failed".to_string())?;
+    extra_data.extend_from_slice(ident);
+    extra_data.extend_from_slice(setup);
+
+    let mut params = CodecParameters::new();
+    params
+        .for_codec(CODEC_TYPE_VORBIS)
+        .with_sample_rate(sample_rate)
+        .with_extra_data(extra_data.into_boxed_slice());
+
+    let decoder = symphonia::default::get_codecs()
+        .make(&params, &DecoderOptions::default())
+        .map_err(|err| format!("vorbis decoder init failed: {err}"))?;
+
+    Ok((decoder, sample_rate))
+}
+
+pub(crate) fn append_audio_buffer_stereo(buf: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
     match buf {
         AudioBufferRef::F32(ab) => {
             let frames = ab.frames();

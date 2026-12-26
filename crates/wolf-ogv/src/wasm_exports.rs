@@ -17,15 +17,14 @@
 
 use std::cell::RefCell;
 
-use crate::player::OgvPlayer;
-use crate::registry::Registry;
+use crate::registry::{PlayerInstance, Registry};
 
 thread_local! {
     static REGISTRY: RefCell<Registry> = RefCell::new(Registry::new());
 }
 
 /// Allocates a staging buffer of `len` bytes inside safe Rust storage and returns its monotonic
-/// handle (`> 0`), or `0` on invalid size / OOM without trapping WASM.
+/// handle (`> 0`), or `0` on invalid size / quota exceeded / OOM without trapping WASM.
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_buf_alloc(len: u32) -> u32 {
     REGISTRY.with(|r| r.borrow_mut().buf_alloc(len))
@@ -36,7 +35,7 @@ pub extern "C" fn ogv_buf_alloc(len: u32) -> u32 {
 /// # Borrow Contract
 /// Call `ogv_buf_len(buf_id)` first, then call `ogv_buf_ptr(buf_id)` and immediately write
 /// `bytes` into `new Uint8Array(ex.memory.buffer, ptr, len)` synchronously in the same JS turn
-/// with zero intervening WASM calls. Do not retain the view after returning or calling `ogv_open_buf`.
+/// with zero intervening WASM calls. Do not retain the view after returning or consuming `buf_id`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_buf_ptr(buf_id: u32) -> u32 {
     REGISTRY.with(|r| {
@@ -57,7 +56,7 @@ pub extern "C" fn ogv_buf_len(buf_id: u32) -> u32 {
     })
 }
 
-/// Frees a staging buffer handle that was not consumed by `ogv_open_buf`.
+/// Frees a staging buffer handle that was not consumed by `ogv_open_buf` / `ogv_stream_push_chunk`.
 /// Calling with `0`, an unknown handle, or a previously freed handle is a safe no-op.
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_buf_free(buf_id: u32) {
@@ -66,11 +65,45 @@ pub extern "C" fn ogv_buf_free(buf_id: u32) {
     });
 }
 
-/// Consumes the staging buffer `buf_id` and opens an Ogg Theora (+ optional Vorbis) player.
+/// Consumes the staging buffer `buf_id` and opens a buffered Ogg Theora (+ optional Vorbis) player.
 /// Returns a monotonic player handle `> 0` on success, or `0` on error.
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_open_buf(buf_id: u32) -> u32 {
     REGISTRY.with(|r| r.borrow_mut().open_buf(buf_id))
+}
+
+/// Opens an incremental streaming Ogg Theora (+ optional Vorbis) player for a VFS stream of
+/// `(total_bytes_hi << 32) | total_bytes_lo` bytes. Returns a monotonic handle `> 0`, or `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ogv_stream_open(total_bytes_lo: u32, total_bytes_hi: u32) -> u32 {
+    REGISTRY.with(|r| r.borrow_mut().stream_open(total_bytes_lo, total_bytes_hi))
+}
+
+/// Consumes staging buffer `buf_id` and pushes its bytes into streaming player `player_id`.
+/// Returns `0` (ok), `1` (pending seek completed with RGBA frame ready), `2` (seek EOF), or `-1`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ogv_stream_push_chunk(player_id: u32, buf_id: u32) -> i32 {
+    REGISTRY.with(|r| r.borrow_mut().stream_push_chunk(player_id, buf_id))
+}
+
+/// Signals EOF on streaming player `player_id`. Returns `0` (ok), `1` (seek ready), `2` (seek EOF), or `-1`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ogv_stream_set_eof(player_id: u32) -> i32 {
+    REGISTRY.with(|r| r.borrow_mut().stream_set_eof(player_id))
+}
+
+/// Returns the streaming buffer readiness state (`0=NeedMoreData`, `1=Ready`, `2=BackpressureFull`,
+/// `3=NeedSeekReload`, `4=Eof`), or `-1` on invalid/non-streaming handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn ogv_stream_buffer_state(player_id: u32) -> i32 {
+    REGISTRY.with(|r| r.borrow().stream_buffer_state(player_id))
+}
+
+/// Returns the exact VFS byte offset required next by streaming player `player_id` (seek reload
+/// target offset when `NeedSeekReload`, otherwise next sequential byte offset), or `-1.0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ogv_stream_target_byte_offset(player_id: u32) -> f64 {
+    REGISTRY.with(|r| r.borrow().stream_target_byte_offset(player_id))
 }
 
 #[unsafe(no_mangle)]
@@ -150,7 +183,7 @@ pub extern "C" fn ogv_audio_channels(handle: u32) -> u32 {
 }
 
 /// Decodes the next video frame. Returns `1` (decoded), `2` (duplicate frame), `0` (EOF),
-/// or `-1` (error).
+/// `3` (streaming needs more data), or `-1` (error).
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_decode_video_frame(handle: u32, skip_rgba: u32) -> i32 {
     REGISTRY.with(|r| r.borrow_mut().decode_video_frame(handle, skip_rgba != 0))
@@ -161,7 +194,7 @@ pub extern "C" fn ogv_video_pts_ms(handle: u32) -> f64 {
     REGISTRY.with(|r| {
         r.borrow()
             .player(handle)
-            .map_or(0.0, OgvPlayer::last_video_pts_ms)
+            .map_or(0.0, PlayerInstance::last_video_pts_ms)
     })
 }
 
@@ -170,7 +203,7 @@ pub extern "C" fn ogv_next_video_pts_ms(handle: u32) -> f64 {
     REGISTRY.with(|r| {
         r.borrow()
             .player(handle)
-            .map_or(0.0, OgvPlayer::next_video_pts_ms)
+            .map_or(0.0, PlayerInstance::next_video_pts_ms)
     })
 }
 
@@ -199,13 +232,15 @@ pub extern "C" fn ogv_video_rgba_len(handle: u32) -> u32 {
     })
 }
 
-/// Seeks video to `target_ms`. Returns `1` if a frame was decoded, `0` if empty/EOF, `-1` on error.
+/// Seeks video to `target_ms`. Returns `1` if a frame was decoded, `2` if a streaming player
+/// initiated a seek reload (`ogv_stream_target_byte_offset`), `0` if empty/EOF, `-1` on error.
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_seek_video_ms(handle: u32, target_ms: f64) -> i32 {
     REGISTRY.with(|r| r.borrow_mut().seek_video_ms(handle, target_ms))
 }
 
-/// Decodes up to `max_frames` stereo `f32` frames. Returns frame count `>= 0` or `-1` on error.
+/// Decodes up to `max_frames` stereo `f32` frames. Returns frame count `>= 0`, `-2` if a streaming
+/// player needs more chunks (not EOF), or `-1` on error.
 #[unsafe(no_mangle)]
 pub extern "C" fn ogv_decode_audio(handle: u32, max_frames: u32) -> i32 {
     REGISTRY.with(|r| r.borrow_mut().decode_audio(handle, max_frames))
@@ -232,7 +267,7 @@ pub extern "C" fn ogv_audio_pts_ms(handle: u32) -> f64 {
     REGISTRY.with(|r| {
         r.borrow()
             .player(handle)
-            .map_or(0.0, OgvPlayer::last_audio_pts_ms)
+            .map_or(0.0, PlayerInstance::last_audio_pts_ms)
     })
 }
 

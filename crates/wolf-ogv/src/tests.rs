@@ -94,7 +94,7 @@ fn decodes_and_seeks_420_422_and_444_theora_streams() {
         let mut frames_pts = Vec::new();
         loop {
             match player.decode_video_frame(false).expect("decode frame") {
-                DecodeVideoResult::Eof => break,
+                DecodeVideoResult::Eof | DecodeVideoResult::NeedMoreData => break,
                 DecodeVideoResult::DecodedFrame | DecodeVideoResult::DuplicateFrame => {
                     let rgba = player.rgba_frame();
                     assert_eq!(rgba.len(), 32 * 32 * 4);
@@ -352,10 +352,11 @@ fn registry_staging_quota_restored_after_buf_free() {
 
 #[test]
 fn registry_staging_quota_restored_after_open_buf_failure() {
-    let mut reg = registry::Registry::with_staging_limit(TINY_444_OGV.len());
-    let b_corrupt = reg.buf_alloc(TINY_444_OGV.len() as u32);
+    let limit = TINY_444_OGV.len() + 8192;
+    let mut reg = registry::Registry::with_staging_limit(limit);
+    let b_corrupt = reg.buf_alloc(limit as u32);
     assert_ne!(b_corrupt, 0);
-    assert_eq!(reg.staging_total_bytes(), TINY_444_OGV.len());
+    assert_eq!(reg.staging_total_bytes(), limit);
     // Fill buffer with non-OGV payload so `OgvPlayer::open` fails.
     reg.buf_slice_mut(b_corrupt).unwrap().fill(0xAA);
     // Quota is full before open_buf.
@@ -365,6 +366,7 @@ fn registry_staging_quota_restored_after_open_buf_failure() {
     assert_eq!(reg.open_buf(b_corrupt), 0);
     assert!(reg.buf_slice(b_corrupt).is_none());
     assert_eq!(reg.staging_total_bytes(), 0);
+    assert_eq!(reg.active_players_resident_bytes(), 0);
 
     // Full quota is immediately usable again for a valid OGV stream.
     let b_valid = reg.buf_alloc(TINY_444_OGV.len() as u32);
@@ -376,4 +378,7 @@ fn registry_staging_quota_restored_after_open_buf_failure() {
     let handle = reg.open_buf(b_valid);
     assert_ne!(handle, 0);
     assert_eq!(reg.staging_total_bytes(), 0);
+    assert!(reg.active_players_resident_bytes() >= TINY_444_OGV.len() + 32 * 32 * 4);
+    assert!(reg.close_player(handle));
+    assert_eq!(reg.active_players_resident_bytes(), 0);
 }

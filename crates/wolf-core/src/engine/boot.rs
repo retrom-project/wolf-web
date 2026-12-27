@@ -164,7 +164,7 @@ impl WolfEngine {
         boot_cfg.render_scale = Some(self.render_scale);
         let mut fresh = Self::boot(assets, saves, boot_cfg)?;
         fresh.config.render_scale = self.config.render_scale;
-        fresh.world.text_hook = prev_text_hook;
+        fresh.world.set_text_hook(prev_text_hook);
         // Sys[120] (`ﾘｾｯﾄ履歴`): `0` fresh boot, `2` returned via `[タイトル画面へ]` (`op=174`).
         fresh.world.systems.set_number(120, 2);
         *self = fresh;
@@ -401,30 +401,21 @@ pub(super) fn apply_boot_system_defaults(
 
     // Official WOLF key/gamepad display labels (SysS[1..=6], IDA `sub_9A57D0` / `0x7c23d8`).
     for (slot, label) in [
-        (1i32, "Z"),
-        (2, "X"),
-        (3, "C"),
-        (
-            4,
-            crate::world::wolf_pad_button_label_localized(301, world.ascii_ui_labels),
-        ),
-        (
-            5,
-            crate::world::wolf_pad_button_label_localized(302, world.ascii_ui_labels),
-        ),
-        (
-            6,
-            crate::world::wolf_pad_button_label_localized(303, world.ascii_ui_labels),
-        ),
+        (1i32, std::borrow::Cow::Borrowed("Z")),
+        (2, std::borrow::Cow::Borrowed("X")),
+        (3, std::borrow::Cow::Borrowed("C")),
+        (4, world.resolve_pad_button_label(301)),
+        (5, world.resolve_pad_button_label(302)),
+        (6, world.resolve_pad_button_label(303)),
     ] {
         if overwrite {
-            world.systems.strings.insert(slot, label.to_owned());
+            world.systems.strings.insert(slot, label.into_owned());
         } else {
             world
                 .systems
                 .strings
                 .entry(slot)
-                .or_insert_with(|| label.to_owned());
+                .or_insert_with(|| label.into_owned());
         }
     }
 

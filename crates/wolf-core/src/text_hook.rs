@@ -332,6 +332,41 @@ impl TextHook {
         changed.then_some(out)
     }
 
+    /// Localizes an engine-synthesized WOLF gamepad button label (`SysS[4..=6]`, codes `301..=320`)
+    /// when this translation hook is active:
+    /// 1. Exact lookup of `"ボタン<N>"` (or `"Button <N>"` when `ascii_ui_labels` is `true`),
+    /// 2. Locale-agnostic stem lookup of `"ボタン"` -> `format!("{translated_stem}{n}")`,
+    /// 3. Fallback `"Button <N>"` matching native non-Japanese `Game.exe` (`0x7c23d8`).
+    pub fn resolve_pad_button_label(&self, code: i32, ascii_ui_labels: bool) -> Option<String> {
+        if !self.active || !(301..=320).contains(&code) {
+            return None;
+        }
+        let ascii_label = crate::world::wolf_pad_button_label_localized(code, true);
+        if ascii_ui_labels {
+            if let Some(exact) = self.resolve_text(ascii_label)
+                && !exact.trim().is_empty()
+            {
+                return Some(exact);
+            }
+            return Some(ascii_label.to_owned());
+        }
+        let jp_label = crate::world::wolf_pad_button_label_localized(code, false);
+        if let Some(exact) = self.resolve_text(jp_label)
+            && !exact.trim().is_empty()
+            && exact.trim() != jp_label
+        {
+            return Some(exact);
+        }
+        if let Some(stem_raw) = self.resolve_text("ボタン") {
+            let stem = stem_raw.trim();
+            if !stem.is_empty() && stem != "ボタン" {
+                let n = code - 300;
+                return Some(format!("{stem}{n}"));
+            }
+        }
+        Some(ascii_label.to_owned())
+    }
+
     /// Resolves display text using WOLF's read-only fallback hierarchy:
     /// 1. Exact match (`by_text` -> `speakers`, plus `\r\n` normalization)
     /// 2. Trimmed match (preserving leading/trailing whitespace)
@@ -917,3 +952,5 @@ fn is_non_dialogue_slice_input(text: &str) -> bool {
 mod slice_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ui_label_tests;

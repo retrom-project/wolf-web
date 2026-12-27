@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::database_mutate::is_db_oob_error;
 use super::expansion::expansion_key_for_string_addr;
 use super::{
@@ -315,18 +317,18 @@ impl WorldState {
         self.systems.set_number(150, 0);
         self.systems.set_number(163, 1);
         for (slot, label) in [
-            (1_i32, "Z"),
-            (2, "X"),
-            (3, "C"),
-            (4, "ボタン1"),
-            (5, "ボタン2"),
-            (6, "ボタン3"),
-            (52, "Data/"),
-            (73, "BasicData"),
-            (76, "Japanese"),
+            (1_i32, Cow::Borrowed("Z")),
+            (2, Cow::Borrowed("X")),
+            (3, Cow::Borrowed("C")),
+            (4, self.resolve_pad_button_label(301)),
+            (5, self.resolve_pad_button_label(302)),
+            (6, self.resolve_pad_button_label(303)),
+            (52, Cow::Borrowed("Data/")),
+            (73, Cow::Borrowed("BasicData")),
+            (76, Cow::Borrowed("Japanese")),
         ] {
             if self.systems.string(slot).is_empty() {
-                let _ = self.systems.set_string(slot, label.to_owned());
+                let _ = self.systems.set_string(slot, label.into_owned());
             }
         }
     }
@@ -462,16 +464,42 @@ impl WorldState {
         Ok(())
     }
 
+    /// Resolves the engine-synthesized gamepad button display label for `code` (`301..=320`),
+    /// honoring an active [`crate::text_hook::TextHook`] before falling back to
+    /// [`wolf_pad_button_label_localized`].
+    pub fn resolve_pad_button_label(&self, code: i32) -> Cow<'static, str> {
+        if let Some(mapped) = self
+            .text_hook
+            .as_deref()
+            .and_then(|hook| hook.resolve_pad_button_label(code, self.ascii_ui_labels))
+        {
+            return Cow::Owned(mapped);
+        }
+        Cow::Borrowed(wolf_pad_button_label_localized(code, self.ascii_ui_labels))
+    }
+
+    /// Refreshes `SysS[4..=6]` gamepad button display labels from `Sys[55..=57]` (`301..=320`)
+    /// so mounting or clearing a [`crate::text_hook::TextHook`] takes effect immediately even when
+    /// scripts read `SysS[4..=6]` without rewriting `Sys[55..=57]`.
+    pub fn refresh_pad_binding_labels(&mut self) {
+        for sys_idx in 55..=57 {
+            let code = self.systems.number(sys_idx);
+            if (301..=320).contains(&code) {
+                self.sync_binding_label(sys_idx, code);
+            }
+        }
+    }
+
     /// Synchronizes `SysS[1..=6]` (`キー/パッド設定表示名`) from a `Sys[52..=57]` key/pad code.
     pub fn sync_binding_label(&mut self, sys_idx: i32, code: i32) {
         let label = if (52..=54).contains(&sys_idx) && (100..=355).contains(&code) {
-            wolf_dik_key_label((code - 100) as u8)
+            Cow::Borrowed(wolf_dik_key_label((code - 100) as u8))
         } else if (55..=57).contains(&sys_idx) && (301..=320).contains(&code) {
-            wolf_pad_button_label_localized(code, self.ascii_ui_labels)
+            self.resolve_pad_button_label(code)
         } else {
             return;
         };
-        let _ = self.systems.set_string(sys_idx - 51, label.to_owned());
+        let _ = self.systems.set_string(sys_idx - 51, label.into_owned());
     }
 
     /// Returns effective behavior version (`動作バージョン調整`, `Game.exe` `dword_A8890C`),

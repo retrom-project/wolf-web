@@ -36,6 +36,11 @@ pub(super) struct BakedFilterCache {
 }
 
 impl BakedFilterCache {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
     #[cfg(test)]
     pub(super) fn stats(&self) -> (u64, u64, usize) {
         (self.hits, self.misses, self.entries.len())

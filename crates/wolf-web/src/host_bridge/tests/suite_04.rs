@@ -551,3 +551,258 @@ fn image_dimensions_stages_raw_bytes_for_single_pass_scene_texture_upload() {
     let shot = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
     assert_eq!(shot.pixel(0, 0), Some([255, 64, 32, 255]));
 }
+
+fn make_solid_png_bytes(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut img = RgbaImage::blank(w, h).unwrap();
+    for y in 0..h {
+        for x in 0..w {
+            img.set_pixel(x, y, rgba);
+        }
+    }
+    encode_png(&img).unwrap()
+}
+
+fn make_portrait_test_scene(w: f32, h: f32, invert: bool) -> RenderScene {
+    use wolf_core::render_scene::{
+        BlendMode, ConversionFilterOp, DrawQuad, PictureFilter, QuadGeometry, RenderLayer, UvRect,
+    };
+
+    let mut scene = RenderScene::new(16, 16);
+    if invert {
+        let mut pf = PictureFilter::new();
+        pf.push(ConversionFilterOp::Invert);
+        scene.picture_conversion_filters.insert(1, pf);
+    }
+    scene.quads.push(DrawQuad {
+        layer: RenderLayer::for_picture_id(1),
+        texture: TextureRef::ImagePath("Picture/portrait.png".to_owned()),
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: w,
+            height: h,
+        },
+        uv: UvRect::FULL,
+        rotation: 0.0,
+        blend: BlendMode::Normal,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        masked: false,
+    });
+    scene
+}
+
+#[test]
+fn issue_142_same_session_remount_invalidates_image_texture_baked_filter_and_overlay_caches() {
+    use wolf_vfs::MemorySource;
+
+    let red_4x3 = make_solid_png_bytes(4, 3, [255, 0, 0, 255]);
+    let blue_2x2 = make_solid_png_bytes(2, 2, [0, 0, 255, 255]);
+
+    let mut bridge = WebHostBridge::new("scope:issue-142-img", 22_050).unwrap();
+
+    // Mount 1: red 4x3 image + baked Invert filter cache entry.
+    bridge
+        .mount_sources(
+            vec![(
+                "Data/Picture/portrait.png".to_owned(),
+                Arc::new(MemorySource::new(red_4x3.clone())),
+            )],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        bridge.image_dimensions("Picture/portrait.png").unwrap(),
+        [4, 3]
+    );
+    bridge
+        .render_scene(make_portrait_test_scene(4.0, 3.0, false))
+        .unwrap();
+    let shot1 = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    assert_eq!(shot1.pixel(0, 0), Some([255, 0, 0, 255]));
+    assert_eq!(shot1.pixel(3, 2), Some([255, 0, 0, 255]));
+
+    bridge
+        .render_scene(make_portrait_test_scene(4.0, 3.0, true))
+        .unwrap();
+    let shot1_inv = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    assert_eq!(shot1_inv.pixel(0, 0), Some([0, 255, 255, 255]));
+
+    // Mount 2 (same session): replace same path with blue 2x2 -> dims AND pixels must update.
+    bridge
+        .mount_sources(
+            vec![(
+                "Data/Picture/portrait.png".to_owned(),
+                Arc::new(MemorySource::new(blue_2x2.clone())),
+            )],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        bridge.image_dimensions("Picture/portrait.png").unwrap(),
+        [2, 2]
+    );
+    bridge
+        .render_scene(make_portrait_test_scene(2.0, 2.0, false))
+        .unwrap();
+    let shot2 = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    assert_eq!(shot2.pixel(0, 0), Some([0, 0, 255, 255]));
+    assert_eq!(shot2.pixel(1, 1), Some([0, 0, 255, 255]));
+
+    // Inverted filter must re-bake from the new blue 2x2 image -> yellow [255, 255, 0, 255].
+    bridge
+        .render_scene(make_portrait_test_scene(2.0, 2.0, true))
+        .unwrap();
+    let shot2_inv = decode_image(&bridge.screenshot_png().unwrap()).unwrap();
+    assert_eq!(shot2_inv.pixel(0, 0), Some([255, 255, 0, 255]));
+
+    // Mount 3 & 4 (patch overlay toggle): base red + patch blue -> blue, then base only -> red.
+    let base_and_patch = || {
+        vec![
+            (
+                "Data/Picture/portrait.png".to_owned(),
+                Arc::new(MemorySource::new(red_4x3.clone())) as Arc<dyn RandomAccessSource>,
+            ),
+            (
+                "patch_cn/Data/Picture/portrait.png".to_owned(),
+                Arc::new(MemorySource::new(blue_2x2.clone())) as Arc<dyn RandomAccessSource>,
+            ),
+        ]
+    };
+    bridge
+        .mount_sources(base_and_patch(), &["patch_cn".to_owned()])
+        .unwrap();
+    assert_eq!(
+        bridge.image_dimensions("Picture/portrait.png").unwrap(),
+        [2, 2]
+    );
+    bridge
+        .render_scene(make_portrait_test_scene(2.0, 2.0, false))
+        .unwrap();
+    assert_eq!(
+        decode_image(&bridge.screenshot_png().unwrap())
+            .unwrap()
+            .pixel(0, 0),
+        Some([0, 0, 255, 255])
+    );
+
+    bridge.mount_sources(base_and_patch(), &[]).unwrap();
+    assert_eq!(
+        bridge.image_dimensions("Picture/portrait.png").unwrap(),
+        [4, 3]
+    );
+    bridge
+        .render_scene(make_portrait_test_scene(4.0, 3.0, false))
+        .unwrap();
+    assert_eq!(
+        decode_image(&bridge.screenshot_png().unwrap())
+            .unwrap()
+            .pixel(0, 0),
+        Some([255, 0, 0, 255])
+    );
+}
+
+#[test]
+fn issue_142_same_session_remount_invalidates_sab_video_dialog_and_vfs_font_caches() {
+    use wolf_vfs::MemorySource;
+
+    let red_4x3 = make_solid_png_bytes(4, 3, [255, 0, 0, 255]);
+    let blue_2x2 = make_solid_png_bytes(2, 2, [0, 0, 255, 255]);
+    let make_sab_source = |bytes: Vec<u8>, cache: Arc<SharedBlockCache>| {
+        let shared = Arc::new(bytes);
+        Arc::new(crate::SabRandomAccessSource::with_shared_cache(
+            0,
+            shared.len() as u64,
+            Arc::new(crate::FnRangeReader(move |offset: u64, out: &mut [u8]| {
+                let start = usize::try_from(offset).unwrap_or(shared.len());
+                if start >= shared.len() {
+                    return Ok(0);
+                }
+                let n = out.len().min(shared.len() - start);
+                out[..n].copy_from_slice(&shared[start..start + n]);
+                Ok(n)
+            })),
+            cache,
+        )) as Arc<dyn RandomAccessSource>
+    };
+
+    let mut bridge = WebHostBridge::new("scope:issue-142-aux", 22_050).unwrap();
+    let host_font = suite_02::build_named_minimal_ttf_with_advance("HostFallbackOnly", 'H', 500);
+    bridge.register_font_bytes(host_font, None).unwrap();
+    assert_eq!(bridge.font_face_count(), 1);
+
+    let sab_cache = Arc::clone(bridge.sab_cache());
+    let vfs_font_a = suite_02::build_named_minimal_ttf_with_advance("VfsMountFontA", 'A', 500);
+    bridge
+        .mount_sources(
+            vec![
+                (
+                    "Data/Picture/portrait.png".to_owned(),
+                    make_sab_source(red_4x3, Arc::clone(&sab_cache)),
+                ),
+                (
+                    "Data/Font/GameFont.ttf".to_owned(),
+                    Arc::new(MemorySource::new(vfs_font_a)),
+                ),
+                (
+                    "Data/Video/intro.ogv".to_owned(),
+                    Arc::new(MemorySource::new(b"OggS1234".to_vec())),
+                ),
+            ],
+            &[],
+        )
+        .unwrap();
+
+    assert_eq!(bridge.autoload_vfs_fonts(), 1);
+    assert_eq!(bridge.font_face_count(), 2);
+    assert_eq!(
+        bridge.image_dimensions("Picture/portrait.png").unwrap(),
+        [4, 3]
+    );
+    assert!(bridge.sab_cache().stats().blocks > 0);
+    bridge.open_video_stream(7, "Video/intro.ogv").unwrap();
+    assert_eq!(bridge.video_streams.len(), 1);
+    let _ = bridge.request_text_input("Name", "", Some(8), false, true);
+
+    // Mount 2 reuses `file_id = 0` on the shared SAB block cache and replaces the VFS font.
+    let vfs_font_b = suite_02::build_named_minimal_ttf_with_advance("VfsMountFontB", 'B', 700);
+    bridge
+        .mount_sources(
+            vec![
+                (
+                    "Data/Picture/portrait.png".to_owned(),
+                    make_sab_source(blue_2x2, Arc::clone(&sab_cache)),
+                ),
+                (
+                    "Data/Font/GameFont.ttf".to_owned(),
+                    Arc::new(MemorySource::new(vfs_font_b)),
+                ),
+            ],
+            &[],
+        )
+        .unwrap();
+
+    assert_eq!(bridge.sab_cache().stats().blocks, 0);
+    assert_eq!(bridge.video_streams.len(), 0);
+    assert!(bridge.take_pending_text_input().is_none());
+    assert_eq!(bridge.font_face_count(), 1);
+    assert!(bridge.font_bank.find_family("VfsMountFontA").is_none());
+    assert!(bridge.font_bank.find_family("HostFallbackOnly").is_some());
+
+    assert_eq!(bridge.autoload_vfs_fonts(), 1);
+    assert_eq!(bridge.font_face_count(), 2);
+    assert!(bridge.font_bank.find_family("VfsMountFontB").is_some());
+    assert_eq!(
+        bridge.image_dimensions("Picture/portrait.png").unwrap(),
+        [2, 2]
+    );
+    bridge
+        .render_scene(make_portrait_test_scene(2.0, 2.0, false))
+        .unwrap();
+    assert_eq!(
+        decode_image(&bridge.screenshot_png().unwrap())
+            .unwrap()
+            .pixel(0, 0),
+        Some([0, 0, 255, 255])
+    );
+}

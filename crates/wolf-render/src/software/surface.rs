@@ -280,6 +280,22 @@ impl SoftwareTextureStore {
             .retain(|k, _| !matches!(k, TextureRef::DynamicRgba { .. }));
     }
 
+    /// Removes all cached screen and map capture textures (e.g., on reset / `ReturnToTitle`).
+    pub fn clear_captures(&mut self) {
+        self.textures.retain(|k, _| {
+            !matches!(
+                k,
+                TextureRef::ScreenCapture { .. } | TextureRef::MapCapture { .. }
+            )
+        });
+    }
+
+    /// Removes all cached textures (including static `ImagePath`, dynamic text, captures, videos,
+    /// gradients, and dynamic RGBA images) so a same-session VFS remount never serves stale pixels.
+    pub fn clear(&mut self) {
+        self.textures.clear();
+    }
+
     pub fn resolve(&self, key: &TextureRef) -> Result<Cow<'_, SoftwareTexture>, RenderError> {
         if let Some(tex) = self.textures.get(key) {
             return Ok(Cow::Borrowed(tex));

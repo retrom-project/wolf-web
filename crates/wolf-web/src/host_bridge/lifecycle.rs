@@ -162,6 +162,10 @@ impl WebHostBridge {
         sources: Vec<(String, Arc<dyn RandomAccessSource>)>,
         overlay_roots: &[String],
     ) -> Result<MountSummary, WebHostError> {
+        // Drop any cached 64 KiB SAB blocks before reading new archive headers so same-session
+        // remounts reusing `file_id = 0..N` never hit blocks from the previous mount.
+        self.sab_cache.clear();
+
         let norm_overlays = normalize_overlay_roots(overlay_roots);
         let (base_entries, overlay_buckets) = partition_mount_sources(sources, &norm_overlays);
 
@@ -184,6 +188,7 @@ impl WebHostBridge {
         self.assets.set_vfs(vfs);
         self.engine = None;
         self.render_scale = 1;
+        self.clear_vfs_autoloaded_fonts();
         self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
         self.glyph_fallback_needed =
             !self.fallback_font_registered && self.text_hook_font_priority();
@@ -191,20 +196,28 @@ impl WebHostBridge {
         self.vfs_autoloaded_font_faces = 0;
         self.exit_requested = false;
         self.last_active_map_id = None;
+        self.last_scene = RenderScene::new(self.viewport[0], self.viewport[1]);
         self.se_pcm_cache.clear();
         self.encoded_audio_cache.clear();
         self.tracked_voices.clear();
         self.active_midi_voice_id = None;
         self.pending_midi = None;
         self.mixer.stop_all();
-        self.renderer.reset_captures();
+        self.renderer.reset_for_remount();
         self.captured_scenes.clear();
         self.captured_map_scenes.clear();
         self.gpu_text_textures.clear();
+        self.gpu_video_textures.clear();
+        self.video_streams.clear();
         self.animated_text_steps.clear();
         self.assets.set_pixel_surface(None, 1);
         self.has_rendered_frame = false;
+        self.pending_text_input = None;
+        self.active_text_input_dialog_id = None;
+        self.completed_text_inputs.clear();
+        self.pending_video_commands.clear();
         self.pending_haptic_commands.clear();
+        self.pending_stuck_reports.clear();
 
         Ok(MountSummary {
             version,

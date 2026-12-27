@@ -835,3 +835,42 @@ fn resize_during_async_recovery_immediately_reconfigures_rebuilt_gpu_surface() {
     assert_eq!([decoded.width, decoded.height], [32, 24]);
     assert_eq!(decoded.pixel(28, 20), Some([80, 180, 90, 255]));
 }
+
+#[test]
+fn reset_for_remount_evicts_static_images_and_captures_across_software_and_simulated_gpu() {
+    for mut renderer in [
+        WebRenderer::new_software(),
+        WebRenderer::SimulatedGpu(Box::new(test_fixtures::SimulatedGpuTarget::new(
+            RenderBackendKind::WebGl2,
+            test_fixtures::SimulatedRecoveryPolicy::RebuildSameBackend {
+                succeed_on_attempt: 1,
+            },
+        ))),
+    ] {
+        let img_key = TextureRef::ImagePath("Picture/portrait.png".into());
+        let txt_key = TextureRef::DynamicText {
+            picture_id: 1,
+            revision: 1,
+        };
+        renderer
+            .upload_rgba_texture(img_key.clone(), 4, 3, &[255, 0, 0, 255].repeat(12))
+            .unwrap();
+        renderer
+            .upload_rgba_texture(txt_key.clone(), 2, 2, &[0, 255, 0, 255].repeat(4))
+            .unwrap();
+        renderer.capture_screen(1).unwrap();
+        let cap_key = TextureRef::ScreenCapture { capture_id: 1 };
+
+        // `reset_captures()` keeps static images for intra-mount `ReturnToTitle`.
+        renderer.reset_captures();
+        assert!(renderer.has_texture(&img_key));
+        assert!(!renderer.has_texture(&txt_key));
+        assert!(!renderer.has_texture(&cap_key));
+
+        // `reset_for_remount()` evicts static images as well so same-path remounts reload fresh bytes.
+        renderer.reset_for_remount();
+        assert!(!renderer.has_texture(&img_key));
+        assert!(!renderer.has_texture(&txt_key));
+        assert!(!renderer.has_texture(&cap_key));
+    }
+}

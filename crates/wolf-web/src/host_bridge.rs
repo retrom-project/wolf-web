@@ -25,7 +25,7 @@ use wolf_core::host::{
 };
 use wolf_core::render_scene::{RenderScene, TextureRef};
 use wolf_core::text_hook::TextHook;
-use wolf_media::{AudioClip, FontBank, RustySynthMidi, SoftwareMixer, VoiceId};
+use wolf_media::{AudioClip, FontBank, FontId, RustySynthMidi, SoftwareMixer, VoiceId};
 use wolf_render::software::SoftwareTexture;
 use wolf_vfs::{WolfVersionInfo, WolfVfs};
 
@@ -197,6 +197,9 @@ pub struct WebHostBridge {
     vfs_fonts_autoloaded: bool,
     /// Number of bundled VFS font faces autoloaded for the current mount.
     vfs_autoloaded_font_faces: usize,
+    /// Registered [`FontId`]s belonging to bundled VFS fonts from the current mount so a
+    /// same-session remount evicts stale game/patch fonts without touching host-registered fonts.
+    vfs_autoloaded_font_ids: BTreeSet<FontId>,
     next_dialog_id: u32,
     pending_text_input: Option<TextInputRequest>,
     active_text_input_dialog_id: Option<u32>,
@@ -296,6 +299,7 @@ impl WebHostBridge {
             glyph_fallback_needed: false,
             vfs_fonts_autoloaded: false,
             vfs_autoloaded_font_faces: 0,
+            vfs_autoloaded_font_ids: BTreeSet::new(),
             next_dialog_id: 1,
             pending_text_input: None,
             active_text_input_dialog_id: None,

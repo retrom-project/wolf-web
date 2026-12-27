@@ -8,6 +8,7 @@
 mod cache;
 mod metrics;
 mod raster;
+mod retain;
 mod sc_priority;
 
 use std::collections::HashMap;

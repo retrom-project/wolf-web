@@ -351,6 +351,7 @@ impl WebHostBridge {
             }
             match self.register_font_bytes_internal(plain, None, false) {
                 Ok(ids) => {
+                    self.vfs_autoloaded_font_ids.extend(ids.iter().copied());
                     if let Some(&first_id) = ids.first() {
                         register_vfs_font_path_aliases(&mut self.font_bank, &path, first_id);
                         self.bind_unbound_game_config_fonts();
@@ -368,6 +369,21 @@ impl WebHostBridge {
         self.vfs_fonts_autoloaded = true;
         self.vfs_autoloaded_font_faces = loaded;
         loaded
+    }
+
+    /// Evict bundled VFS fonts loaded for the prior mount, unbind non-pinned game font slots, and
+    /// clear the glyph bitmap cache while preserving host-registered overlay/fallback fonts.
+    pub(super) fn clear_vfs_autoloaded_fonts(&mut self) {
+        if !self.vfs_autoloaded_font_ids.is_empty() {
+            let vfs_ids = std::mem::take(&mut self.vfs_autoloaded_font_ids);
+            self.font_bank.retain_faces(|id| !vfs_ids.contains(&id));
+        }
+        for slot in 0..WOLF_FONT_SLOT_COUNT {
+            if !self.pinned_font_slots.contains(&slot) {
+                self.font_bank.unbind_slot(slot);
+            }
+        }
+        self.font_bank.clear_cache();
     }
 
     /// Synchronize WOLF Pro runtime font overrides (`SysS[62..=65]` + `SysS[67]`) into

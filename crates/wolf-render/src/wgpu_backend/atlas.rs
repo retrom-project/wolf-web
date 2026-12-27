@@ -503,6 +503,18 @@ impl ShelfTextureAtlas {
         }
     }
 
+    pub(super) fn clear_all_pages(&mut self) {
+        let mut dropped = 0u64;
+        for slot in &mut self.pages {
+            if slot.take().is_some() {
+                dropped = dropped.saturating_add(1);
+            }
+        }
+        self.pages.clear();
+        self.needs_compaction = false;
+        self.page_resets = self.page_resets.saturating_add(dropped);
+    }
+
     pub(super) fn replace_page(&mut self, page_index: usize, new_page: AtlasPage) {
         if let Some(slot) = self.pages.get_mut(page_index) {
             *slot = Some(new_page);

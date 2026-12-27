@@ -46,6 +46,15 @@ impl SoftwareRenderer {
         }
     }
 
+    /// Clears all cached CPU-baked conversion filter textures (e.g., on same-session VFS remount).
+    pub fn clear_baked_filters(&mut self) {
+        let mut guard = self
+            .baked_filter_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
+
     #[cfg(test)]
     fn baked_filter_cache_stats(&self) -> (u64, u64, usize) {
         let guard = self

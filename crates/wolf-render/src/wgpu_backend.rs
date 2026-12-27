@@ -106,6 +106,7 @@ pub struct WgpuCompositor {
     baked_filters: BakedFilterCache<GpuTextureEntry>,
     dynamic_hashes: BTreeMap<u64, (u32, u32, u64)>,
     last_mask_ops: Vec<ScreenMaskOp>,
+    mask_dirty: bool,
 }
 
 impl WgpuCompositor {
@@ -204,6 +205,7 @@ impl WgpuCompositor {
             baked_filters: BakedFilterCache::default(),
             dynamic_hashes: BTreeMap::new(),
             last_mask_ops: Vec::new(),
+            mask_dirty: false,
         };
         compositor.upload_rgba_texture(device, queue, TextureRef::SolidWhite, 1, 1, &[255; 4]);
         compositor
@@ -237,6 +239,7 @@ impl WgpuCompositor {
         self.last_active_is_a = true;
         self.offscreen_holds_last_scene = false;
         self.last_mask_ops.clear();
+        self.mask_dirty = false;
     }
 
     /// Configures whether eligible small textures (`<= 128×128`) pack into the dynamic shelf atlas.

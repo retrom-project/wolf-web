@@ -1,4 +1,5 @@
 use super::regex::{wolf_regex_find_all_captures, wolf_regex_replace, wolf_regex_search};
+use super::slice_hook::is_neutral_slice_text;
 use super::text_utils::{
     normalize_virtual_save_path, reject_protected_write_path, replace_bounded,
     resolve_vfs_candidate, split_first_char, split_first_line, split_last_char,
@@ -183,26 +184,47 @@ impl WorldState {
             0x000 => {
                 // Strip special WOLF rich-text control codes (`0x40000`/`0x40001`/`0x40002`,
                 // WOLF 3.72 `sub_9F6850` -> `sub_424440` + `sub_93F4B0` on `ver >= 356`, #45).
+                let src_translated = self.is_122_source_translated(cmd, source_mode, 0, 2, ctx);
                 let src_text = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                 let escape_backslashes = self.effective_behavior_version() >= 356;
                 let stripped = strip_wolf_special_codes(&src_text, escape_backslashes);
                 check_string_limit(&stripped)?;
-                self.write_122_destination(dst_raw, stripped, ctx)
+                self.write_122_destination(dst_raw, stripped, ctx)?;
+                if src_translated
+                    && let Ok(dst_var) = decode_string_address(dst_raw, ctx.common_event)
+                {
+                    self.translated_string_vars.insert(dst_var);
+                }
+                Ok(())
             }
             0x100 => {
                 // Consume last 1 UTF-8 character (`0x40100`/`0x40101`/`0x40102`,
                 // GamePro `0x9fe61f..0x9fe806`: `に↓から最後1文字切り出し(+↓文ｶｯﾄ)`):
                 // writes the trailing character into `dst_raw`, and when the source is a
-                // consumable string variable (`source_mode == 1`), writes the remaining
-                // prefix back into `src_var`.
+                // consumable string variable (`source_mode == 1` or indirect `2`), writes the
+                // remaining prefix back into `src_var`.
                 let (src_text, src_var) = self.read_122_consumable_source(cmd, source_mode, ctx)?;
+                let src_translated = match src_var {
+                    Some(var) => self.translated_string_vars.contains(&var),
+                    None => self.is_122_source_translated(cmd, source_mode, 0, 2, ctx),
+                };
                 let (prefix, last) = split_last_char(&src_text);
                 let prefix = prefix.to_owned();
                 let last = last.to_owned();
                 if let Some(var) = src_var {
                     self.write_string_with_ctx(var, prefix, ctx)?;
+                    self.active_slice_vars.insert(var);
+                    if src_translated {
+                        self.translated_string_vars.insert(var);
+                    }
                 }
-                self.write_122_destination(dst_raw, last, ctx)
+                self.write_122_destination(dst_raw, last, ctx)?;
+                if src_translated
+                    && let Ok(dst_var) = decode_string_address(dst_raw, ctx.common_event)
+                {
+                    self.translated_string_vars.insert(dst_var);
+                }
+                Ok(())
             }
             0x200 => {
                 // WOLF 2.x/3.5+ Special Query (`0x40200`, IDA `kalwud_372` `sub_A14BB0`).
@@ -234,6 +256,10 @@ impl WorldState {
                 // untouched and writes `"<<NotFound>>"` to `dst_raw` (fixes `Itsuka Mita Yume`
                 // `CE#941` & `RIMWING` `CE#92` infinite loops!).
                 let (src_text, src_var) = self.read_122_consumable_source(cmd, source_mode, ctx)?;
+                let src_translated = match src_var {
+                    Some(var) => self.translated_string_vars.contains(&var),
+                    None => self.is_122_source_translated(cmd, source_mode, 0, 2, ctx),
+                };
                 let delim_mode = (flags >> 4) & 0x0F;
                 let delim = self.resolve_122_source(cmd, delim_mode, 1, 3, ctx)?;
                 if !delim.is_empty()
@@ -243,8 +269,18 @@ impl WorldState {
                     let tail = src_text[pos + delim.len()..].to_owned();
                     if let Some(var) = src_var {
                         self.write_string_with_ctx(var, tail, ctx)?;
+                        self.active_slice_vars.insert(var);
+                        if src_translated {
+                            self.translated_string_vars.insert(var);
+                        }
                     }
-                    return self.write_122_destination(dst_raw, head, ctx);
+                    self.write_122_destination(dst_raw, head, ctx)?;
+                    if src_translated
+                        && let Ok(dst_var) = decode_string_address(dst_raw, ctx.common_event)
+                    {
+                        self.translated_string_vars.insert(dst_var);
+                    }
+                    return Ok(());
                 }
                 self.write_122_destination(dst_raw, "<<NotFound>>".to_owned(), ctx)
             }
@@ -499,14 +535,9 @@ impl WorldState {
         let source_mode = flags & 0x0F;
         match op {
             0x000 => {
-                // Set (propagate pre-slice translated marker when copying an already-translated
-                // string variable directly, e.g. inside custom tag parsers like `\w[20]`).
-                let src_translated = source_mode == 1
-                    && cmd
-                        .args
-                        .get(2)
-                        .and_then(|&raw| decode_string_address(raw, ctx.common_event).ok())
-                        .is_some_and(|addr| self.translated_string_vars.contains(&addr));
+                // Set (propagate pre-slice translated marker across direct, indirect, and
+                // literal-expanded translated string variable copies).
+                let src_translated = self.is_122_source_translated(cmd, source_mode, 0, 2, ctx);
                 let val = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                 self.write_122_destination(dst_raw, val, ctx)?;
                 if src_translated
@@ -517,27 +548,57 @@ impl WorldState {
                 Ok(())
             }
             0x100 => {
-                // Append
+                // Append (preserve/propagate translated marker when appending translated content
+                // onto an empty or already-translated variable, or neutral whitespace/controls
+                // onto an already-translated variable; clear on mixed untranslated text).
+                let dst_var = decode_string_address(dst_raw, ctx.common_event).ok();
+                let dst_was_translated =
+                    dst_var.is_some_and(|var| self.translated_string_vars.contains(&var));
+                let rhs_translated = self.is_122_source_translated(cmd, source_mode, 0, 2, ctx);
                 let rhs = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                 let mut current = self.read_122_destination_text(dst_raw, ctx)?;
+                let old_empty = current.is_empty();
                 if current.len().saturating_add(rhs.len()) > MAX_STRING_BYTES {
                     return Err(WorldError::StringLimit {
                         limit: MAX_STRING_BYTES,
                     });
                 }
+                let keep_translated = (old_empty && rhs_translated)
+                    || (dst_was_translated && (rhs_translated || is_neutral_slice_text(&rhs)));
                 current.push_str(&rhs);
-                self.write_122_destination(dst_raw, current, ctx)
+                self.write_122_destination(dst_raw, current, ctx)?;
+                if keep_translated && let Some(var) = dst_var {
+                    self.translated_string_vars.insert(var);
+                }
+                Ok(())
             }
             0x200 => {
-                // First line (non-destructive)
-                let src = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                // First line (non-destructive): pre-translate multi-line dialogue read-only
+                // without mutating the source, and propagate translated marker to destination.
+                let mut src_translated = self.is_122_source_translated(cmd, source_mode, 0, 2, ctx);
+                let mut src = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
+                if !src_translated
+                    && let Some(translated) = self.try_translate_slice_source(&src, true)
+                {
+                    src = translated;
+                    src_translated = true;
+                }
                 let (line, _) = split_first_line(&src);
-                self.write_122_destination(dst_raw, line.to_owned(), ctx)
+                self.write_122_destination(dst_raw, line.to_owned(), ctx)?;
+                if src_translated
+                    && let Ok(dst_var) = decode_string_address(dst_raw, ctx.common_event)
+                {
+                    self.translated_string_vars.insert(dst_var);
+                }
+                Ok(())
             }
             0x300 => self.execute_122_consume_slice(cmd, source_mode, dst_raw, ctx, true),
             0x400 => self.execute_122_consume_slice(cmd, source_mode, dst_raw, ctx, false),
             0x800 => {
                 // Remove all occurrences (restarting from 0 so newly formed matches also collapse)
+                let dst_var = decode_string_address(dst_raw, ctx.common_event).ok();
+                let was_translated =
+                    dst_var.is_some_and(|var| self.translated_string_vars.contains(&var));
                 let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                 let mut current = self.read_122_destination_text(dst_raw, ctx)?;
                 if !pattern.is_empty() {
@@ -545,12 +606,20 @@ impl WorldState {
                         current.replace_range(pos..pos + pattern.len(), "");
                     }
                 }
-                self.write_122_destination(dst_raw, current, ctx)
+                self.write_122_destination(dst_raw, current, ctx)?;
+                if was_translated && let Some(var) = dst_var {
+                    self.translated_string_vars.insert(var);
+                }
+                Ok(())
             }
             0x900 => {
                 // Replace all occurrences of pattern (`strings[0]`/`args[2]`) with replacement (`strings[1]`/`args[3]`)
+                let dst_var = decode_string_address(dst_raw, ctx.common_event).ok();
+                let was_translated =
+                    dst_var.is_some_and(|var| self.translated_string_vars.contains(&var));
                 let pattern = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                 let rep_mode = (flags >> 4) & 0x0F;
+                let rep_translated = self.is_122_source_translated(cmd, rep_mode, 1, 3, ctx);
                 let replacement = self.resolve_122_source(cmd, rep_mode, 1, 3, ctx)?;
                 let current = self.read_122_destination_text(dst_raw, ctx)?;
                 let replaced = if pattern.is_empty() {
@@ -558,7 +627,14 @@ impl WorldState {
                 } else {
                     replace_bounded(&current, &pattern, &replacement)?
                 };
-                self.write_122_destination(dst_raw, replaced, ctx)
+                self.write_122_destination(dst_raw, replaced, ctx)?;
+                if was_translated
+                    && (rep_translated || is_neutral_slice_text(&replacement))
+                    && let Some(var) = dst_var
+                {
+                    self.translated_string_vars.insert(var);
+                }
+                Ok(())
             }
             0xA00 | 0xB00 => {
                 // Slice before (`0xA00`) or after (`0xB00`) delimiter; `<<NotFound>>` if absent.
@@ -663,18 +739,7 @@ impl WorldState {
                         opcode: 122,
                         reason: format!("missing 122 indirect/numeric source at args[{arg_idx}]"),
                     })?;
-                let ptr = if let Some(db_addr) = DatabaseAddress::decode(raw_val) {
-                    match self.databases.read_value(db_addr) {
-                        Ok(DatabaseValue::Number(n)) => n,
-                        _ => raw_val,
-                    }
-                } else if decode_string_address(raw_val, ctx.common_event).is_ok() {
-                    raw_val
-                } else if let Ok(num_addr) = decode_numeric_address(raw_val, ctx.common_event) {
-                    self.read_number(num_addr, ctx).unwrap_or(0)
-                } else {
-                    raw_val
-                };
+                let ptr = self.resolve_122_mode2_ptr(raw_val, ctx);
                 // 2) Dereference `ptr` strictly as a STRING variable without expansion.
                 // Native WOLF yields `"<<ERROR>>"` for `< 1_000_000`, INT DB fields, OOB DB
                 // cells, or any non-string variable address (used by scripts like `CE#219`
@@ -703,9 +768,9 @@ impl WorldState {
     }
 
     /// Executes `op=122` `0x300` (consume first line) or `0x400` (consume first UTF-8 char),
-    /// applying conservative pre-slice `TextHook` translation on the first cut of a dialogue
-    /// string variable so custom char-by-char typewriter and vertical-text CEs translate whole
-    /// paragraphs/lines cleanly without corrupting DB keys, paths, or structured data lists.
+    /// applying conservative pre-slice `TextHook` translation across all source forms (direct
+    /// string var, indirect var pointer, literal, and read-only DB cell) while never mutating
+    /// databases or corrupting DB keys, paths, or structured data lists.
     fn execute_122_consume_slice(
         &mut self,
         cmd: &RawCommand,
@@ -715,11 +780,13 @@ impl WorldState {
         line_mode: bool,
     ) -> Result<(), WorldError> {
         let (mut src_text, src_var) = self.read_122_consumable_source(cmd, source_mode, ctx)?;
-        let mut src_is_translated =
-            src_var.is_some_and(|var| self.translated_string_vars.contains(&var));
-        if let Some(var) = src_var
-            && !src_is_translated
-            && !self.active_slice_vars.contains(&var)
+        let mut src_is_translated = match src_var {
+            Some(var) => self.translated_string_vars.contains(&var),
+            None => self.is_122_source_translated(cmd, source_mode, 0, 2, ctx),
+        };
+        let already_slicing = src_var.is_some_and(|var| self.active_slice_vars.contains(&var));
+        if !src_is_translated
+            && !already_slicing
             && let Some(translated) = self.try_translate_slice_source(&src_text, line_mode)
         {
             src_text = translated;
@@ -757,14 +824,29 @@ impl WorldState {
         mode: u32,
         ctx: VarContext,
     ) -> Result<(String, Option<StringVarAddress>), WorldError> {
-        if mode == 1 {
-            let raw_addr = *cmd.args.get(2).ok_or_else(|| WorldError::InvalidCommand {
-                opcode: 122,
-                reason: "missing 122 consumable source address at args[2]".into(),
-            })?;
-            if let Ok(str_addr) = decode_string_address(raw_addr, ctx.common_event) {
-                return Ok((self.read_string(str_addr)?, Some(str_addr)));
+        match mode {
+            1 => {
+                let raw_addr = *cmd.args.get(2).ok_or_else(|| WorldError::InvalidCommand {
+                    opcode: 122,
+                    reason: "missing 122 consumable source address at args[2]".into(),
+                })?;
+                if let Ok(str_addr) = decode_string_address(raw_addr, ctx.common_event) {
+                    return Ok((self.read_string_with_ctx(str_addr, ctx)?, Some(str_addr)));
+                }
             }
+            2 => {
+                let raw_val = *cmd.args.get(2).ok_or_else(|| WorldError::InvalidCommand {
+                    opcode: 122,
+                    reason: "missing 122 indirect/numeric source at args[2]".into(),
+                })?;
+                let ptr = self.resolve_122_mode2_ptr(raw_val, ctx);
+                if ptr >= 1_000_000
+                    && let Ok(str_addr) = decode_string_address(ptr, ctx.common_event)
+                {
+                    return Ok((self.read_string_with_ctx(str_addr, ctx)?, Some(str_addr)));
+                }
+            }
+            _ => {}
         }
         Ok((self.resolve_122_source(cmd, mode, 0, 2, ctx)?, None))
     }

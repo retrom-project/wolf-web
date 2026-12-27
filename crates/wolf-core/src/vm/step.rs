@@ -560,6 +560,7 @@ impl Vm {
                 ret_var
             };
             if let Ok(ret_str_addr) = decode_string_address(encoded_ret, popped.ctx.common_event) {
+                let ret_translated = world.is_string_var_translated(ret_str_addr);
                 let text = world.read_string_with_ctx(ret_str_addr, popped.ctx)?;
                 if let Some(db_dst) = DatabaseAddress::decode(dst_raw) {
                     let target = match world.databases.value_before_mutable_write(db_dst)? {
@@ -573,6 +574,9 @@ impl Vm {
                     match decode_string_address(dst_raw, caller_ctx.common_event) {
                         Ok(dst_str_addr) => {
                             world.write_string_with_ctx(dst_str_addr, text, caller_ctx)?;
+                            if ret_translated {
+                                world.mark_string_var_translated(dst_str_addr);
+                            }
                         }
                         Err(ArithmeticError::MissingCommonContext(_))
                             if self.config.execution_mode == ExecutionMode::Compat => {}

@@ -1,9 +1,15 @@
 use std::sync::Arc;
 
 use super::{TEXT_HOOK_FLAG_FONT_PRIORITY, TEXT_HOOK_MAGIC, TEXT_HOOK_VERSION, TextHook};
-use crate::arithmetic::StringVarAddress;
+use crate::arithmetic::{DatabaseAddress, DatabaseKind, StringVarAddress, VarAddress};
+use crate::host::InputState;
+use crate::vm::{FiberKind, ProgramId, ProgramLibrary, Vm, VmConfig, VmSubsystems};
 use crate::world::{VarContext, WorldState};
-use wolf_data::{RawCommand, Span, TextEncoding, WolfString};
+use wolf_data::{
+    CommonCondition, CommonEvent, CommonMetadata, CommonTail, Database, DatabaseProject,
+    DatabaseProjectField, DatabaseProjectType, DatabaseRow, DatabaseType, RawCommand, Span,
+    TextEncoding, WolfString,
+};
 
 fn encode_rthk(
     flags: u32,
@@ -593,4 +599,539 @@ fn unmatched_suffixes_stay_untranslated_and_vertical_char_loop_translates() {
         vertical.push('\n');
     }
     assert_eq!(vertical, "冒\n险\n者\n");
+}
+
+fn setup_test_text_db(world: &mut WorldState, kind: DatabaseKind, cells: &[&str]) {
+    let field_count = cells.len();
+    let db = Database {
+        version: 0xC4,
+        is_utf8: true,
+        compressed: false,
+        had_guidelines_notice: false,
+        types: vec![DatabaseType {
+            span: Span::new(0, 0),
+            tag: 100_000,
+            extra: None,
+            fields: (0..field_count).map(|i| 2000 + i as u32).collect(),
+            rows: vec![DatabaseRow {
+                span: Span::new(0, 0),
+                integers: vec![],
+                strings: cells.iter().map(|s| ws(s)).collect(),
+            }],
+        }],
+        terminator: 0xC4,
+    };
+    let proj = DatabaseProject {
+        types: vec![DatabaseProjectType {
+            span: Span::new(0, 0),
+            name: ws("Texts"),
+            description: ws(""),
+            fields: (0..field_count)
+                .map(|i| DatabaseProjectField {
+                    name: ws(&format!("F{i}")),
+                    field_type: 1,
+                    memo: ws(""),
+                    string_args: vec![],
+                    int_args: vec![],
+                    default_value: 0,
+                })
+                .collect(),
+            row_names: vec![ws("Row0")],
+            raw_field_type_list_size: field_count,
+        }],
+    };
+    world.databases.load(kind, &db, Some(&proj)).unwrap();
+}
+
+fn make_common_event(
+    id: u32,
+    name: &str,
+    commands: Vec<RawCommand>,
+    return_var: Option<i32>,
+) -> CommonEvent {
+    CommonEvent {
+        span: Span::new(0, 0),
+        id,
+        unknown1: 0,
+        unknown2: [0; 7],
+        condition: CommonCondition {
+            flags: 0,
+            encoded_lhs: 0,
+            raw_rhs: 0,
+            remaining: [0, 0],
+        },
+        name: ws(name),
+        commands,
+        metadata: CommonMetadata {
+            unknown11: ws(""),
+            description: ws(""),
+            arg_names: vec![],
+            arg_special_types: vec![],
+            arg_choice_strings: vec![],
+            arg_choice_values: vec![],
+            unknown7: vec![],
+            local_names: vec![],
+            section_tail_marker: 0x91,
+            unknown9: None,
+            tail_marker: 0x92,
+            tail: return_var.map(|rv| CommonTail {
+                label: ws("ret"),
+                return_var: rv,
+            }),
+        },
+    }
+}
+
+fn raw_cmd_op(opcode: u32, args: Vec<i32>, strings: Vec<&str>) -> RawCommand {
+    RawCommand {
+        span: Span::new(0, 0),
+        opcode,
+        indent: 0,
+        args,
+        strings: strings.into_iter().map(ws).collect(),
+        terminator: 0,
+        movement: None,
+        extension: None,
+    }
+}
+
+#[test]
+fn issue_144_append_indirect_copy_and_mixed_append_preserve_marker_safely() {
+    let hook = Arc::new(
+        TextHook::parse(&encode_rthk(
+            TEXT_HOOK_FLAG_FONT_PRIORITY,
+            &[],
+            &[],
+            &[
+                ("前に一歩", "一歩向前"),
+                ("一歩前", "一步向前"),
+                ("一", "壹"),
+                ("名前：", "姓名："),
+                ("攻撃", "攻击"),
+            ],
+        ))
+        .unwrap(),
+    );
+    let mut world = WorldState::default();
+    world.set_text_hook(Some(hook));
+    let ctx = VarContext::default();
+
+    // Slice "一歩前" -> "一步向前"; first popped char S[1] = "一" (matches 1-char key "一" -> "壹").
+    world
+        .execute_string_command(&cmd122(vec![3_000_000, 0], vec!["一歩前"]), ctx, None)
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_001, 0x401, 3_000_000], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.translate_display_text("\\s[1]", ctx, None).unwrap(),
+        "一"
+    );
+
+    // 1) Isolated single-char append onto empty var via 0x101 (var), 0x100 (literal \s[1]), 0x102 (indirect)
+    world
+        .write_number(VarAddress::Global(0), 3_000_001, ctx)
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_002, 0x101, 3_000_001], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    world
+        .execute_string_command(&cmd122(vec![3_000_003, 0x100], vec!["\\s[1]"]), ctx, None)
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_004, 0x102, 2_000_000], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    for slot in [2, 3, 4] {
+        assert_eq!(
+            world
+                .translate_display_text(&format!("\\s[{slot}]"), ctx, None)
+                .unwrap(),
+            "一",
+            "S[{slot}] must not double-translate single char after append"
+        );
+    }
+
+    // 2) Indirect copy (0x002), literal-expanded copy (0x000), and indirect destination (0x011)
+    world
+        .write_number(VarAddress::Global(1), 3_000_008, ctx)
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_006, 0x002, 2_000_000], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    world
+        .execute_string_command(&cmd122(vec![3_000_007, 0x000], vec!["\\s[1]"]), ctx, None)
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![2_000_001, 0x011, 3_000_001], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    for slot in [6, 7, 8] {
+        assert_eq!(
+            world
+                .translate_display_text(&format!("\\s[{slot}]"), ctx, None)
+                .unwrap(),
+            "一",
+            "S[{slot}] must preserve translated marker across indirect/literal copy"
+        );
+    }
+
+    // 3) Progressive typewriter accumulator: S[5] += pop_char + neutral "\n" + "\c[0]"
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_005, 0x101, 3_000_001], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.translate_display_text("\\s[5]", ctx, None).unwrap(),
+        "一"
+    );
+    world
+        .execute_string_command(&cmd122(vec![3_000_005, 0x100], vec!["\n\\c[0]"]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.translate_display_text("\\s[5]", ctx, None).unwrap(),
+        "一\n\\c[0]"
+    );
+
+    // 4) Mixed append & fresh overwrite safety:
+    //    - Untranslated "名前：" + translated "一" must NOT freeze marker
+    world
+        .execute_string_command(&cmd122(vec![3_000_010, 0x000], vec!["名前："]), ctx, None)
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_010, 0x101, 3_000_001], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert!(!world.is_string_var_translated(StringVarAddress::Global(10)));
+    //    - Translated "一" + untranslated "攻撃" clears marker
+    world
+        .execute_string_command(&cmd122(vec![3_000_002, 0x100], vec!["攻撃"]), ctx, None)
+        .unwrap();
+    assert!(!world.is_string_var_translated(StringVarAddress::Global(2)));
+    //    - Fresh overwrite with untranslated literal "一" clears marker so it DOES translate to "壹"
+    world
+        .execute_string_command(&cmd122(vec![3_000_006, 0x000], vec!["一"]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.translate_display_text("\\s[6]", ctx, None).unwrap(),
+        "壹"
+    );
+}
+
+#[test]
+fn issue_144_ce_string_arg_and_return_preserve_translated_marker() {
+    let hook = Arc::new(
+        TextHook::parse(&encode_rthk(
+            TEXT_HOOK_FLAG_FONT_PRIORITY,
+            &[],
+            &[],
+            &[("一歩前", "一步向前"), ("一", "壹")],
+        ))
+        .unwrap(),
+    );
+    let mut world = WorldState::default();
+    world.set_text_hook(Some(hook));
+
+    // CE#1 echoes its cself[5] string arg into S[20] via op=101-equivalent check & returns cself[5]
+    let mut lib = ProgramLibrary::new();
+    lib.register_common_event(&make_common_event(
+        1,
+        "EchoChar",
+        vec![raw_cmd_op(122, vec![1_600_006, 0x001, 1_600_005], vec![])],
+        Some(1_600_006),
+    ));
+    // Caller CE#2: S[0] = "一歩前"; S[1] = pop_char(S[0]); call CE#1(S[1]) -> S[9]; call CE#1("\s[1]") -> S[10]
+    lib.register_common_event(&make_common_event(
+        2,
+        "Caller",
+        vec![
+            cmd122(vec![3_000_000, 0], vec!["一歩前"]),
+            cmd122(vec![3_000_001, 0x401, 3_000_000], vec![]),
+            raw_cmd_op(
+                210,
+                vec![500_001, 0x0100_0010, 3_000_001, 3_000_009],
+                vec![],
+            ),
+            raw_cmd_op(
+                210,
+                vec![500_001, 0x0100_1010, 3_000_010],
+                vec!["", "\\s[1]"],
+            ),
+        ],
+        None,
+    ));
+
+    let mut vm = Vm::new(VmConfig::default());
+    vm.spawn(
+        FiberKind::Main,
+        ProgramId::Common(2),
+        VarContext {
+            common_event: Some(2),
+            ..Default::default()
+        },
+        &lib,
+    )
+    .unwrap();
+    let mut subs = VmSubsystems::default();
+    vm.tick(&lib, &mut world, &InputState::default(), &mut subs)
+        .unwrap();
+
+    let ctx = VarContext::default();
+    assert_eq!(
+        world.translate_display_text("\\s[9]", ctx, None).unwrap(),
+        "一"
+    );
+    assert_eq!(
+        world.translate_display_text("\\s[10]", ctx, None).unwrap(),
+        "一"
+    );
+}
+
+#[test]
+fn issue_145_literal_and_indirect_var_sources_pretranslate_before_slice() {
+    let hook = Arc::new(
+        TextHook::parse(&encode_rthk(
+            TEXT_HOOK_FLAG_FONT_PRIORITY,
+            &[],
+            &[],
+            &[
+                ("前に一歩", "向前一步"),
+                ("一歩前", "一步向前"),
+                ("行A\n行B", "第A行\n第B行"),
+                ("一", "壹"),
+            ],
+        ))
+        .unwrap(),
+    );
+    let mut world = WorldState::default();
+    world.set_text_hook(Some(hook));
+    let ctx = VarContext::default();
+
+    // 1) Literal source into 0x400: "前に一歩" -> first char "向" (and "一歩前" -> "一", not "壹"!)
+    world
+        .execute_string_command(&cmd122(vec![3_000_001, 0x400], vec!["前に一歩"]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(1)).unwrap(),
+        "向"
+    );
+    world
+        .execute_string_command(&cmd122(vec![3_000_002, 0x400], vec!["一歩前"]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.translate_display_text("\\s[2]", ctx, None).unwrap(),
+        "一"
+    );
+
+    // 2) Literal source into 0x300 & 0x200 (multi-line)
+    world
+        .execute_string_command(&cmd122(vec![3_000_003, 0x300], vec!["行A\n行B"]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(3)).unwrap(),
+        "第A行"
+    );
+    world
+        .execute_string_command(&cmd122(vec![3_000_004, 0x200], vec!["行A\n行B"]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(4)).unwrap(),
+        "第A行"
+    );
+
+    // 3) Indirect string-variable pointer source (0x402 & 0x302): consumes *V[0] cleanly!
+    world
+        .execute_string_command(&cmd122(vec![3_000_010, 0x000], vec!["前に一歩"]), ctx, None)
+        .unwrap();
+    world
+        .write_number(VarAddress::Global(0), 3_000_010, ctx)
+        .unwrap();
+    let mut indirect_chars = String::new();
+    loop {
+        world
+            .execute_string_command(
+                &cmd122(vec![3_000_011, 0x402, 2_000_000], vec![]),
+                ctx,
+                None,
+            )
+            .unwrap();
+        let ch = world.read_string(StringVarAddress::Global(11)).unwrap();
+        if ch.is_empty() {
+            break;
+        }
+        indirect_chars.push_str(&world.translate_display_text("\\s[11]", ctx, None).unwrap());
+    }
+    assert_eq!(indirect_chars, "向前一步");
+
+    world
+        .execute_string_command(&cmd122(vec![3_000_012, 0x000], vec!["行A\n行B"]), ctx, None)
+        .unwrap();
+    world
+        .write_number(VarAddress::Global(1), 3_000_012, ctx)
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_013, 0x302, 2_000_001], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(13)).unwrap(),
+        "第A行"
+    );
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_013, 0x302, 2_000_001], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(13)).unwrap(),
+        "第B行"
+    );
+}
+
+#[test]
+fn issue_145_db_sources_pretranslate_readonly_and_preserve_path_isolation() {
+    let hook = Arc::new(
+        TextHook::parse(&encode_rthk(
+            TEXT_HOOK_FLAG_FONT_PRIORITY,
+            &[],
+            &[],
+            &[
+                ("前に一歩", "向前一步"),
+                ("行A\n行B", "第A行\n第B行"),
+                ("攻撃", "攻击"),
+                ("氷結", "冰结"),
+                ("Picture/bg.png", "不要翻译图片"),
+                ("Data/save.sav", "不要翻译存档"),
+            ],
+        ))
+        .unwrap(),
+    );
+    let mut world = WorldState::default();
+    world.set_text_hook(Some(hook));
+    setup_test_text_db(
+        &mut world,
+        DatabaseKind::User,
+        &[
+            "前に一歩",
+            "行A\n行B",
+            "Picture/bg.png",
+            "氷結",
+            "攻撃\n氷結",
+        ],
+    );
+    let ctx = VarContext::default();
+
+    // Direct DB-read source (0x401/0x301 with UDB address 1_000_000_000+field) AND indirect DB (0x402):
+    //    translates in memory while NEVER mutating the UDB cell!
+    let udb_f0 = 1_000_000_000;
+    let udb_f1 = 1_000_000_001;
+    let udb_path = 1_000_000_002;
+    let udb_key = 1_000_000_003;
+    let udb_list = 1_000_000_004;
+    world
+        .execute_string_command(&cmd122(vec![3_000_020, 0x401, udb_f0], vec![]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(20)).unwrap(),
+        "向"
+    );
+    world
+        .write_number(VarAddress::Global(2), udb_f0, ctx)
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_021, 0x402, 2_000_002], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(21)).unwrap(),
+        "向"
+    );
+    world
+        .execute_string_command(&cmd122(vec![3_000_022, 0x301, udb_f1], vec![]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(22)).unwrap(),
+        "第A行"
+    );
+    // Verify UDB cells remain 100% untouched!
+    assert_eq!(
+        world
+            .databases
+            .read_text(DatabaseAddress::decode(udb_f0).unwrap())
+            .unwrap(),
+        "前に一歩"
+    );
+    assert_eq!(
+        world
+            .databases
+            .read_text(DatabaseAddress::decode(udb_f1).unwrap())
+            .unwrap(),
+        "行A\n行B"
+    );
+
+    // 5) Path & DB-key isolation across literal, direct DB, and indirect DB sources!
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_023, 0x400], vec!["Picture/bg.png"]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(23)).unwrap(),
+        "P"
+    );
+    world
+        .execute_string_command(&cmd122(vec![3_000_024, 0x401, udb_path], vec![]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(24)).unwrap(),
+        "P"
+    );
+    world
+        .execute_string_command(&cmd122(vec![3_000_025, 0x301, udb_key], vec![]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(25)).unwrap(),
+        "氷結"
+    );
+    world
+        .execute_string_command(&cmd122(vec![3_000_026, 0x301, udb_list], vec![]), ctx, None)
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(26)).unwrap(),
+        "攻撃"
+    );
 }

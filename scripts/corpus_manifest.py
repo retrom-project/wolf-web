@@ -324,6 +324,89 @@ def _inspect_single_target(
     return {}
 
 
+def _record_matches_selector(rec: dict[str, Any], needle_lower: str) -> bool:
+    game_id = str(rec.get("game_id") or "").lower()
+    rel_path = str(rec.get("path") or "").replace("\\", "/").lower()
+    return needle_lower == game_id or needle_lower in game_id or needle_lower in rel_path
+
+
+def _apply_init_canary_selection(
+    records: list[dict[str, Any]],
+    *,
+    canary_per_bucket: int | None = None,
+    browser_canary_per_bucket: int | None = None,
+    canary_games: list[str] | None = None,
+    browser_canary_games: list[str] | None = None,
+) -> None:
+    if canary_per_bucket is not None and canary_per_bucket < 0:
+        raise ValueError(f"canary_per_bucket must be >= 0, got {canary_per_bucket}")
+    if browser_canary_per_bucket is not None and browser_canary_per_bucket < 0:
+        raise ValueError(
+            f"browser_canary_per_bucket must be >= 0, got {browser_canary_per_bucket}"
+        )
+
+    explicit_canary = [
+        s.strip().lower() for s in (canary_games or []) if isinstance(s, str) and s.strip()
+    ]
+    explicit_browser = [
+        s.strip().lower()
+        for s in (browser_canary_games or [])
+        if isinstance(s, str) and s.strip()
+    ]
+    has_explicit = bool(explicit_canary or explicit_browser)
+
+    eff_canary = (0 if has_explicit else 1) if canary_per_bucket is None else canary_per_bucket
+    eff_browser = (
+        (0 if has_explicit else min(1, eff_canary))
+        if browser_canary_per_bucket is None
+        else browser_canary_per_bucket
+    )
+
+    if eff_canary > 0:
+        bucket_counts: dict[str, int] = {}
+        for rec in records:
+            bucket = str(rec.get("generation_bucket") or "Unknown")
+            count = bucket_counts.get(bucket, 0)
+            if count < eff_canary:
+                rec["canary"] = True
+                bucket_counts[bucket] = count + 1
+        # Ensure orthogonal HeavyMedia cross-slice has at least one canary when present.
+        has_heavy_any = any(bool(rec.get("has_heavy_media")) for rec in records)
+        has_heavy_canary = any(
+            bool(rec.get("has_heavy_media")) and bool(rec.get("canary")) for rec in records
+        )
+        if has_heavy_any and not has_heavy_canary:
+            for rec in records:
+                if rec.get("has_heavy_media"):
+                    rec["canary"] = True
+                    break
+
+    if eff_browser > 0:
+        browser_counts: dict[str, int] = {}
+        # Prefer records already selected as native canaries first so subsets align cleanly.
+        for prefer_canary in (True, False):
+            for rec in records:
+                if bool(rec.get("browser_canary")):
+                    continue
+                if bool(rec.get("canary")) != prefer_canary:
+                    continue
+                bucket = str(rec.get("generation_bucket") or "Unknown")
+                count = browser_counts.get(bucket, 0)
+                if count < eff_browser:
+                    rec["browser_canary"] = True
+                    browser_counts[bucket] = count + 1
+
+    if explicit_canary:
+        for rec in records:
+            if any(_record_matches_selector(rec, needle) for needle in explicit_canary):
+                rec["canary"] = True
+
+    if explicit_browser:
+        for rec in records:
+            if any(_record_matches_selector(rec, needle) for needle in explicit_browser):
+                rec["browser_canary"] = True
+
+
 def init_manifest(
     wolf_cli: Path,
     corpus_dir: Path,
@@ -337,8 +420,18 @@ def init_manifest(
     dedupe_by_name: bool = False,
     name_filter: str | None = None,
     limit: int | None = None,
+    canary_per_bucket: int | None = None,
+    browser_canary_per_bucket: int | None = None,
+    canary_games: list[str] | None = None,
+    browser_canary_games: list[str] | None = None,
 ) -> dict[str, Any]:
     """Scans `corpus_dir` with `wolf-cli inspect-game --json` and creates a portable manifest."""
+    if canary_per_bucket is not None and canary_per_bucket < 0:
+        raise ValueError(f"canary_per_bucket must be >= 0, got {canary_per_bucket}")
+    if browser_canary_per_bucket is not None and browser_canary_per_bucket < 0:
+        raise ValueError(
+            f"browser_canary_per_bucket must be >= 0, got {browser_canary_per_bucket}"
+        )
     corpus_root = corpus_dir.resolve()
     targets = discover_targets(corpus_root, recursive=recursive)
     filtered: list[Path] = []
@@ -410,6 +503,14 @@ def init_manifest(
             }
         )
 
+    _apply_init_canary_selection(
+        records,
+        canary_per_bucket=canary_per_bucket,
+        browser_canary_per_bucket=browser_canary_per_bucket,
+        canary_games=canary_games,
+        browser_canary_games=browser_canary_games,
+    )
+
     manifest: dict[str, Any] = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -473,6 +574,8 @@ def load_and_filter_manifest(
 
     seen_ids: set[str] = set()
     games: list[ManifestGame] = []
+    canary_manifest_games = 0
+    browser_canary_manifest_games = 0
     for idx, rec in enumerate(raw_games):
         if not isinstance(rec, dict):
             raise ValueError(f"manifest games[{idx}] must be an object")
@@ -491,6 +594,10 @@ def load_and_filter_manifest(
         media_summary = normalize_media_summary(rec.get("media_summary"))
         canary = bool(rec.get("canary", False))
         browser_canary = bool(rec.get("browser_canary", False))
+        if canary or browser_canary:
+            canary_manifest_games += 1
+        if browser_canary:
+            browser_canary_manifest_games += 1
         dxa_keys = normalize_dxa_keys(rec.get("dxa_key"))
 
         enc_ovr_raw = rec.get("encoding_override")
@@ -578,5 +685,7 @@ def load_and_filter_manifest(
         "anonymized": bool(raw.get("anonymized", False)),
         "base_root": base_root,
         "total_manifest_games": len(raw_games),
+        "canary_manifest_games": canary_manifest_games,
+        "browser_canary_manifest_games": browser_canary_manifest_games,
     }
     return meta, games

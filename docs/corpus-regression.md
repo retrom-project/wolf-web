@@ -78,6 +78,7 @@ The runner executes in **two isolated phases** so headless CPU contention never 
 ```
 
 - **Path resolution**: All `path` entries MUST be relative (absolute paths and `..` traversal are rejected). At run time, paths resolve against `--corpus-dir` (if provided), else optional `corpus_root`, else the manifest file's directory.
+- **Automatic & configurable canary selection**: By default, `--init-manifest` deterministically marks up to `1` representative game per present generation bucket (plus `1` `HeavyMedia` game if present and not already covered) as `"canary": true` and `"browser_canary": true` so `--tier canary` and `--run-browser-canaries` work immediately out of the box. Override via `--canary-per-bucket N` (pass `0` to leave all flags `false` for manual curation), `--browser-canary-per-bucket N`, `--canary-game <pattern>`, or `--browser-canary-game <pattern>`.
 - **Override precedence**: `explicit CLI flag > manifest per-game override > default` (e.g. `--ticks`, `--input-script`, `--encoding`). Manifest `dxa_key` (`null`, `string`, or `string[]`) merges cleanly with CLI `--dxa-key`.
 - **Waivers**: `allowed_logic_hazards` and `allowed_invariants` exempt known game bugs from CI gates and baseline compat diffs **without hiding raw counts** in reports or baselines.
 
@@ -119,6 +120,8 @@ Subset runs (`--tier canary`, `--bucket <B>`, `--filter <sub >`, `--limit <N>`) 
 
 ```bash
 # 1. Initialize a portable multi-generation manifest from a local corpus
+#    (auto-marks 1 representative canary + browser_canary per present generation bucket;
+#     customize with --canary-per-bucket N / --browser-canary-per-bucket N / --canary-game <pat>)
 python3 -B scripts/corpus_regression.py \
   --init-manifest /tmp/corpus-manifest.json \
   --corpus-dir /path/to/wolf-corpus \

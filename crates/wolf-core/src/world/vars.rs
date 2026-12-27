@@ -636,6 +636,8 @@ impl WorldState {
         ctx: VarContext,
     ) -> Result<(), WorldError> {
         check_string_limit(&value)?;
+        self.active_slice_vars.remove(&addr);
+        self.translated_string_vars.remove(&addr);
         if self.systems.number(150) != 0 {
             self.dirty_unexpanded_strings.insert(addr);
         } else {

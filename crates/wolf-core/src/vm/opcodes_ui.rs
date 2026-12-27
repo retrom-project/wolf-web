@@ -48,13 +48,14 @@ fn resolve_message_101_body(
         }
     }
     let template = template_mapped.as_deref().unwrap_or(raw_body);
-    let expanded = world.expand_text_for_display(template, ctx)?;
+    let (expanded, used_translated_var) = world.expand_text_for_display_tracked(template, ctx)?;
     let (face_id, body_slice) = if raw_face_id.is_some() {
         (raw_face_id, expanded.as_str())
     } else {
         parse_message_face_prefix(&expanded)
     };
     let body_text = if template_mapped.is_none()
+        && !used_translated_var
         && let Some(post) = world.text_hook().and_then(|h| h.resolve_text(body_slice))
     {
         post

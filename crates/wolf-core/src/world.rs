@@ -20,6 +20,7 @@ mod queries_pathfind;
 mod queries_special;
 mod regex;
 mod regex_parse;
+mod slice_hook;
 mod string_ops;
 mod text_utils;
 mod vars;

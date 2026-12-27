@@ -902,12 +902,14 @@ fn bind_common_call_args(
         )?;
     }
 
-    // Bind string arguments one at a time into callee cself[5..5+string_count].
+    // Bind string arguments one at a time into callee cself[5..5+string_count], preserving
+    // pre-slice `translated_string_vars` provenance across CE calls.
     let mut var_str_idx = 0usize;
     for i in 0..layout.string_count {
-        let text = if (layout.literals & (1 << i)) != 0 {
+        let (text, src_translated) = if (layout.literals & (1 << i)) != 0 {
             let raw = cmd.strings.get(1 + i).map_or("", WolfString::as_str);
-            world.expand_text(raw, ctx)?
+            let translated = world.literal_expands_only_translated_vars(raw, ctx);
+            (world.expand_text(raw, ctx)?, translated)
         } else {
             // Native GamePro `0xa0759d -> 0x9d0870` & `Drago Noka/Game.exe 0x468eb2`:
             // non-literal string arguments read `S[n]` / `cself[5..=9]` / `SysS[n]` /
@@ -919,15 +921,19 @@ fn bind_common_call_args(
             };
             var_str_idx += 1;
             let str_raw = rest[layout.numeric_count + arg_offset];
-            world.read_encoded_as_text(str_raw, ctx)?
+            let translated = decode_string_address(str_raw, ctx.common_event)
+                .ok()
+                .is_some_and(|addr| world.is_string_var_translated(addr));
+            (world.read_encoded_as_text(str_raw, ctx)?, translated)
         };
-        world.write_string(
-            StringVarAddress::Common {
-                common_id,
-                slot: (5 + i) as u8,
-            },
-            text,
-        )?;
+        let dst_addr = StringVarAddress::Common {
+            common_id,
+            slot: (5 + i) as u8,
+        };
+        world.write_string(dst_addr, text)?;
+        if src_translated {
+            world.mark_string_var_translated(dst_addr);
+        }
     }
     Ok(())
 }

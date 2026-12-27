@@ -487,7 +487,7 @@ impl WorldState {
         Ok(out)
     }
 
-    fn eval_expansion_token(
+    pub(super) fn eval_expansion_token(
         &self,
         kind: ExpansionKind,
         payload: &str,
@@ -670,7 +670,7 @@ impl WorldState {
 }
 
 #[derive(Clone, Copy)]
-enum ExpansionKind {
+pub(super) enum ExpansionKind {
     GlobalNum,
     GlobalNumBank(u8),
     GlobalStr,
@@ -741,7 +741,7 @@ fn append_checked_slices(out: &mut String, slices: &[&str]) -> Result<(), WorldE
 
 /// Matches non-ruby WOLF display control prefixes whose `[...]` argument payload (e.g. image
 /// path, font slot, numeric offset/color/wait) must always expand without display translation.
-fn classify_protected_display_control_prefix(suffix: &str) -> Option<usize> {
+pub(super) fn classify_protected_display_control_prefix(suffix: &str) -> Option<usize> {
     const PROTECTED: &[&str] = &[
         "\\imgS[", "\\img[", "\\font[", "\\f+[", "\\f[", "\\mx[", "\\my[", "\\c[", "\\space[",
         "\\ax[", "\\ay[", "\\cE[", "\\wE[", "\\cS[", "\\cR[", "\\-[", "\\w[", "\\at[", "\\iS[",
@@ -753,7 +753,7 @@ fn classify_protected_display_control_prefix(suffix: &str) -> Option<usize> {
         .map(|prefix| prefix.len())
 }
 
-fn classify_expansion_prefix(suffix: &str) -> Option<(ExpansionKind, usize)> {
+pub(super) fn classify_expansion_prefix(suffix: &str) -> Option<(ExpansionKind, usize)> {
     const TABLE: &[(&str, ExpansionKind)] = &[
         ("\\cself[", ExpansionKind::CommonSelf),
         ("\\self[", ExpansionKind::EventSelf),
@@ -800,7 +800,7 @@ pub(super) fn expansion_key_for_string_addr(addr: StringVarAddress) -> Option<Ex
     }
 }
 
-fn string_addr_for_expansion_key(key: ExpansionSourceKey) -> Option<StringVarAddress> {
+pub(super) fn string_addr_for_expansion_key(key: ExpansionSourceKey) -> Option<StringVarAddress> {
     match key {
         ExpansionSourceKey::GlobalStr(idx) => Some(StringVarAddress::Global(idx)),
         ExpansionSourceKey::SystemStr(idx) => Some(StringVarAddress::System(idx)),

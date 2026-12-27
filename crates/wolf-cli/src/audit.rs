@@ -11,6 +11,7 @@ mod operands;
 mod report;
 mod rich_text;
 mod save_targets;
+mod slice_text_hook;
 mod tables;
 mod types;
 mod var_refs;

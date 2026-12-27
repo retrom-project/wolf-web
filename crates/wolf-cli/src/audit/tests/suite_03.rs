@@ -1286,3 +1286,49 @@ fn issues_105_121_122_123_audit_rules_surface_mouse_scale_pattern_qclear_and_emp
     assert_eq!(sigs["op112:empty_rhs_cmp3"].hits, 1);
     assert_eq!(sigs["op112:regex_cmp6"].hits, 1);
 }
+
+#[test]
+fn op122_slice_source_and_downstream_dataflow_audit_rules_cover_issues_144_and_145() {
+    let cmds = vec![
+        // #145: literal, var, DB, and indirect slice sources
+        cmd(122, vec![3_000_001, 0x400], vec!["前に一歩"], None),
+        cmd(122, vec![3_000_002, 0x401, 3_000_000], vec![], None),
+        cmd(122, vec![3_000_003, 0x401, 1_100_000_000], vec![], None),
+        cmd(122, vec![3_000_004, 0x302, 2_000_000], vec![], None),
+        cmd(122, vec![3_000_005, 0x200], vec!["行1\n行2"], None),
+        // #144: downstream append (var + literal_expand), indirect copy, indirect dst, CE arg, op=150
+        cmd(122, vec![3_000_010, 0x101, 3_000_002], vec![], None),
+        cmd(122, vec![3_000_011, 0x100], vec!["\\s[2]"], None),
+        cmd(122, vec![3_000_012, 0x002, 2_000_001], vec![], None),
+        cmd(122, vec![2_000_002, 0x011, 3_000_002], vec![], None),
+        cmd(210, vec![500_001, 0x10, 3_000_002], vec![""], None),
+        cmd(
+            150,
+            vec![32, 10, 0, 1, 1, 1, 255, 0, 0, 100, 0],
+            vec!["\\s[10]"],
+            None,
+        ),
+    ];
+    let mut report = AuditReport::default();
+    audit_command_list(
+        &mut report,
+        "SliceAudit.zip",
+        "CE#1",
+        &cmds,
+        GameAuditContext::default(),
+        None,
+    );
+    report.finalize_derived_audits();
+    let sigs = &report.wolf3x_compat_audit.signals;
+    assert_eq!(sigs["op122:slice_0x400_src_literal"].hits, 1);
+    assert_eq!(sigs["op122:slice_0x400_src_var"].hits, 1);
+    assert_eq!(sigs["op122:slice_0x400_src_db"].hits, 1);
+    assert_eq!(sigs["op122:slice_0x300_src_indirect"].hits, 1);
+    assert_eq!(sigs["op122:slice_0x200_src_literal"].hits, 1);
+    assert_eq!(sigs["op122:sliced_var_then_append_var"].hits, 1);
+    assert_eq!(sigs["op122:sliced_var_then_append_literal_expand"].hits, 1);
+    assert_eq!(sigs["op122:sliced_var_then_copy_indirect"].hits, 1);
+    assert_eq!(sigs["op122:sliced_var_then_indirect_dst"].hits, 1);
+    assert_eq!(sigs["op122:sliced_var_then_ce_arg"].hits, 1);
+    assert_eq!(sigs["op122:sliced_var_then_pic150_text"].hits, 1);
+}

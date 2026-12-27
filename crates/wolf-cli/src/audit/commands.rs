@@ -10,6 +10,7 @@ use super::operands::audit_command_operand_domains;
 use super::report::AuditReport;
 use super::rich_text::{audit_command_rich_text, scan_text_control_codes};
 use super::save_targets::audit_command_save_targets;
+use super::slice_text_hook::SliceDataflowState;
 use super::tables::is_wolf_core_handled_route_opcode;
 use super::var_refs::{CmdAuditLoc, audit_command_var_refs, record_var_ref};
 
@@ -226,7 +227,15 @@ pub(super) fn audit_command_list(
     // Track open non-loop control blocks (`102`/`111`/`112`) by indent to surface `Sys[20]`
     // reads inside `op=102` choice branch bodies (`#124`).
     let mut open_non_loop_blocks: Vec<(u32, u8)> = Vec::new();
+    // Intraprocedural `op=122` slice source & downstream propagation audit (`#144` / `#145`).
+    let mut slice_dataflow = SliceDataflowState::default();
     for (ci, cmd) in cmds.iter().enumerate() {
+        let loc = CmdAuditLoc {
+            game_label,
+            loc_prefix,
+            ci,
+        };
+        slice_dataflow.observe(report, loc, cmd);
         audit_command_sequence_state(
             report,
             game_label,
@@ -236,23 +245,7 @@ pub(super) fn audit_command_list(
             &mut transition_frozen_active,
             &mut open_non_loop_blocks,
         );
-        if cmd.opcode == 102 {
-            let flags = cmd.args.first().copied().unwrap_or(0) as u32;
-            let count_nibble = (flags & 0x0F) as usize;
-            if count_nibble > 0 && count_nibble != cmd.strings.len() {
-                report
-                    .param_domain_audit
-                    .silent_fallbacks
-                    .entry("op102:count_nibble_strings_mismatch".to_owned())
-                    .or_default()
-                    .record(game_label, || {
-                        format!(
-                            "{loc_prefix}[{ci}] flags=0x{flags:x} count_nibble={count_nibble} strings={}",
-                            cmd.strings.len()
-                        )
-                    });
-            }
-        }
+        audit_op102_count_nibble_mismatch(report, loc, cmd);
         match cmd.opcode {
             123 => {
                 if let (Some(&dst), Some(&raw_flags)) = (cmd.args.first(), cmd.args.get(1)) {
@@ -367,6 +360,33 @@ pub(super) fn audit_command_list(
         if let Some(ctx) = asset_ctx.as_deref_mut() {
             ctx.audit_command_assets(&mut report.asset_audit, loc_prefix, ci, cmd);
         }
+    }
+}
+
+fn audit_op102_count_nibble_mismatch(
+    report: &mut AuditReport,
+    loc: CmdAuditLoc<'_>,
+    cmd: &RawCommand,
+) {
+    if cmd.opcode != 102 {
+        return;
+    }
+    let flags = cmd.args.first().copied().unwrap_or(0) as u32;
+    let count_nibble = (flags & 0x0F) as usize;
+    if count_nibble > 0 && count_nibble != cmd.strings.len() {
+        report
+            .param_domain_audit
+            .silent_fallbacks
+            .entry("op102:count_nibble_strings_mismatch".to_owned())
+            .or_default()
+            .record(loc.game_label, || {
+                format!(
+                    "{}[{}] flags=0x{flags:x} count_nibble={count_nibble} strings={}",
+                    loc.loc_prefix,
+                    loc.ci,
+                    cmd.strings.len()
+                )
+            });
     }
 }
 

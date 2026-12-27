@@ -77,16 +77,38 @@ impl WorldState {
         source: &str,
         ctx: VarContext,
     ) -> Result<String, WorldError> {
+        self.expand_text_for_display_tracked(source, ctx)
+            .map(|(text, _)| text)
+    }
+
+    /// Like [`Self::expand_text_for_display`], also reporting whether any expanded string
+    /// variable was already marked translated by a pre-slice `op=122` typewriter hook so callers
+    /// suppress redundant post-expansion `by_text` lookup on single-glyph draws.
+    pub(crate) fn expand_text_for_display_tracked(
+        &self,
+        source: &str,
+        ctx: VarContext,
+    ) -> Result<(String, bool), WorldError> {
         let cleaned = self.prepare_expand_source(source)?;
         if self.systems.number(150) != 0 {
-            return Ok(cleaned);
+            return Ok((cleaned, false));
         }
         let Some(hook) = self.text_hook.as_deref().filter(|h| h.is_active()) else {
             let mut visiting = Vec::new();
-            return self.expand_text_with_stack(&cleaned, ctx, &mut visiting, 0);
+            let expanded = self.expand_text_with_stack(&cleaned, ctx, &mut visiting, 0)?;
+            return Ok((expanded, false));
         };
         let mut visiting = Vec::new();
-        self.expand_text_for_display_with_stack(&cleaned, ctx, &mut visiting, 0, hook)
+        let mut used_translated_var = false;
+        let expanded = self.expand_text_for_display_with_stack(
+            &cleaned,
+            ctx,
+            &mut visiting,
+            0,
+            hook,
+            &mut used_translated_var,
+        )?;
+        Ok((expanded, used_translated_var))
     }
 
     /// Resolves a display template against the active `TextHook`: tries file-scoped `by_id`
@@ -121,8 +143,10 @@ impl WorldState {
         let cleaned = self.prepare_expand_source(raw)?;
         let template_mapped = self.resolve_display_template(&cleaned, option_index);
         let template = template_mapped.as_deref().unwrap_or(&cleaned);
-        let expanded = self.expand_text_for_display(template, ctx)?;
+        let (expanded, used_translated_var) =
+            self.expand_text_for_display_tracked(template, ctx)?;
         if template_mapped.is_none()
+            && !used_translated_var
             && let Some(hook) = self.text_hook.as_deref()
             && let Some(post) = hook.resolve_text(&expanded)
         {
@@ -211,6 +235,7 @@ impl WorldState {
         visiting: &mut Vec<ExpansionSourceKey>,
         depth: usize,
         hook: &TextHook,
+        used_translated_var: &mut bool,
     ) -> Result<String, WorldError> {
         if depth >= MAX_EXPANSION_PASSES || !input.contains('\\') {
             return Ok(input.to_owned());
@@ -286,6 +311,7 @@ impl WorldState {
                 visiting,
                 depth,
                 hook,
+                used_translated_var,
             )?;
             append_checked_slices(&mut out, &[&input[cursor..start], &piece])?;
             cursor = end;
@@ -301,6 +327,7 @@ impl WorldState {
         visiting: &mut Vec<ExpansionSourceKey>,
         depth: usize,
         hook: &TextHook,
+        used_translated_var: &mut bool,
     ) -> Result<String, WorldError> {
         let DisplayExpansionPiece {
             token_kind,
@@ -324,14 +351,44 @@ impl WorldState {
         if !is_display_string {
             return Ok(raw_value);
         }
+        let already_translated_var = source_key
+            .and_then(string_addr_for_expansion_key)
+            .is_some_and(|addr| self.translated_string_vars.contains(&addr));
+        if already_translated_var {
+            *used_translated_var = true;
+            if raw_value.contains('\\') {
+                if let Some(key) = source_key {
+                    visiting.push(key);
+                }
+                let res = self.expand_text_for_display_with_stack(
+                    &raw_value,
+                    ctx,
+                    visiting,
+                    depth + 1,
+                    hook,
+                    used_translated_var,
+                );
+                if source_key.is_some() {
+                    visiting.pop();
+                }
+                return res;
+            }
+            return Ok(raw_value);
+        }
         let pre_translated = hook.resolve_text(&raw_value);
         let candidate = pre_translated.as_deref().unwrap_or(&raw_value);
         if candidate.contains('\\') {
             if let Some(key) = source_key {
                 visiting.push(key);
             }
-            let res =
-                self.expand_text_for_display_with_stack(candidate, ctx, visiting, depth + 1, hook);
+            let res = self.expand_text_for_display_with_stack(
+                candidate,
+                ctx,
+                visiting,
+                depth + 1,
+                hook,
+                used_translated_var,
+            );
             if source_key.is_some() {
                 visiting.pop();
             }
@@ -740,5 +797,16 @@ pub(super) fn expansion_key_for_string_addr(addr: StringVarAddress) -> Option<Ex
             Some(ExpansionSourceKey::CommonStr { common_id, slot })
         }
         StringVarAddress::ActorGraphic(_) => None,
+    }
+}
+
+fn string_addr_for_expansion_key(key: ExpansionSourceKey) -> Option<StringVarAddress> {
+    match key {
+        ExpansionSourceKey::GlobalStr(idx) => Some(StringVarAddress::Global(idx)),
+        ExpansionSourceKey::SystemStr(idx) => Some(StringVarAddress::System(idx)),
+        ExpansionSourceKey::CommonStr { common_id, slot } => {
+            Some(StringVarAddress::Common { common_id, slot })
+        }
+        ExpansionSourceKey::Database(_) => None,
     }
 }

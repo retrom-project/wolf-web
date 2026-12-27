@@ -214,6 +214,124 @@ impl TextHook {
         None
     }
 
+    /// Resolves display text for pre-slice `op=122` typewriter interception (`0x300` line cut
+    /// and `0x400` char cut) without mutating game databases or risking structured data, paths,
+    /// DB lookup keys, or newline-delimited ID/item lists.
+    ///
+    /// Unlike [`Self::resolve_text`]:
+    /// - Rejects filenames/paths, numeric/punctuation-only strings, structured `<array>`/`<<...>>`
+    ///   payloads, and single-character fragments (`!require_multiline && chars < 2`).
+    /// - When `require_multiline` is `true` (`0x300`), only matches genuinely multi-line whole
+    ///   strings (`text.trim().contains('\n')`) and NEVER splits arbitrary lists line-by-line.
+    pub fn resolve_slice_text(&self, text: &str, require_multiline: bool) -> Option<String> {
+        if !self.active || text.is_empty() || self.is_already_translated(text) {
+            return None;
+        }
+        if require_multiline {
+            if !text.trim().contains('\n') {
+                return None;
+            }
+        } else if text.chars().nth(1).is_none() {
+            return None;
+        }
+        if is_non_dialogue_slice_input(text) {
+            return None;
+        }
+        self.resolve_slice_depth(text, 0, !require_multiline)
+    }
+
+    fn resolve_slice_depth(
+        &self,
+        text: &str,
+        depth: usize,
+        allow_control_segmented: bool,
+    ) -> Option<String> {
+        if text.is_empty() || depth > MAX_RESOLVE_DEPTH || self.is_already_translated(text) {
+            return None;
+        }
+        if let Some(mapped) = self.lookup_direct(text) {
+            return Some(mapped);
+        }
+        let (leading, trimmed, trailing) = split_whitespace(text);
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed != text
+            && let Some(mapped) = self.lookup_direct(trimmed)
+        {
+            return Some(format!("{leading}{mapped}{trailing}"));
+        }
+        if let Some(mapped) = self.resolve_slice_speaker_prefix(trimmed, depth) {
+            return Some(format!("{leading}{mapped}{trailing}"));
+        }
+        if let Some(mapped) = self.resolve_ruby_stripped(trimmed) {
+            return Some(format!("{leading}{mapped}{trailing}"));
+        }
+        if let Some(mapped) = self.resolve_template(trimmed, depth) {
+            return Some(format!("{leading}{mapped}{trailing}"));
+        }
+        if allow_control_segmented {
+            return self.resolve_slice_control_segmented(text, depth);
+        }
+        None
+    }
+
+    fn resolve_slice_speaker_prefix(&self, trimmed: &str, depth: usize) -> Option<String> {
+        let after_open = trimmed.strip_prefix('\u{3010}')?;
+        let (speaker, rest) = after_open.split_once('\u{3011}')?;
+        if speaker.is_empty() {
+            return None;
+        }
+        let translated_speaker = self.resolve_speaker(speaker);
+        if rest.is_empty() {
+            return translated_speaker.map(|sp| format!("\u{3010}{sp}\u{3011}"));
+        }
+        let translated_rest = self.resolve_slice_depth(rest, depth + 1, false);
+        if translated_speaker.is_none() && translated_rest.is_none() {
+            return None;
+        }
+        let out_speaker = translated_speaker.as_deref().unwrap_or(speaker);
+        let out_rest = translated_rest.as_deref().unwrap_or(rest);
+        Some(format!("\u{3010}{out_speaker}\u{3011}{out_rest}"))
+    }
+
+    fn resolve_slice_control_segmented(&self, text: &str, depth: usize) -> Option<String> {
+        if !text.contains('\\')
+            && !text.contains("<L>")
+            && !text.contains("<C>")
+            && !text.contains("<R>")
+        {
+            return None;
+        }
+        let segments = tokenize_wolf_display_controls(text);
+        if !segments
+            .iter()
+            .any(|seg| matches!(seg, TextSegment::Control(_)))
+        {
+            return None;
+        }
+        let mut changed = false;
+        let mut out = String::with_capacity(text.len());
+        for seg in segments {
+            match seg {
+                TextSegment::Control(ctrl) => out.push_str(ctrl),
+                TextSegment::Text(slice) => {
+                    if slice.len() < text.len()
+                        && slice.chars().nth(1).is_some()
+                        && !is_non_dialogue_slice_input(slice)
+                        && let Some(mapped) = self.resolve_slice_depth(slice, depth + 1, false)
+                    {
+                        changed = true;
+                        out.push_str(&mapped);
+                    } else {
+                        out.push_str(slice);
+                    }
+                }
+            }
+        }
+        changed.then_some(out)
+    }
+
     /// Resolves display text using WOLF's read-only fallback hierarchy:
     /// 1. Exact match (`by_text` -> `speakers`, plus `\r\n` normalization)
     /// 2. Trimmed match (preserving leading/trailing whitespace)
@@ -737,5 +855,65 @@ fn read_utf8_string(
     Ok(text.to_owned())
 }
 
+const SLICE_ASSET_PREFIXES: &[&str] = &[
+    "data/",
+    "data\\",
+    "picture/",
+    "picture\\",
+    "systemgraphic/",
+    "systemgraphic\\",
+    "systemfile/",
+    "systemfile\\",
+    "mapchip/",
+    "mapchip\\",
+    "charachip/",
+    "charachip\\",
+    "bgm/",
+    "bgm\\",
+    "se/",
+    "se\\",
+    "movie/",
+    "movie\\",
+    "save/",
+    "save\\",
+    "basicdata/",
+    "basicdata\\",
+];
+
+const SLICE_FILE_EXTENSIONS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".ogg", ".wav", ".mp3", ".mid", ".midi",
+    ".ogv", ".mp4", ".webm", ".txt", ".dat", ".sav", ".mps", ".tile", ".ttf", ".otf", ".ttc",
+    ".woff", ".woff2", ".json", ".xml", ".csv", ".ini", ".cfg", ".exe", ".dll",
+];
+
+fn is_non_dialogue_slice_input(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.chars().any(char::is_alphabetic) {
+        return true;
+    }
+    if trimmed.contains("<array>")
+        || trimmed.contains("</array>")
+        || trimmed.contains("<<ERROR>>")
+        || trimmed.contains("<<NotFound>>")
+        || trimmed.contains(":\\")
+    {
+        return true;
+    }
+    // Single-line path/filename guards: reject asset directory prefixes and known file extensions.
+    if !trimmed.contains('\n') {
+        let lower = trimmed.to_ascii_lowercase();
+        if SLICE_ASSET_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+            || SLICE_FILE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod slice_tests;
 #[cfg(test)]
 mod tests;

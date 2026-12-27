@@ -400,6 +400,14 @@ pub struct WorldState {
     /// Optional read-only `RTXTTHK1` display-boundary translation hook (never serialized in saves).
     #[serde(skip)]
     pub text_hook: Option<Arc<crate::text_hook::TextHook>>,
+    /// Transient string variables currently being consumed iteratively by `op=122` `0x300`/`0x400`
+    /// so remaining suffixes after iteration 1 are never re-matched by pre-slice translation.
+    #[serde(skip)]
+    pub(crate) active_slice_vars: BTreeSet<StringVarAddress>,
+    /// Transient string variables holding display text already translated by a pre-slice
+    /// `op=122` `0x300`/`0x400` hook, preventing double translation across chained boundaries.
+    #[serde(skip)]
+    pub(crate) translated_string_vars: BTreeSet<StringVarAddress>,
 }
 
 const fn default_text_spacing_scale() -> i32 {
@@ -477,6 +485,8 @@ impl Default for WorldState {
             image_rgba_cache: VecDeque::new(),
             current_exec_location: None,
             text_hook: None,
+            active_slice_vars: BTreeSet::new(),
+            translated_string_vars: BTreeSet::new(),
         }
     }
 }
@@ -760,12 +770,16 @@ impl WorldState {
             image_rgba_cache: VecDeque::new(),
             current_exec_location: None,
             text_hook: None,
+            active_slice_vars: BTreeSet::new(),
+            translated_string_vars: BTreeSet::new(),
         }
     }
 
     /// Installs or clears the read-only `RTXTTHK1` display-boundary translation hook.
     pub fn set_text_hook(&mut self, hook: Option<Arc<crate::text_hook::TextHook>>) {
         self.text_hook = hook;
+        self.active_slice_vars.clear();
+        self.translated_string_vars.clear();
     }
 
     /// Borrows the active `RTXTTHK1` display-boundary translation hook, if loaded.

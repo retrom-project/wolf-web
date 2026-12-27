@@ -1135,3 +1135,163 @@ fn issue_145_db_sources_pretranslate_readonly_and_preserve_path_isolation() {
         "攻撃"
     );
 }
+
+#[test]
+fn review_fixes_neutral_prefix_control_tokens_nested_expansion_and_peek_consistency() {
+    let hook = Arc::new(
+        TextHook::parse(&encode_rthk(
+            TEXT_HOOK_FLAG_FONT_PRIORITY,
+            &[],
+            &[],
+            &[
+                ("一歩前", "一步向前"),
+                ("一", "壹"),
+                ("冒険者", "冒险者"),
+                ("こんにちは\\s[9]", "你好\\s[9]"),
+                ("第\\v[0]章", "第\\v[0]章译"),
+                ("行A\n行B", "第A行\n第B行"),
+            ],
+        ))
+        .unwrap(),
+    );
+    let mut world = WorldState::default();
+    world.set_text_hook(Some(hook));
+    let ctx = VarContext::default();
+
+    // Slice "一歩前" -> S[1] = "一" (translated marker set).
+    world
+        .execute_string_command(&cmd122(vec![3_000_000, 0], vec!["一歩前"]), ctx, None)
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_001, 0x401, 3_000_000], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+
+    // Finding 1: 0x100 append onto non-empty neutral prefixes ("\f[18]", "\c[1]", "「", "  ", "\img[icon.png]")
+    for (idx, prefix) in [
+        (2, "\\f[18]"),
+        (3, "\\c[1]"),
+        (4, "「"),
+        (5, "  "),
+        (6, "\\img[icon.png]"),
+    ] {
+        let addr = 3_000_000 + idx;
+        world
+            .execute_string_command(&cmd122(vec![addr, 0x000], vec![prefix]), ctx, None)
+            .unwrap();
+        world
+            .execute_string_command(&cmd122(vec![addr, 0x101, 3_000_001], vec![]), ctx, None)
+            .unwrap();
+        assert_eq!(
+            world
+                .translate_display_text(&format!("\\s[{idx}]"), ctx, None)
+                .unwrap(),
+            format!("{prefix}一"),
+            "neutral prefix {prefix:?} + translated char must not double-translate"
+        );
+    }
+
+    // Finding 2a: \\n, \\\\, \img[icon.png], \imgS[ui/badge.png], \cE[1] stay neutral in 0x100 & 0x000
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_007, 0x001, 3_000_001], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(
+                vec![3_000_007, 0x100],
+                vec!["\\n\\\\\\imgS[ui/badge.png]\\cE[1]"],
+            ),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.translate_display_text("\\s[7]", ctx, None).unwrap(),
+        "一\\n\\\\\\imgS[ui/badge.png]\\cE[1]"
+    );
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_008, 0x000], vec!["\\img[icon.png]\\s[1]\\n"]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.translate_display_text("\\s[8]", ctx, None).unwrap(),
+        "\\img[icon.png]一\\n"
+    );
+
+    // Finding 2b: translated var containing nested UNTRANSLATED \s[9] ("冒険者") must NOT mark
+    // copied destination as fully translated; nested neutral numeric \v[0] DOES preserve marker.
+    world
+        .execute_string_command(&cmd122(vec![3_000_009, 0x000], vec!["冒険者"]), ctx, None)
+        .unwrap();
+    world
+        .write_string(StringVarAddress::Global(11), "你好\\s[9]".to_owned())
+        .unwrap();
+    world.mark_string_var_translated(StringVarAddress::Global(11));
+    world
+        .execute_string_command(&cmd122(vec![3_000_012, 0x000], vec!["\\s[11]"]), ctx, None)
+        .unwrap();
+    assert!(!world.is_string_var_translated(StringVarAddress::Global(12)));
+
+    world.write_number(VarAddress::Global(0), 5, ctx).unwrap();
+    world
+        .write_string(StringVarAddress::Global(13), "第\\v[0]章".to_owned())
+        .unwrap();
+    world.mark_string_var_translated(StringVarAddress::Global(13));
+    world
+        .execute_string_command(&cmd122(vec![3_000_014, 0x000], vec!["\\s[13]"]), ctx, None)
+        .unwrap();
+    assert!(world.is_string_var_translated(StringVarAddress::Global(14)));
+
+    // Finding 3: 0x201 peek respects active_slice_vars so peek + 0x301 consume never diverge on
+    // an unmatched multi-line suffix ("X\n行A\n行B" -> after consuming "X", suffix "行A\n行B" stays raw).
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_015, 0x000], vec!["X\n行A\n行B"]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_016, 0x301, 3_000_015], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(16)).unwrap(),
+        "X"
+    );
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_017, 0x201, 3_000_015], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    world
+        .execute_string_command(
+            &cmd122(vec![3_000_018, 0x301, 3_000_015], vec![]),
+            ctx,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(17)).unwrap(),
+        "行A"
+    );
+    assert_eq!(
+        world.read_string(StringVarAddress::Global(18)).unwrap(),
+        "行A"
+    );
+}

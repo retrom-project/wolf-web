@@ -549,21 +549,20 @@ impl WorldState {
             }
             0x100 => {
                 // Append (preserve/propagate translated marker when appending translated content
-                // onto an empty or already-translated variable, or neutral whitespace/controls
-                // onto an already-translated variable; clear on mixed untranslated text).
+                // onto a neutral/empty or already-translated variable, or neutral whitespace/
+                // punctuation/controls onto an already-translated variable; clear on mixed text).
                 let dst_var = decode_string_address(dst_raw, ctx.common_event).ok();
                 let dst_was_translated =
                     dst_var.is_some_and(|var| self.translated_string_vars.contains(&var));
                 let rhs_translated = self.is_122_source_translated(cmd, source_mode, 0, 2, ctx);
                 let rhs = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
                 let mut current = self.read_122_destination_text(dst_raw, ctx)?;
-                let old_empty = current.is_empty();
                 if current.len().saturating_add(rhs.len()) > MAX_STRING_BYTES {
                     return Err(WorldError::StringLimit {
                         limit: MAX_STRING_BYTES,
                     });
                 }
-                let keep_translated = (old_empty && rhs_translated)
+                let keep_translated = (is_neutral_slice_text(&current) && rhs_translated)
                     || (dst_was_translated && (rhs_translated || is_neutral_slice_text(&rhs)));
                 current.push_str(&rhs);
                 self.write_122_destination(dst_raw, current, ctx)?;
@@ -572,26 +571,7 @@ impl WorldState {
                 }
                 Ok(())
             }
-            0x200 => {
-                // First line (non-destructive): pre-translate multi-line dialogue read-only
-                // without mutating the source, and propagate translated marker to destination.
-                let mut src_translated = self.is_122_source_translated(cmd, source_mode, 0, 2, ctx);
-                let mut src = self.resolve_122_source(cmd, source_mode, 0, 2, ctx)?;
-                if !src_translated
-                    && let Some(translated) = self.try_translate_slice_source(&src, true)
-                {
-                    src = translated;
-                    src_translated = true;
-                }
-                let (line, _) = split_first_line(&src);
-                self.write_122_destination(dst_raw, line.to_owned(), ctx)?;
-                if src_translated
-                    && let Ok(dst_var) = decode_string_address(dst_raw, ctx.common_event)
-                {
-                    self.translated_string_vars.insert(dst_var);
-                }
-                Ok(())
-            }
+            0x200 => self.execute_122_peek_first_line(cmd, source_mode, dst_raw, ctx),
             0x300 => self.execute_122_consume_slice(cmd, source_mode, dst_raw, ctx, true),
             0x400 => self.execute_122_consume_slice(cmd, source_mode, dst_raw, ctx, false),
             0x800 => {
@@ -765,6 +745,37 @@ impl WorldState {
                 reason: format!("unsupported 122 source mode {other}"),
             }),
         }
+    }
+
+    /// Executes `op=122` `0x200` (non-destructive first-line peek), pre-translating multi-line
+    /// dialogue read-only while respecting `active_slice_vars` so peek + `0x300` consume loops
+    /// stay consistent on unmatched multi-line suffixes.
+    fn execute_122_peek_first_line(
+        &mut self,
+        cmd: &RawCommand,
+        source_mode: u32,
+        dst_raw: i32,
+        ctx: VarContext,
+    ) -> Result<(), WorldError> {
+        let (mut src, src_var) = self.read_122_consumable_source(cmd, source_mode, ctx)?;
+        let mut src_translated = match src_var {
+            Some(var) => self.translated_string_vars.contains(&var),
+            None => self.is_122_source_translated(cmd, source_mode, 0, 2, ctx),
+        };
+        let already_slicing = src_var.is_some_and(|var| self.active_slice_vars.contains(&var));
+        if !src_translated
+            && !already_slicing
+            && let Some(translated) = self.try_translate_slice_source(&src, true)
+        {
+            src = translated;
+            src_translated = true;
+        }
+        let (line, _) = split_first_line(&src);
+        self.write_122_destination(dst_raw, line.to_owned(), ctx)?;
+        if src_translated && let Ok(dst_var) = decode_string_address(dst_raw, ctx.common_event) {
+            self.translated_string_vars.insert(dst_var);
+        }
+        Ok(())
     }
 
     /// Executes `op=122` `0x300` (consume first line) or `0x400` (consume first UTF-8 char),

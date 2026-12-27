@@ -1,24 +1,40 @@
 use super::expansion::{
-    classify_expansion_prefix, find_matching_closing_bracket, string_addr_for_expansion_key,
+    ExpansionSourceKey, classify_expansion_prefix, classify_protected_display_control_prefix,
+    find_matching_closing_bracket, string_addr_for_expansion_key,
 };
 use super::text_utils::wolf_rich_text_token_len;
-use super::{DatabaseValue, VarContext, WorldState};
+use super::{DatabaseValue, MAX_EXPANSION_PASSES, VarContext, WorldState};
 use crate::arithmetic::{
     DatabaseAddress, StringVarAddress, decode_numeric_address, decode_string_address,
 };
 use wolf_data::{RawCommand, WolfString};
 
-/// Returns `true` when `text` contains no alphabetic/CJK letters outside WOLF rich-text
-/// display control tokens (e.g. `""`, `"\n"`, `" "`, `","`, `"\c[11]"`, `"\f[20]"`).
+/// Returns the byte length of a neutral WOLF display/escape control token at the start of `rest`
+/// (`\\`, `\n`, full bracketed display controls such as `\img[icon.png]` / `\imgS[...]` /
+/// `\cE[...]` / `\wE[...]` / `\f[...]` / `\c[...]`, and short rich-text codes like `\E`/`<C>`).
+fn neutral_control_token_len(rest: &str) -> Option<usize> {
+    if rest.starts_with("\\\\") || rest.starts_with("\\n") {
+        return Some(2);
+    }
+    if let Some(prefix_len) = classify_protected_display_control_prefix(rest)
+        && let Some(rel_end) = find_matching_closing_bracket(&rest[prefix_len..])
+    {
+        return Some(prefix_len + rel_end + 1);
+    }
+    wolf_rich_text_token_len(rest)
+}
+
+/// Returns `true` when `text` contains no alphabetic/CJK letters outside neutral WOLF display
+/// control tokens (`\\`, `\n`, `\img[...]`, `\imgS[...]`, `\c[...]`, `\f[...]`, `\E`, `<C>`, etc.).
 ///
-/// Used so appending or replacing neutral punctuation/whitespace/control codes onto an
+/// Used so appending or prefixing neutral punctuation/whitespace/control codes with an
 /// already-translated string variable preserves its `translated_string_vars` marker, while
-/// appending untranslated narrative words clears the marker so mixed strings remain translatable.
+/// mixing untranslated narrative words clears the marker so mixed strings remain translatable.
 pub(super) fn is_neutral_slice_text(text: &str) -> bool {
     let mut i = 0usize;
     while i < text.len() {
         let rest = &text[i..];
-        if let Some(tok_len) = wolf_rich_text_token_len(rest) {
+        if let Some(tok_len) = neutral_control_token_len(rest) {
             i += tok_len;
             continue;
         }
@@ -104,7 +120,8 @@ impl WorldState {
 
     /// Returns `true` when `raw` (a WOLF literal string subject to `\s`/`\cself`/`\sysS` expansion)
     /// expands at least one `translated_string_vars` entry and contains zero untranslated
-    /// alphabetic/CJK text outside those translated variables.
+    /// alphabetic/CJK text (either directly in `raw` or via nested expansion tokens inside a
+    /// translated variable's value).
     pub(crate) fn literal_expands_only_translated_vars(&self, raw: &str, ctx: VarContext) -> bool {
         if self.translated_string_vars.is_empty()
             || !raw.contains('\\')
@@ -112,20 +129,41 @@ impl WorldState {
         {
             return false;
         }
-        let mut cursor = 0usize;
-        let mut saw_translated_var = false;
         let mut visiting = Vec::new();
-        while let Some(offset) = raw[cursor..].find('\\') {
+        self.scan_translated_expansion_tokens(raw, ctx, &mut visiting, 0, true)
+    }
+
+    /// Scans expansion tokens in `input`:
+    /// - When `require_neutral_literals` is `true` (top-level untranslated literal), every literal
+    ///   segment outside tokens must be neutral (`is_neutral_slice_text`) and at least one token
+    ///   must resolve to a `translated_string_vars` entry.
+    /// - When `require_neutral_literals` is `false` (nested content of a variable already marked in
+    ///   `translated_string_vars`), surrounding literal text is already translated and only nested
+    ///   expansion tokens are validated against untranslated non-neutral content.
+    fn scan_translated_expansion_tokens(
+        &self,
+        input: &str,
+        ctx: VarContext,
+        visiting: &mut Vec<ExpansionSourceKey>,
+        depth: usize,
+        require_neutral_literals: bool,
+    ) -> bool {
+        if depth >= MAX_EXPANSION_PASSES {
+            return false;
+        }
+        let mut cursor = 0usize;
+        let mut saw_translated_var = !require_neutral_literals;
+        while let Some(offset) = input[cursor..].find('\\') {
             let start = cursor + offset;
-            if !is_neutral_slice_text(&raw[cursor..start]) {
+            if require_neutral_literals && !is_neutral_slice_text(&input[cursor..start]) {
                 return false;
             }
-            let suffix = &raw[start..];
+            let suffix = &input[start..];
+            if let Some(tok_len) = neutral_control_token_len(suffix) {
+                cursor = start + tok_len;
+                continue;
+            }
             let Some((token_kind, prefix_len)) = classify_expansion_prefix(suffix) else {
-                if let Some(tok_len) = wolf_rich_text_token_len(suffix) {
-                    cursor = start + tok_len;
-                    continue;
-                }
                 cursor = start + 1;
                 continue;
             };
@@ -137,7 +175,8 @@ impl WorldState {
             let end = start + prefix_len + rel_end + 1;
             let payload_buf;
             let payload = if raw_payload.contains('\\') {
-                let Ok(expanded) = self.expand_text_with_stack(raw_payload, ctx, &mut visiting, 1)
+                let Ok(expanded) =
+                    self.expand_text_with_stack(raw_payload, ctx, visiting, depth + 1)
                 else {
                     return false;
                 };
@@ -147,20 +186,61 @@ impl WorldState {
                 raw_payload
             };
             let Ok((raw_value, source_key)) =
-                self.eval_expansion_token(token_kind, payload, ctx, 0)
+                self.eval_expansion_token(token_kind, payload, ctx, depth)
             else {
                 return false;
             };
+            if let Some(key) = source_key
+                && visiting.contains(&key)
+            {
+                cursor = end;
+                continue;
+            }
             if source_key
                 .and_then(string_addr_for_expansion_key)
                 .is_some_and(|addr| self.translated_string_vars.contains(&addr))
             {
+                if raw_value.contains('\\') {
+                    if let Some(key) = source_key {
+                        visiting.push(key);
+                    }
+                    let nested_clean = self.scan_translated_expansion_tokens(
+                        &raw_value,
+                        ctx,
+                        visiting,
+                        depth + 1,
+                        false,
+                    );
+                    if source_key.is_some() {
+                        visiting.pop();
+                    }
+                    if !nested_clean {
+                        return false;
+                    }
+                }
                 saw_translated_var = true;
             } else if !is_neutral_slice_text(&raw_value) {
                 return false;
+            } else if raw_value.contains('\\') {
+                if let Some(key) = source_key {
+                    visiting.push(key);
+                }
+                let nested_clean = self.scan_translated_expansion_tokens(
+                    &raw_value,
+                    ctx,
+                    visiting,
+                    depth + 1,
+                    true,
+                );
+                if source_key.is_some() {
+                    visiting.pop();
+                }
+                if !nested_clean && !is_neutral_slice_text(&raw_value) {
+                    return false;
+                }
             }
             cursor = end;
         }
-        saw_translated_var && is_neutral_slice_text(&raw[cursor..])
+        saw_translated_var && (!require_neutral_literals || is_neutral_slice_text(&input[cursor..]))
     }
 }

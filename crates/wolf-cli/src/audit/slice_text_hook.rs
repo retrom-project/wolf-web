@@ -233,13 +233,14 @@ impl SliceDataflowState {
         if !text.contains('\\') {
             return false;
         }
+        let lower = text.to_ascii_lowercase();
         self.sliced_dst_vars.iter().any(|&addr| {
             if (3_000_000..=3_099_999).contains(&addr) {
-                text.contains(&format!("\\s[{}]", addr - 3_000_000))
+                lower.contains(&format!("\\s[{}]", addr - 3_000_000))
             } else if (1_600_000..=1_600_099).contains(&addr) {
-                text.contains(&format!("\\cself[{}]", addr - 1_600_000))
+                lower.contains(&format!("\\cself[{}]", addr - 1_600_000))
             } else if (9_900_000..=9_999_999).contains(&addr) {
-                text.contains(&format!("\\sysS[{}]", addr - 9_900_000))
+                lower.contains(&format!("\\syss[{}]", addr - 9_900_000))
             } else {
                 false
             }

@@ -741,7 +741,7 @@ fn append_checked_slices(out: &mut String, slices: &[&str]) -> Result<(), WorldE
 
 /// Matches non-ruby WOLF display control prefixes whose `[...]` argument payload (e.g. image
 /// path, font slot, numeric offset/color/wait) must always expand without display translation.
-fn classify_protected_display_control_prefix(suffix: &str) -> Option<usize> {
+pub(super) fn classify_protected_display_control_prefix(suffix: &str) -> Option<usize> {
     const PROTECTED: &[&str] = &[
         "\\imgS[", "\\img[", "\\font[", "\\f+[", "\\f[", "\\mx[", "\\my[", "\\c[", "\\space[",
         "\\ax[", "\\ay[", "\\cE[", "\\wE[", "\\cS[", "\\cR[", "\\-[", "\\w[", "\\at[", "\\iS[",

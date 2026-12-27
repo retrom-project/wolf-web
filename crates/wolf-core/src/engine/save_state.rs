@@ -113,8 +113,8 @@ impl WolfEngine {
         self.world = snapshot.world;
         self.world.icon_table = prev_icon_table;
         self.world.common_event_names = prev_common_event_names;
-        self.world.text_hook = prev_text_hook;
         self.reapply_config_to_restored_world();
+        self.world.set_text_hook(prev_text_hook);
 
         self.vm = snapshot.vm;
         self.vm.set_frame_step(self.frame_step);

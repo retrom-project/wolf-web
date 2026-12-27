@@ -776,11 +776,13 @@ impl WorldState {
         }
     }
 
-    /// Installs or clears the read-only `RTXTTHK1` display-boundary translation hook.
+    /// Installs or clears the read-only `RTXTTHK1` display-boundary translation hook, immediately
+    /// refreshing engine-synthesized `SysS[4..=6]` pad binding labels from `Sys[55..=57]`.
     pub fn set_text_hook(&mut self, hook: Option<Arc<crate::text_hook::TextHook>>) {
         self.text_hook = hook;
         self.active_slice_vars.clear();
         self.translated_string_vars.clear();
+        self.refresh_pad_binding_labels();
     }
 
     /// Borrows the active `RTXTTHK1` display-boundary translation hook, if loaded.

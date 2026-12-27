@@ -106,7 +106,7 @@ pub(crate) fn import_decoded_native_sav_to_snapshot(
         .hydrate_from_boot_static(ctx.boot_static_databases);
     world.active_map_id = Some(map_id);
     world.text_encoding = ctx.text_encoding;
-    world.text_hook.clone_from(&ctx.text_hook);
+    world.set_text_hook(ctx.text_hook.clone());
 
     let scene = build_scene_from_native(decoded, &mut world, ctx, assets)?;
     let pictures = build_pictures_from_native(decoded, &scene, &mut world, ctx, assets)?;

@@ -1354,6 +1354,242 @@ class CorpusRegressionTests(unittest.TestCase):
         help_text = cr.build_arg_parser().format_help()
         self.assertIn("--perf-regression-pct", help_text)
         self.assertIn("--mem-regression-pct", help_text)
+        self.assertIn("--canary-per-bucket", help_text)
+        self.assertIn("--browser-canary-per-bucket", help_text)
+        self.assertIn("--canary-game", help_text)
+        self.assertIn("--browser-canary-game", help_text)
+
+    def test_issue_143_init_manifest_canary_selection_documented_workflow_and_clear_errors(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            for name in ("A_G1_First.zip", "B_G1_Second.zip", "C_G1_Heavy.zip", "D_G4_Modern.zip"):
+                (corpus / name).write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+            fake_cli = root / "fake_cli.py"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "sub, name = args[0], pathlib.Path(args[1]).name\n"
+                "if sub == 'inspect-game':\n"
+                "    bucket = 'G4-WolfCrypt35' if 'G4' in name else 'G1-Classic2x'\n"
+                "    heavy = 'Heavy' in name\n"
+                "    print(json.dumps({\n"
+                "        'label': name, 'effective_encoding': 'Utf8' if 'G4' in name else 'Cp932',\n"
+                "        'fingerprint': {'generation_bucket': bucket, 'has_heavy_media': heavy, 'media_summary': {'has_midi': heavy, 'ogv_count': 0, 'max_ogv_bytes': 0, 'wolfx_font_count': 0, 'prebundled_native_sav_count': 0}}\n"
+                "    }))\n"
+                "elif sub == 'audit-game':\n"
+                "    print(json.dumps({'failures': []}))\n"
+                "elif sub == 'boot-game':\n"
+                "    print(json.dumps({\n"
+                "        'label': name, 'boot_ok': True, 'ticks_requested': 30, 'ticks_completed': 30,\n"
+                "        'active_map_id': 1, 'dumped_frame': None, 'invariants': {},\n"
+                "        'perf_metrics': {'vfs_mount_ms': 1.0, 'font_load_ms': 0.2, 'db_parse_ms': 0.2, 'vm_tick_us': {'count': 30, 'mean_us': 40.0, 'p50_us': 40, 'p95_us': 50, 'p99_us': 55, 'max_us': 60}, 'frame_dump_render_ms': 0.0, 'resource_peaks': {'vfs_decoded_bytes': 1024, 'max_active_fibers': 1, 'max_picture_entries': 1, 'max_quad_count': 2, 'peak_rss_bytes': 1000000}}\n"
+                "    }))\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            # 1. Default `--init-manifest` selects 1 canary per bucket + HeavyMedia coverage
+            #    and 1 browser_canary per bucket, so documented Step 1 -> 2 -> 3 works out of box!
+            manifest_default = root / "manifest-default.json"
+            self.assertEqual(
+                cr.main(
+                    [
+                        "--init-manifest",
+                        str(manifest_default),
+                        "--corpus-dir",
+                        str(corpus),
+                        "--wolf-cli",
+                        str(fake_cli),
+                    ]
+                ),
+                0,
+            )
+            data = json.loads(manifest_default.read_text(encoding="utf-8"))
+            by_path = {rec["path"]: rec for rec in data["games"]}
+            self.assertTrue(by_path["A_G1_First.zip"]["canary"])
+            self.assertTrue(by_path["A_G1_First.zip"]["browser_canary"])
+            self.assertFalse(by_path["B_G1_Second.zip"]["canary"])
+            self.assertFalse(by_path["B_G1_Second.zip"]["browser_canary"])
+            self.assertTrue(by_path["C_G1_Heavy.zip"]["canary"])  # HeavyMedia cross-slice guarantee
+            self.assertFalse(by_path["C_G1_Heavy.zip"]["browser_canary"])
+            self.assertTrue(by_path["D_G4_Modern.zip"]["canary"])
+            self.assertTrue(by_path["D_G4_Modern.zip"]["browser_canary"])
+
+            # Documented Step 2 (full baseline) + Step 3 (`--tier canary --baseline`) pass with exit 0!
+            baseline_path = root / "baseline.json"
+            self.assertEqual(
+                cr.main(
+                    [
+                        "--manifest",
+                        str(manifest_default),
+                        "--corpus-dir",
+                        str(corpus),
+                        "--output-dir",
+                        str(root / "full-run"),
+                        "--no-dump-frames",
+                        "--ticks",
+                        "30",
+                        "--wolf-cli",
+                        str(fake_cli),
+                        "--save-baseline",
+                        str(baseline_path),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                cr.main(
+                    [
+                        "--manifest",
+                        str(manifest_default),
+                        "--corpus-dir",
+                        str(corpus),
+                        "--tier",
+                        "canary",
+                        "--output-dir",
+                        str(root / "canary-run"),
+                        "--no-dump-frames",
+                        "--ticks",
+                        "30",
+                        "--wolf-cli",
+                        str(fake_cli),
+                        "--baseline",
+                        str(baseline_path),
+                        "--fail-on-perf-regression",
+                    ]
+                ),
+                0,
+            )
+            canary_summary = json.loads(
+                (root / "canary-run" / "summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(canary_summary["games"]), 3)
+
+            # 2. `--canary-per-bucket 0` leaves all flags false; `--tier canary` exits 2 with a
+            #    clear, non-misleading error (NOT "no WOLF games ... discovered").
+            manifest_none = root / "manifest-none.json"
+            self.assertEqual(
+                cr.main(
+                    [
+                        "--init-manifest",
+                        str(manifest_none),
+                        "--corpus-dir",
+                        str(corpus),
+                        "--canary-per-bucket",
+                        "0",
+                        "--wolf-cli",
+                        str(fake_cli),
+                    ]
+                ),
+                0,
+            )
+            none_data = json.loads(manifest_none.read_text(encoding="utf-8"))
+            self.assertTrue(all(not r["canary"] and not r["browser_canary"] for r in none_data["games"]))
+
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc_empty_canary = cr.main(
+                    [
+                        "--manifest",
+                        str(manifest_none),
+                        "--corpus-dir",
+                        str(corpus),
+                        "--tier",
+                        "canary",
+                        "--wolf-cli",
+                        str(fake_cli),
+                    ]
+                )
+            self.assertEqual(rc_empty_canary, 2)
+            err_msg = stderr_buf.getvalue()
+            self.assertIn("4 games", err_msg)
+            self.assertIn("--tier canary", err_msg)
+            self.assertNotIn("no WOLF games (.zip or game directories) discovered", err_msg)
+
+            # 3. Bucket zero-match on non-empty manifest also emits accurate filter error.
+            stderr_bucket = io.StringIO()
+            with contextlib.redirect_stderr(stderr_bucket):
+                rc_empty_bucket = cr.main(
+                    [
+                        "--manifest",
+                        str(manifest_default),
+                        "--corpus-dir",
+                        str(corpus),
+                        "--bucket",
+                        "G5-ProChaCha",
+                        "--wolf-cli",
+                        str(fake_cli),
+                    ]
+                )
+            self.assertEqual(rc_empty_bucket, 2)
+            self.assertIn("--bucket G5-ProChaCha", stderr_bucket.getvalue())
+            self.assertNotIn("no WOLF games (.zip or game directories) discovered", stderr_bucket.getvalue())
+
+            # 4. Explicit `--canary-game` / `--browser-canary-game` disables auto-selection unless overridden.
+            manifest_explicit = root / "manifest-explicit.json"
+            self.assertEqual(
+                cr.main(
+                    [
+                        "--init-manifest",
+                        str(manifest_explicit),
+                        "--corpus-dir",
+                        str(corpus),
+                        "--canary-game",
+                        "B_G1_Second",
+                        "--browser-canary-game",
+                        "D_G4_Modern",
+                        "--wolf-cli",
+                        str(fake_cli),
+                    ]
+                ),
+                0,
+            )
+            exp_by_path = {
+                rec["path"]: rec
+                for rec in json.loads(manifest_explicit.read_text(encoding="utf-8"))["games"]
+            }
+            self.assertFalse(exp_by_path["A_G1_First.zip"]["canary"])
+            self.assertTrue(exp_by_path["B_G1_Second.zip"]["canary"])
+            self.assertFalse(exp_by_path["B_G1_Second.zip"]["browser_canary"])
+            self.assertFalse(exp_by_path["D_G4_Modern.zip"]["canary"])
+            self.assertTrue(exp_by_path["D_G4_Modern.zip"]["browser_canary"])
+
+            # 5. Negative counts and init-only flags without `--init-manifest` fail with exit 2.
+            self.assertEqual(
+                cr.main(
+                    [
+                        "--init-manifest",
+                        str(root / "bad.json"),
+                        "--corpus-dir",
+                        str(corpus),
+                        "--canary-per-bucket",
+                        "-1",
+                        "--wolf-cli",
+                        str(fake_cli),
+                    ]
+                ),
+                2,
+            )
+            self.assertEqual(
+                cr.main(
+                    [
+                        "--manifest",
+                        str(manifest_default),
+                        "--canary-per-bucket",
+                        "1",
+                        "--wolf-cli",
+                        str(fake_cli),
+                    ]
+                ),
+                2,
+            )
 
 
 if __name__ == "__main__":

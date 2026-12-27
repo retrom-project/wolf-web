@@ -450,7 +450,9 @@ impl WebRenderer {
         }
     }
 
-    /// Clear tracked screen capture IDs and prior-frame state (called on VFS remount/reset).
+    /// Clear tracked screen capture IDs, dynamic text validity, video/dynamic-RGBA textures, and
+    /// prior-frame state (called on `boot_engine` / `ReturnToTitle`), preserving static `ImagePath`
+    /// textures for the currently mounted VFS.
     pub fn reset_captures(&mut self) {
         match self {
             #[cfg(target_arch = "wasm32")]
@@ -458,6 +460,18 @@ impl WebRenderer {
             #[cfg(test)]
             Self::SimulatedGpu(sim) => sim.reset_captures(),
             Self::Software(sw) => sw.reset_captures(),
+        }
+    }
+
+    /// Evict all VFS-backed static `ImagePath` textures, atlas pages, baked filters, captures,
+    /// dynamic text, and video/dynamic-RGBA textures (called when `mount_sources` replaces VFS).
+    pub fn reset_for_remount(&mut self) {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Gpu(gpu) => gpu.reset_for_remount(),
+            #[cfg(test)]
+            Self::SimulatedGpu(sim) => sim.reset_for_remount(),
+            Self::Software(sw) => sw.reset_for_remount(),
         }
     }
 

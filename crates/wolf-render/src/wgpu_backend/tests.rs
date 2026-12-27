@@ -1299,3 +1299,96 @@ fn issue_106_wgpu_batch_planner_assigns_map_zoom_scissor_only_to_map_pass() {
     let (_, zoomed_in_batches) = plan_draw_batches_for_scene(&scene);
     assert!(zoomed_in_batches.iter().all(|b| b.clip_rect.is_none()));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn issue_142_wgpu_clear_all_textures_evicts_atlas_baked_filters_and_mask_while_keeping_solid_white()
+{
+    use wolf_core::render_scene::{ConversionFilterOp, PictureFilter, ScreenMaskOp};
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = poll_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    })) else {
+        return;
+    };
+    let Ok((device, queue)) =
+        poll_ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let mut compositor =
+        WgpuCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, [8, 8]);
+    let img_key = TextureRef::ImagePath("Picture/portrait.png".into());
+    // 4x3 solid red (atlas-eligible `<= 128x128`)
+    let red_4x3 = [255u8, 0, 0, 255].repeat(4 * 3);
+    compositor.upload_rgba_texture(&device, &queue, img_key.clone(), 4, 3, &red_4x3);
+    assert_eq!(compositor.texture_dimensions(&img_key), Some([4, 3]));
+    assert!(compositor.atlas_stats().allocated_pages >= 1);
+
+    let mut filter = PictureFilter::new();
+    filter.push(ConversionFilterOp::Invert);
+    let mut scene1 = RenderScene::new(8, 8);
+    scene1.picture_conversion_filters.insert(1, filter);
+    scene1.screen_mask_ops.push(ScreenMaskOp::Fill);
+    scene1.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(1),
+        texture: img_key.clone(),
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 3.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: false,
+    });
+    let _ = render_and_readback_gpu(&device, &queue, &mut compositor, &scene1);
+    assert!(compositor.baked_filter_bytes() > 0);
+
+    // Remount invalidation must drop atlas pages, static ImagePath, baked filters, and dirty mask
+    // while keeping built-in SolidWhite and TextureCache invariants intact.
+    compositor.clear_all_textures();
+    assert_eq!(compositor.texture_dimensions(&img_key), None);
+    assert_eq!(
+        compositor.texture_dimensions(&TextureRef::SolidWhite),
+        Some([1, 1])
+    );
+    assert_eq!(compositor.atlas_stats().allocated_pages, 0);
+    assert_eq!(compositor.baked_filter_bytes(), 0);
+    assert!(compositor.textures.invariants_hold());
+
+    // Upload blue 2x2 under the exact same ImagePath and render with empty mask_ops + masked=true:
+    // mask must have reset to drawable (0) and pixels must be blue (not stale red).
+    let blue_2x2 = [0u8, 0, 255, 255].repeat(2 * 2);
+    compositor.upload_rgba_texture(&device, &queue, img_key.clone(), 2, 2, &blue_2x2);
+    assert_eq!(compositor.texture_dimensions(&img_key), Some([2, 2]));
+    let mut scene2 = RenderScene::new(8, 8);
+    scene2.quads.push(DrawQuad {
+        layer: RenderLayer::UiPicture(1),
+        texture: img_key,
+        uv: UvRect::FULL,
+        geometry: QuadGeometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2.0,
+            height: 2.0,
+        },
+        rotation: 0.0,
+        opacity: 255,
+        rgb_tint: [0, 0, 0],
+        blend: BlendMode::Normal,
+        masked: true,
+    });
+    let px = render_and_readback_gpu(&device, &queue, &mut compositor, &scene2);
+    assert_eq!(&px[0..4], &[0, 0, 255, 255]);
+    assert!(compositor.textures.invariants_hold());
+}

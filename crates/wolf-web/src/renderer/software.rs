@@ -186,13 +186,27 @@ impl SoftwareTarget {
     }
 
     /// Clear tracked screen/map capture IDs, dynamic text cache validity, dynamic RGBA images,
-    /// video frames, and cached prior framebuffer (e.g., on remount or `ReturnToTitle` reboot).
+    /// video frames, and cached prior framebuffer (e.g., on `boot_engine` or `ReturnToTitle`).
+    ///
+    /// Preserves static `ImagePath` textures so intra-mount reboots reuse already decoded assets.
     pub fn reset_captures(&mut self) {
         self.captured_ids.clear();
         self.captured_map_ids.clear();
         self.live_dynamic_text.clear();
+        self.textures.clear_captures();
         self.textures.clear_videos();
         self.textures.clear_dynamic_rgba();
+        self.last_surface = None;
+    }
+
+    /// Evict all cached textures (including static `ImagePath` assets and baked conversion
+    /// filters) and capture state so a same-session VFS remount never serves stale pixels.
+    pub fn reset_for_remount(&mut self) {
+        self.captured_ids.clear();
+        self.captured_map_ids.clear();
+        self.live_dynamic_text.clear();
+        self.textures.clear();
+        self.renderer.clear_baked_filters();
         self.last_surface = None;
     }
 

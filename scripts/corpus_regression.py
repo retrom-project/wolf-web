@@ -1521,6 +1521,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Scan --corpus-dir with `wolf-cli inspect-game --json` and write a `wolf-corpus-manifest/v1` JSON file, then exit.",
     )
     parser.add_argument(
+        "--canary-per-bucket",
+        type=int,
+        default=None,
+        help=(
+            "For --init-manifest: mark up to N representative games per generation bucket as canary "
+            "(default: 1, or 0 when --canary-game/--browser-canary-game is given; pass 0 to leave all canary flags false)."
+        ),
+    )
+    parser.add_argument(
+        "--browser-canary-per-bucket",
+        type=int,
+        default=None,
+        help=(
+            "For --init-manifest: mark up to N representative games per generation bucket as browser_canary "
+            "(default: min(1, canary-per-bucket), or 0 when --canary-game/--browser-canary-game is given; pass 0 to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--canary-game",
+        action="append",
+        default=[],
+        help=(
+            "For --init-manifest: mark games matching this game_id or relative path substring as canary "
+            "(repeatable; disables automatic per-bucket canary selection unless --canary-per-bucket is also set)."
+        ),
+    )
+    parser.add_argument(
+        "--browser-canary-game",
+        action="append",
+        default=[],
+        help=(
+            "For --init-manifest: mark games matching this game_id or relative path substring as browser_canary "
+            "(repeatable; disables automatic per-bucket selection unless --browser-canary-per-bucket is also set)."
+        ),
+    )
+    parser.add_argument(
         "--manifest",
         default=None,
         help="Path to a `wolf-corpus-manifest/v1` JSON manifest selecting targets, buckets, overrides, and waivers.",
@@ -1854,6 +1890,18 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if args.canary_per_bucket is not None and args.canary_per_bucket < 0:
+            print(
+                f"error: --canary-per-bucket must be >= 0, got {args.canary_per_bucket}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.browser_canary_per_bucket is not None and args.browser_canary_per_bucket < 0:
+            print(
+                f"error: --browser-canary-per-bucket must be >= 0, got {args.browser_canary_per_bucket}",
+                file=sys.stderr,
+            )
+            return 2
         wolf_cli = resolve_wolf_cli(args.wolf_cli, args.build)
         out_manifest = Path(args.init_manifest)
         manifest = init_manifest(
@@ -1868,11 +1916,37 @@ def main(argv: list[str] | None = None) -> int:
             dedupe_by_name=args.dedupe_by_name,
             name_filter=args.filter,
             limit=args.limit,
+            canary_per_bucket=args.canary_per_bucket,
+            browser_canary_per_bucket=args.browser_canary_per_bucket,
+            canary_games=list(args.canary_game or []),
+            browser_canary_games=list(args.browser_canary_game or []),
+        )
+        canary_count = sum(
+            1
+            for rec in manifest["games"]
+            if rec.get("canary") or rec.get("browser_canary")
+        )
+        browser_canary_count = sum(
+            1 for rec in manifest["games"] if rec.get("browser_canary")
         )
         print(
-            f"corpus-manifest: initialized {len(manifest['games'])} games -> {out_manifest}"
+            f"corpus-manifest: initialized {len(manifest['games'])} games "
+            f"({canary_count} canary, {browser_canary_count} browser_canary) -> {out_manifest}"
         )
         return 0
+
+    if (
+        args.canary_per_bucket is not None
+        or args.browser_canary_per_bucket is not None
+        or args.canary_game
+        or args.browser_canary_game
+    ):
+        print(
+            "error: --canary-per-bucket, --browser-canary-per-bucket, --canary-game, and "
+            "--browser-canary-game can only be used with --init-manifest",
+            file=sys.stderr,
+        )
+        return 2
 
     if not args.manifest and not corpus_dirs:
         print("error: provide at least one of --manifest or --corpus-dir", file=sys.stderr)
@@ -1909,7 +1983,48 @@ def main(argv: list[str] | None = None) -> int:
         manifest_games = _build_adhoc_manifest_games(corpus_dirs, args)
 
     if not manifest_games:
-        print("error: no WOLF games (.zip or game directories) discovered", file=sys.stderr)
+        if args.manifest:
+            total_in_manifest = int(_meta.get("total_manifest_games", 0))
+            canary_in_manifest = int(_meta.get("canary_manifest_games", 0))
+            if total_in_manifest == 0:
+                print(
+                    f"error: manifest {args.manifest} contains 0 games",
+                    file=sys.stderr,
+                )
+            elif args.tier == "canary" and canary_in_manifest == 0:
+                print(
+                    f"error: manifest {args.manifest} has {total_in_manifest} games, but 0 are "
+                    f'marked canary or browser_canary for --tier canary (set "canary": true / '
+                    f'"browser_canary": true in the manifest, or re-run --init-manifest with '
+                    f"--canary-per-bucket / --canary-game)",
+                    file=sys.stderr,
+                )
+            else:
+                active_filters: list[str] = []
+                if args.tier != "full":
+                    active_filters.append(f"--tier {args.tier}")
+                if args.bucket is not None:
+                    active_filters.append(f"--bucket {args.bucket}")
+                if args.filter:
+                    active_filters.append(f"--filter {args.filter!r}")
+                if args.limit is not None:
+                    active_filters.append(f"--limit {args.limit}")
+                filter_desc = ", ".join(active_filters) or "active filters"
+                print(
+                    f"error: manifest {args.manifest} has {total_in_manifest} games, "
+                    f"but 0 matched {filter_desc}",
+                    file=sys.stderr,
+                )
+        elif args.filter:
+            print(
+                f"error: no WOLF games (.zip or game directories) discovered matching --filter {args.filter!r}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "error: no WOLF games (.zip or game directories) discovered",
+                file=sys.stderr,
+            )
         return 2
 
     out_dir = Path(args.output_dir)
@@ -1954,6 +2069,11 @@ def main(argv: list[str] | None = None) -> int:
             for res in results
             if res["game_id"] in meta_by_id and meta_by_id[res["game_id"]].browser_canary
         ]
+        if not canary_pairs:
+            print(
+                "warning: --run-browser-canaries was enabled, but 0 selected games have browser_canary=true",
+                file=sys.stderr,
+            )
         browser_workers = max(1, int(args.browser_jobs))
         with concurrent.futures.ThreadPoolExecutor(max_workers=browser_workers) as bpool:
             bfutures = []

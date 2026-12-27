@@ -944,7 +944,11 @@ fn dynamic_text_overlay_applies_uniform_top_shift_to_prevent_top_clipping_on_ove
     );
 }
 
-fn build_named_minimal_ttf_with_advance(family: &str, ch: char, advance_units: u16) -> Vec<u8> {
+pub(super) fn build_named_minimal_ttf_with_advance(
+    family: &str,
+    ch: char,
+    advance_units: u16,
+) -> Vec<u8> {
     let codepoint = u16::try_from(ch as u32).unwrap();
     let mut head = vec![0u8; 54];
     head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());

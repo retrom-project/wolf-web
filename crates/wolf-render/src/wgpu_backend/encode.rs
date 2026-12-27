@@ -513,8 +513,9 @@ impl WgpuCompositor {
             }),
         );
 
-        // Update GPU screen mask buffer whenever `screen_mask_ops` changes (including `AndImage`/`OrImage`).
-        if scene.screen_mask_ops != self.last_mask_ops {
+        // Update GPU screen mask buffer whenever `screen_mask_ops` changes or was invalidated
+        // (e.g., on same-session VFS remount when a mask image path may resolve to new pixels).
+        if self.mask_dirty || scene.screen_mask_ops != self.last_mask_ops {
             self.encode_screen_mask_ops(
                 ctx.device,
                 ctx.queue,

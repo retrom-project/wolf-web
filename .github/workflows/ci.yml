@@ -48,11 +48,12 @@ jobs:
           cargo clippy --target wasm32-unknown-unknown --locked --all-targets \
             -p wolf-vfs -p wolf-data -p wolf-core -p wolf-media -p wolf-render -p wolf-web -p wolf-ogv \
             -- -D warnings
-      - name: Check JS modules and host contract unit tests
+      - name: Check JS modules and host/script unit tests
         run: |
           set -euo pipefail
           for f in platform/web/*.mjs; do node --check "$f"; done
           node --test scripts/test_wolf_web_js.mjs
+          python3 -B -m unittest scripts/test_corpus_regression.py scripts/test_build_retrom_candidate.py
       - name: Build candidate twice and verify bit-identical reproducibility
         run: |
           set -euo pipefail

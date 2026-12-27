@@ -834,6 +834,16 @@ impl WgpuCanvasTarget {
         self.has_rendered_frame = false;
     }
 
+    pub(super) fn reset_for_remount(&mut self) {
+        self.captured_ids.clear();
+        self.captured_map_ids.clear();
+        self.live_dynamic_text.clear();
+        if let Some(active) = self.active.as_mut() {
+            active.compositor.clear_all_textures();
+        }
+        self.has_rendered_frame = false;
+    }
+
     pub(super) fn remove_video_texture(&mut self, picture_id: i32) {
         if let Some(active) = self.active.as_mut() {
             active.compositor.remove_video_texture(picture_id);

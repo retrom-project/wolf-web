@@ -338,6 +338,23 @@ impl WgpuCompositor {
         });
     }
 
+    /// Evicts all mounted-asset, dynamic text, capture, video, gradient, and dynamic RGBA GPU
+    /// textures (preserving only the built-in `TextureRef::SolidWhite` texture), drops all dynamic
+    /// shelf atlas pages, clears derived baked conversion filters, and invalidates cached screen
+    /// mask state so a same-session VFS remount never reuses stale textures or pixels.
+    pub fn clear_all_textures(&mut self) {
+        self.textures
+            .retain(|k, _| matches!(k, TextureRef::SolidWhite));
+        self.atlas.clear_all_pages();
+        self.textures
+            .set_external_bytes(self.atlas.resident_bytes());
+        self.baked_filters.clear();
+        self.dynamic_hashes.clear();
+        self.last_mask_ops.clear();
+        self.mask_dirty = true;
+        self.offscreen_holds_last_scene = false;
+    }
+
     /// Pins every currently resident texture referenced by `scene` to the current frame generation
     /// so pre-frame texture uploads never evict assets needed by the upcoming render pass.
     pub fn pin_scene_textures(&mut self, scene: &RenderScene) {
@@ -586,6 +603,7 @@ impl WgpuCompositor {
             }
             self.upload_screen_mask(queue, &next_mask)?;
             self.last_mask_ops = ops.to_vec();
+            self.mask_dirty = false;
             return Ok(());
         }
 
@@ -663,6 +681,7 @@ impl WgpuCompositor {
             });
         }
         self.last_mask_ops = ops.to_vec();
+        self.mask_dirty = false;
         Ok(())
     }
 

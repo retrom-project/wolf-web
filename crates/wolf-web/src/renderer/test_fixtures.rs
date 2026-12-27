@@ -241,6 +241,12 @@ impl SimulatedGpuTarget {
         }
     }
 
+    pub fn reset_for_remount(&mut self) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.reset_for_remount();
+        }
+    }
+
     pub fn render_scene(&mut self, scene: &RenderScene) -> Result<(), WebHostError> {
         self.resize(scene.backing_dimensions());
         if self.recovering || self.health.is_device_lost() {

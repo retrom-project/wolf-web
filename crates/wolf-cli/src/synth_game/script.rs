@@ -104,7 +104,7 @@ fn build_map0_choice_loop_cmds() -> Vec<Vec<u8>> {
 
     vec![
         encode_cmd(170, &[], 0, &[]),
-        encode_cmd(102, &[0x04], 1, &[&opt1, &opt2, &opt3, &opt4]),
+        encode_cmd(102, &[0x14], 1, &[&opt1, &opt2, &opt3, &opt4]),
         // Branch 1: Load native SaveData01.sav (op=220 mode=1, slot=1) -> enters Map 1
         encode_cmd(401, &[1], 1, &[]),
         encode_cmd(220, &[1, 1], 2, &[]),
@@ -184,7 +184,7 @@ pub(super) fn build_map2_hazard_room() -> Vec<u8> {
         // Disable logical + raw mouse/keyboard/pad input and block on unreachable Choice to trigger StuckDetector
         encode_cmd(126, &[0x2F7], 0, &[]),
         encode_cmd(126, &[0x1000_0103], 0, &[]),
-        encode_cmd(102, &[0x02], 0, &[&wait_a, &wait_b]),
+        encode_cmd(102, &[0x12], 0, &[&wait_a, &wait_b]),
         encode_cmd(401, &[1], 0, &[]),
         encode_cmd(401, &[2], 0, &[]),
         encode_cmd(499, &[], 0, &[]),

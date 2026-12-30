@@ -681,7 +681,7 @@ fn milestone3_e2e_real_text_metrics_rich_102_choice_alignment_and_zero_clipping(
         0,
         &[r"\c[1]\E\f[24]新游戏"],
     );
-    push_cmd(&mut cmds, 102, &[0x03], 0, &["", r"\E\f[50]新游戏", "设置"]);
+    push_cmd(&mut cmds, 102, &[0x13], 0, &["", r"\E\f[50]新游戏", "设置"]);
     push_cmd(&mut cmds, 401, &[2], 0, &[]);
     push_cmd(&mut cmds, 121, &[2_000_077, 10, 0, 0x04 | 0x08], 1, &[]);
     push_cmd(&mut cmds, 401, &[3], 0, &[]);

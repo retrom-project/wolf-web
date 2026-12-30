@@ -280,7 +280,7 @@ fn milestone6_e2e_sys8_font_custom_msg_window_offscreen_102_cull_and_125_decide(
     push_cmd(&mut cmds, 121, &[9_000_003, -1000, 0, 0], 0, &[]);
     push_cmd(&mut cmds, 121, &[9_000_004, -1000, 0, 0], 0, &[]);
     push_cmd(&mut cmds, 101, &[], 0, &["@2\nHello Tiny"]);
-    push_cmd(&mut cmds, 102, &[0x02], 0, &["New", "Load"]);
+    push_cmd(&mut cmds, 102, &[0x12], 0, &["New", "Load"]);
     push_cmd(&mut cmds, 401, &[1], 0, &[]);
     push_cmd(&mut cmds, 121, &[2_000_001, 1, 0, 0], 1, &[]);
     push_cmd(&mut cmds, 401, &[2], 0, &[]);

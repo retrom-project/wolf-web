@@ -11,7 +11,7 @@ fn wolf35_op104_force_stop_choice_compat_dst_zero_and_124_0x3000_selectors() {
         main_prog.clone(),
         "choice_main",
         vec![
-            cmd(102, vec![0x02], 0, vec!["Yes", "No"]),
+            cmd(102, vec![0x12], 0, vec!["Yes", "No"]),
             cmd(401, vec![0], 0, vec![]),
             cmd(121, vec![2_000_000, 11, 0, 0], 1, vec![]),
             cmd(401, vec![1], 0, vec![]),

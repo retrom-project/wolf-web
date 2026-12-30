@@ -786,6 +786,9 @@ impl Vm {
                         choice.targets.get(idx).copied().unwrap_or(choice.exit_pc),
                         idx as i32,
                     ),
+                    ChoiceCancelMode::SelectTarget { index, target_pc } => {
+                        (target_pc, index as i32)
+                    }
                     ChoiceCancelMode::CancelBranch(pc) => (pc, -2),
                 };
                 if let Some(frame) = fiber.stack.last_mut() {

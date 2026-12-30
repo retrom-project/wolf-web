@@ -27,45 +27,7 @@ fn format_usage_subsection(
     }
 }
 
-pub(super) fn format_param_domain_section(out: &mut String, r: &AuditReport) {
-    let pa = &r.param_domain_audit;
-    let _ = writeln!(
-        out,
-        "\n--- op=150 / op=290 Parameter Domain Audit (Rule 4: domains={}, hard_violations={}, 121_real_math_forms={}, 174_return_to_title_games={}) ---",
-        pa.domains.len(),
-        pa.violations.len(),
-        pa.real_math_121.len(),
-        pa.return_to_title_174.games.len(),
-    );
-    for v in pa.violations.iter().take(32) {
-        let _ = writeln!(
-            out,
-            "  ! [param_violation] {} op={} ({}) {}={} expected {} | {}",
-            v.game, v.opcode, v.submode, v.param, v.value, v.expected, v.source
-        );
-    }
-    if pa.violations.len() > 32 {
-        let _ = writeln!(
-            out,
-            "  ... and {} more param violations",
-            pa.violations.len() - 32
-        );
-    }
-    for (k, st) in &pa.domains {
-        let _ = writeln!(
-            out,
-            "  {k:<26} | games={:2} hits={:6} range=[{}..={}] zero={} neg={} out_typ={} | min_s: {} | max_s: {}",
-            st.games.len(),
-            st.hits,
-            st.min,
-            st.max,
-            st.zero_hits,
-            st.negative_hits,
-            st.outside_typical_hits,
-            st.min_sample,
-            st.max_sample,
-        );
-    }
+fn format_param_domain_subsections(out: &mut String, pa: &super::types::ParamDomainAudit) {
     format_usage_subsection(
         out,
         "op=121 real_math (flags & 0x02)",
@@ -99,6 +61,12 @@ pub(super) fn format_param_domain_section(out: &mut String, r: &AuditReport) {
             pa.choice_sys20_in_branch.sample
         );
     }
+    format_usage_subsection(
+        out,
+        "op=102 choice cancel modes (cancel_nibble - 2)",
+        &pa.choice_102_cancel_modes,
+        34,
+    );
     if pa.indirect_str_122_mode2.hits > 0 {
         let _ = writeln!(
             out,
@@ -178,6 +146,48 @@ pub(super) fn format_param_domain_section(out: &mut String, r: &AuditReport) {
             );
         }
     }
+}
+
+pub(super) fn format_param_domain_section(out: &mut String, r: &AuditReport) {
+    let pa = &r.param_domain_audit;
+    let _ = writeln!(
+        out,
+        "\n--- op=150 / op=290 Parameter Domain Audit (Rule 4: domains={}, hard_violations={}, 121_real_math_forms={}, 174_return_to_title_games={}) ---",
+        pa.domains.len(),
+        pa.violations.len(),
+        pa.real_math_121.len(),
+        pa.return_to_title_174.games.len(),
+    );
+    for v in pa.violations.iter().take(32) {
+        let _ = writeln!(
+            out,
+            "  ! [param_violation] {} op={} ({}) {}={} expected {} | {}",
+            v.game, v.opcode, v.submode, v.param, v.value, v.expected, v.source
+        );
+    }
+    if pa.violations.len() > 32 {
+        let _ = writeln!(
+            out,
+            "  ... and {} more param violations",
+            pa.violations.len() - 32
+        );
+    }
+    for (k, st) in &pa.domains {
+        let _ = writeln!(
+            out,
+            "  {k:<26} | games={:2} hits={:6} range=[{}..={}] zero={} neg={} out_typ={} | min_s: {} | max_s: {}",
+            st.games.len(),
+            st.hits,
+            st.min,
+            st.max,
+            st.zero_hits,
+            st.negative_hits,
+            st.outside_typical_hits,
+            st.min_sample,
+            st.max_sample,
+        );
+    }
+    format_param_domain_subsections(out, pa);
 }
 
 pub(super) fn format_sysvar_and_config_sections(out: &mut String, r: &AuditReport) {

@@ -346,13 +346,7 @@ fn build_map0() -> Vec<u8> {
     push_cmd(&mut intro_cmds, 1000, &[], 0, &[]); // optional external/Steam compat command
     push_cmd(&mut intro_cmds, 122, &[3_000_000, 0x000], 0, &["Hero"]); // S[0] = "Hero"
     push_cmd(&mut intro_cmds, 101, &[], 0, &["Welcome, \\s[0]!"]);
-    push_cmd(
-        &mut intro_cmds,
-        102,
-        &[0x50 | 2],
-        0,
-        &["Enter Dungeon", "Stay"],
-    );
+    push_cmd(&mut intro_cmds, 102, &[0x12], 0, &["Enter Dungeon", "Stay"]);
     push_cmd(&mut intro_cmds, 401, &[1], 0, &[]);
     push_cmd(
         &mut intro_cmds,

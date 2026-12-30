@@ -280,6 +280,11 @@ pub struct ParamDomainAudit {
     /// the resolved choice cursor live until end-of-tick (#124).
     #[serde(default)]
     pub choice_sys20_in_branch: UsageEntry,
+    /// `op=102` choice cancel-mode distribution decoded per native `Game.exe`
+    /// (`cancel_cursor = ((flags >> 4) & 0x0F) - 2`: `0` = `421` branch, `1` = disallow,
+    /// `2..=count+1` = select option `cancel_nibble - 2`, `> count+1` = out-of-range).
+    #[serde(default)]
+    pub choice_102_cancel_modes: BTreeMap<String, UsageEntry>,
     /// `op=122` with `source_mode == 2` (`flags & 0x0F == 2`: indirect string-var pointer read
     /// returning `"<<ERROR>>"` on numeric/non-string targets per `Thicc Rogue.exe 0x45632e..0x47060b`).
     #[serde(default)]
@@ -338,6 +343,10 @@ impl ParamDomainAudit {
             .merge(&other.attached_choice_101_102);
         self.choice_sys20_in_branch
             .merge(&other.choice_sys20_in_branch);
+        merge_usage_map(
+            &mut self.choice_102_cancel_modes,
+            &other.choice_102_cancel_modes,
+        );
         self.indirect_str_122_mode2
             .merge(&other.indirect_str_122_mode2);
         merge_usage_map(

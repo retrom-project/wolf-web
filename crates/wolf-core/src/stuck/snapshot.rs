@@ -288,6 +288,9 @@ fn decode_wait_detail(wait: &FiberWait) -> StuckWaitDetail {
             detail.choice_cancel_mode = Some(match choice.cancel_mode {
                 ChoiceCancelMode::Disallow => "Disallow".into(),
                 ChoiceCancelMode::SelectOption(i) => format!("SelectOption({i})"),
+                ChoiceCancelMode::SelectTarget { index, target_pc } => {
+                    format!("SelectTarget(idx={index}, pc={target_pc})")
+                }
                 ChoiceCancelMode::CancelBranch(pc) => format!("CancelBranch(pc={pc})"),
             });
         }

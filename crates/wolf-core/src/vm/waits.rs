@@ -448,7 +448,8 @@ fn advance_choice_wait(
             ChoiceResolution::Cancelled { target_pc } => {
                 let cancel_val = match choice.cancel_mode {
                     ChoiceCancelMode::Disallow => -1,
-                    ChoiceCancelMode::SelectOption(idx) => idx as i32,
+                    ChoiceCancelMode::SelectOption(idx)
+                    | ChoiceCancelMode::SelectTarget { index: idx, .. } => idx as i32,
                     ChoiceCancelMode::CancelBranch(_) => -2,
                 };
                 (target_pc, cancel_val)

@@ -187,8 +187,8 @@ fn verify_wave7_choice_lr_and_force_exit(lib: &mut ProgramLibrary, world: &mut W
         ProgramId::Common(700),
         "choice_lr_force",
         vec![
-            // flags = 0x702: count=2, cancel=0, hi=0x7 (Left + Right + ForcedExit)
-            cmd(102, vec![0x702], 0, vec!["OptA", "OptB"]),
+            // flags = 0x712: count=2, cancel=1 (Disallow), hi=0x7 (Left + Right + ForcedExit)
+            cmd(102, vec![0x712], 0, vec!["OptA", "OptB"]),
             cmd(401, vec![2], 0, vec![]),
             cmd(121, vec![2_000_010, 1, 0, 0], 1, vec![]),
             cmd(401, vec![3], 0, vec![]),

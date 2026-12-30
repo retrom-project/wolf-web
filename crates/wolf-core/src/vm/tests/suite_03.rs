@@ -169,7 +169,7 @@ fn build_milestone6_programs() -> ProgramLibrary {
         cmd(101, vec![], 0, vec!["@3\nFirst"]),
         cmd(101, vec![], 0, vec!["Second"]),
         cmd(101, vec![], 0, vec!["@Alice: hi"]),
-        cmd(102, vec![0x02], 0, vec!["OptA", "OptB"]),
+        cmd(102, vec![0x12], 0, vec!["OptA", "OptB"]),
         cmd(401, vec![1], 0, vec![]),
         cmd(121, vec![2_000_070, 10, 0, 0], 1, vec![]),
         cmd(401, vec![2], 0, vec![]),

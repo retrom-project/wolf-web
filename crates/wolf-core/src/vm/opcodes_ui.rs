@@ -18,6 +18,7 @@ struct ChoiceOptionsAndCancel {
     options: Vec<String>,
     targets: Vec<usize>,
     cancel_mode: ChoiceCancelMode,
+    all_empty: bool,
 }
 
 fn resolve_message_101_body(
@@ -185,6 +186,29 @@ impl Vm {
             .flatten();
 
         let resolved = resolve_choice_options_and_cancel(frame, step, markers, exit_pc, flags)?;
+        if resolved.all_empty {
+            // Native WOLF (`kalwud372` `sub_9EE9B0` `0x9eecd2` & `sub_9F0C70` `0x9f0fc2`,
+            // `makai2x` `sub_427B50` `0x427d27`): if an attached `101` precedes an all-empty `102`,
+            // wait for the message confirm first; otherwise immediately resolve via `cancel_nibble`
+            // without opening the choice window or consuming `Sys[7]`.
+            if let Some(mut msg) = self.fibers[frame.fiber_idx].attached_message.take() {
+                msg.followed_by_choice = false;
+                self.fibers[frame.fiber_idx].wait = FiberWait::Message(msg);
+                return Ok(());
+            }
+            let (target_pc, resolved_cursor) = match resolved.cancel_mode {
+                ChoiceCancelMode::Disallow => (exit_pc, -1),
+                ChoiceCancelMode::SelectOption(idx) => (
+                    resolved.targets.get(idx).copied().unwrap_or(exit_pc),
+                    idx as i32,
+                ),
+                ChoiceCancelMode::SelectTarget { index, target_pc } => (target_pc, index as i32),
+                ChoiceCancelMode::CancelBranch(pc) => (pc, -2),
+            };
+            self.set_frame_pc(frame.fiber_idx, target_pc);
+            self.tick_resolved_choice_cursor = Some(resolved_cursor);
+            return Ok(());
+        }
 
         let eff_input = apply_system_button_bindings(step.input, step.world, frame.tick_policy);
         let (up, down, left, right, confirm, cancel) =
@@ -677,14 +701,21 @@ fn resolve_choice_options_and_cancel(
         .copied()
         .filter(|&m| program.commands[m].opcode == 401)
         .collect();
-    // WOLF 2.x/3.x `102` branch markers may be numbered `1..=count` OR offset (e.g., `2..=count+1`).
-    // Prefer exact `1..=count` matching when every option has a matching `args[0] == i + 1`;
-    // otherwise bind `case_markers` positionally in order.
-    let exact_one_based = (0..count).all(|i| {
-        case_markers
+    // Native WOLF 2.x/3.x `Game.exe` (`kalwud372` `sub_962780`/`sub_A144C0`, `makai2x`
+    // `sub_468150`/`sub_43ABF0`) stores `branch_result = cursor + 2`, so authentic `102` `401`
+    // markers are numbered `2..=count+1`. Support authentic `2`-based matching first, then
+    // `1`-based (`1..=count`, used by legacy synthetic fixtures), then positional fallback.
+    let exact_two_based = !case_markers.is_empty()
+        && case_markers
             .iter()
-            .any(|&m| program.commands[m].args.first() == Some(&(i as i32 + 1)))
-    });
+            .all(|&m| program.commands[m].args.first().is_some_and(|&v| v >= 2));
+    let exact_one_based = !exact_two_based
+        && count > 0
+        && (0..count).all(|i| {
+            case_markers
+                .iter()
+                .any(|&m| program.commands[m].args.first() == Some(&(i as i32 + 1)))
+        });
     let mut raw_options = Vec::with_capacity(count);
     let mut raw_targets = Vec::with_capacity(count);
     for i in 0..count {
@@ -693,7 +724,13 @@ fn resolve_choice_options_and_cancel(
             step.world
                 .translate_display_text(raw_opt, frame.ctx, Some(i))?,
         );
-        let target = if exact_one_based {
+        let target = if exact_two_based {
+            case_markers
+                .iter()
+                .copied()
+                .find(|&m| program.commands[m].args.first() == Some(&(i as i32 + 2)))
+                .map_or(exit_pc, |m| m + 1)
+        } else if exact_one_based {
             case_markers
                 .iter()
                 .copied()
@@ -718,6 +755,7 @@ fn resolve_choice_options_and_cancel(
         .find(|&m| program.commands[m].opcode == 421)
         .map(|m| m + 1);
     let any_non_empty = raw_options.iter().any(|opt| !opt.is_empty());
+    let all_empty = !any_non_empty;
     let (options, targets, filtered) = if any_non_empty && raw_options.iter().any(String::is_empty)
     {
         // Native WOLF hides empty expanded choice options (e.g. absent Continue/DLC slots).
@@ -730,34 +768,47 @@ fn resolve_choice_options_and_cancel(
             }
         }
         (opts, tgts, true)
+    } else if all_empty {
+        (Vec::new(), Vec::new(), false)
     } else {
         (raw_options, raw_targets.clone(), false)
     };
-    let cancel_mode = if cancel_nibble == 0 {
-        ChoiceCancelMode::Disallow
-    } else if let Some(cancel_pc) = cancel_marker
-        && (cancel_nibble == 5 || cancel_nibble > count)
-    {
-        ChoiceCancelMode::CancelBranch(cancel_pc)
-    } else if (1..=count).contains(&cancel_nibble) {
-        if filtered {
-            // Preserve exact unfiltered cancel branch target even if that slot was hidden.
-            let pc_target = raw_targets
-                .get(cancel_nibble - 1)
-                .copied()
-                .unwrap_or(exit_pc);
-            ChoiceCancelMode::CancelBranch(pc_target)
-        } else {
-            ChoiceCancelMode::SelectOption(cancel_nibble - 1)
+    // Native WOLF 2.x/3.x (`kalwud372` `sub_9EE9B0` `0x9eecbb`, `makai2x` `sub_427B50` `0x427cfa`,
+    // `gravity2x` `sub_4264A0` `0x42664a`):
+    //   `cancel_cursor = ((flags >> 4) & 0x0F) - 2`
+    //   - `0` -> `-2`: CancelBranch (`421 [0]`, or `exit_pc` if no `421`), `Sys[20] = -2`
+    //   - `1` -> `-1`: Disallow (`キャンセル不能`)
+    //   - `2..=15` -> `0..=13`: SelectOption(`cancel_nibble - 2`) (`401 [cancel_nibble]`, or `exit_pc`)
+    let cancel_mode = match cancel_nibble {
+        0 => ChoiceCancelMode::CancelBranch(cancel_marker.unwrap_or(exit_pc)),
+        1 => ChoiceCancelMode::Disallow,
+        n => {
+            let raw_idx = n - 2;
+            let target_pc = raw_targets.get(raw_idx).copied().unwrap_or_else(|| {
+                if exact_two_based {
+                    case_markers
+                        .iter()
+                        .copied()
+                        .find(|&m| program.commands[m].args.first() == Some(&(n as i32)))
+                        .map_or(exit_pc, |m| m + 1)
+                } else {
+                    exit_pc
+                }
+            });
+            if !filtered && !all_empty && raw_idx < targets.len() {
+                ChoiceCancelMode::SelectOption(raw_idx)
+            } else {
+                ChoiceCancelMode::SelectTarget {
+                    index: raw_idx,
+                    target_pc,
+                }
+            }
         }
-    } else if let Some(cancel_pc) = cancel_marker {
-        ChoiceCancelMode::CancelBranch(cancel_pc)
-    } else {
-        ChoiceCancelMode::Disallow
     };
     Ok(ChoiceOptionsAndCancel {
         options,
         targets,
         cancel_mode,
+        all_empty,
     })
 }

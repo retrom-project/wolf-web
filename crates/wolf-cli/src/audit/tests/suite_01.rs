@@ -466,8 +466,8 @@ fn wave11_static_bug_class_counters_track_all_four_patterns() {
     let cmds_2x = [
         // 101 immediately followed by 102 (attached choice) + Sys[20] read inside ChoiceCase (#124)
         cmd(101, vec![], vec!["Question?"], None),
-        cmd(102, vec![0x02], vec!["Yes", "No"], None),
-        cmd(401, vec![1], vec![], None),
+        cmd(102, vec![0x12], vec!["Yes", "No"], None),
+        cmd(401, vec![2], vec![], None),
         cmd(121, vec![1_600_023, 9_000_020, 0, 0], vec![], None),
         cmd(499, vec![], vec![], None),
         // Sys[20] read OUTSIDE 102 block must NOT be counted as choice_sys20_in_branch
@@ -859,4 +859,88 @@ fn wave12_rule5_unconsumed_sys_and_syss_writes_are_reported_non_fatally() {
     let summary = format_audit_report_human(&r);
     assert!(summary.contains("[unconsumed_sys_w]  Sys[145]"));
     assert!(summary.contains("[unconsumed_syss_w] SysS[ 95]"));
+}
+
+#[test]
+fn issue149_audit_op102_cancel_modes_and_structural_anomalies() {
+    let mut r = AuditReport::default();
+    let cmds = [
+        // 1. cancel=0 with 421[0] + standard 401[2..=3] -> clean branch_421
+        cmd(102, vec![0x02], vec!["Yes", "No"], None),
+        cmd(401, vec![2], vec![], None),
+        cmd(401, vec![3], vec![], None),
+        cmd(421, vec![0], vec![], None),
+        cmd(499, vec![], vec![], None),
+        // 2. cancel=1 (Disallow) -> clean disallow
+        cmd(102, vec![0x12], vec!["Start", "Load"], None),
+        cmd(401, vec![2], vec![], None),
+        cmd(401, vec![3], vec![], None),
+        cmd(499, vec![], vec![], None),
+        // 3. cancel=3 (cnt+1 = last option on 2 choices) -> clean select_last_option
+        cmd(102, vec![0x32], vec!["Heal", "Nothing"], None),
+        cmd(401, vec![2], vec![], None),
+        cmd(401, vec![3], vec![], None),
+        cmd(499, vec![], vec![], None),
+        // 4. cancel=2 (first option on 2 choices) -> clean select_option
+        cmd(102, vec![0x22], vec!["No", "Yes"], None),
+        cmd(401, vec![2], vec![], None),
+        cmd(401, vec![3], vec![], None),
+        cmd(499, vec![], vec![], None),
+        // 5. Anomalies: cancel=0 without 421, cancel > cnt+1, all-empty, unhandled high flags
+        cmd(102, vec![0x02], vec!["A", "B"], None),
+        cmd(401, vec![2], vec![], None),
+        cmd(401, vec![3], vec![], None),
+        cmd(499, vec![], vec![], None),
+        cmd(102, vec![0x75], vec!["1", "2", "3", "4", "5"], None),
+        cmd(401, vec![2], vec![], None),
+        cmd(499, vec![], vec![], None),
+        cmd(102, vec![0x00], vec!["", ""], None),
+        cmd(421, vec![0], vec![], None),
+        cmd(499, vec![], vec![], None),
+        cmd(102, vec![0x812], vec!["X", "Y"], None),
+        cmd(401, vec![2], vec![], None),
+        cmd(499, vec![], vec![], None),
+    ];
+    audit_command_list(
+        &mut r,
+        "Choice102Audit.zip",
+        "CE#1",
+        &cmds,
+        GameAuditContext::default(),
+        None,
+    );
+
+    let modes = &r.param_domain_audit.choice_102_cancel_modes;
+    assert_eq!(modes.get("cancel=0:branch_421").map(|u| u.hits), Some(2));
+    assert_eq!(modes.get("cancel=0:no_421").map(|u| u.hits), Some(1));
+    assert_eq!(modes.get("cancel=1:disallow").map(|u| u.hits), Some(2));
+    assert_eq!(
+        modes.get("cancel=cnt+1:select_last_option").map(|u| u.hits),
+        Some(1)
+    );
+    assert_eq!(
+        modes.get("cancel=2..=cnt:select_option").map(|u| u.hits),
+        Some(1)
+    );
+    assert_eq!(
+        modes.get("cancel>cnt+1:out_of_range").map(|u| u.hits),
+        Some(1)
+    );
+
+    let fb = &r.param_domain_audit.silent_fallbacks;
+    assert_eq!(fb.get("op102:cancel0_without_421").map(|u| u.hits), Some(1));
+    assert_eq!(
+        fb.get("op102:cancel_nibble_gt_count_plus_1")
+            .map(|u| u.hits),
+        Some(1)
+    );
+    assert_eq!(fb.get("op102:all_empty_options").map(|u| u.hits), Some(1));
+    assert_eq!(
+        fb.get("op102:unhandled_high_flags").map(|u| u.hits),
+        Some(1)
+    );
+    assert!(!fb.contains_key("op102:nonstandard_401_arg"));
+
+    let summary = format_audit_report_human(&r);
+    assert!(summary.contains("op=102 choice cancel modes"));
 }

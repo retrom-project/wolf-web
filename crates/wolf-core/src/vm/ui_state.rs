@@ -358,11 +358,14 @@ impl MessageState {
     }
 }
 
-/// Cancel behavior decoded from WOLF `102` high nibble + `421` marker presence.
+/// Cancel behavior decoded from WOLF `102` `cancel_nibble` (`(flags >> 4) & 0x0F`, where native
+/// `Game.exe` computes `cancel_cursor = cancel_nibble - 2`: `0` -> `-2` CancelBranch `421`,
+/// `1` -> `-1` Disallow, `2..=15` -> `0..=13` option index).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChoiceCancelMode {
     Disallow,
     SelectOption(usize),
+    SelectTarget { index: usize, target_pc: usize },
     CancelBranch(usize),
 }
 
@@ -487,6 +490,9 @@ impl ChoiceState {
                         index: idx,
                         target_pc,
                     });
+                }
+                ChoiceCancelMode::SelectTarget { index, target_pc } => {
+                    return Some(ChoiceResolution::Selected { index, target_pc });
                 }
                 ChoiceCancelMode::CancelBranch(pc) => {
                     return Some(ChoiceResolution::Cancelled { target_pc: pc });

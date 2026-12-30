@@ -114,7 +114,7 @@ fn wave11_op101_followed_by_op102_attaches_message_without_extra_confirm_and_leg
         "fe2_attach",
         vec![
             cmd(101, vec![], 0, vec!["Ask?"]), // 4 units -> finishes after 1 reveal tick
-            cmd(102, vec![0x02], 0, vec!["Yes", "No"]),
+            cmd(102, vec![0x12], 0, vec!["Yes", "No"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_001, 10, 0, 0], 1, vec![]),
             cmd(401, vec![2], 0, vec![]),
@@ -185,7 +185,7 @@ fn wave11_op101_followed_by_op102_attaches_message_without_extra_confirm_and_leg
         vec![
             cmd(101, vec![], 0, vec!["Plain"]),
             cmd(121, vec![2_000_002, 1, 0, 0], 0, vec![]),
-            cmd(102, vec![0x02], 0, vec!["A", "B"]),
+            cmd(102, vec![0x12], 0, vec!["A", "B"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(401, vec![2], 0, vec![]),
             cmd(499, vec![], 0, vec![]),
@@ -748,8 +748,8 @@ fn wave13_syss26_27_message_wrap_sys7_cursor_and_sys17_19_choice_se() {
         vec![
             // 0: 101 Message with `@4\n` face prefix
             cmd(101, vec![], 0, vec!["@4\nHello"]),
-            // 1: 102 Choice (3 options, cancel=option 3 (`0x33`))
-            cmd(102, vec![0x33], 0, vec!["A", "B", "C"]),
+            // 1: 102 Choice (3 options, cancel=option 3 (`0x43`: cancel_nibble=4 -> idx 2))
+            cmd(102, vec![0x43], 0, vec!["A", "B", "C"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_000, 1, 0, 0x04], 1, vec![]),
             cmd(401, vec![2], 0, vec![]),
@@ -757,8 +757,8 @@ fn wave13_syss26_27_message_wrap_sys7_cursor_and_sys17_19_choice_se() {
             cmd(401, vec![3], 0, vec![]),
             cmd(121, vec![2_000_000, 3, 0, 0x04], 1, vec![]),
             cmd(499, vec![], 0, vec![]),
-            // 9: Second 102 Choice (2 options, cancel=CancelBranch 0x52) to verify Sys[7] reset to 0 & Confirm SE
-            cmd(102, vec![0x52], 0, vec!["Yes", "No"]),
+            // 9: Second 102 Choice (2 options, cancel=CancelBranch 0x02) to verify Sys[7] reset to 0 & Confirm SE
+            cmd(102, vec![0x02], 0, vec!["Yes", "No"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_001, 10, 0, 0x04], 1, vec![]),
             cmd(401, vec![2], 0, vec![]),

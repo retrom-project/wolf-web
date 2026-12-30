@@ -379,7 +379,7 @@ fn issue124_sys20_preserved_in_choice_branches_and_cleared_at_tick_end() {
         confirm_prog.clone(),
         "sys20_confirm",
         vec![
-            cmd(102, vec![0x03], 0, vec!["A", "B", "C"]),
+            cmd(102, vec![0x13], 0, vec!["A", "B", "C"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_001, 9_000_020, 0, 0], 1, vec![]),
             cmd(401, vec![2], 0, vec![]),
@@ -454,8 +454,8 @@ fn issue124_sys20_preserved_in_choice_branches_and_cleared_at_tick_end() {
         special_prog.clone(),
         "sys20_special",
         vec![
-            // flags: count=2, cancel_nibble=5 (CancelBranch), hi_nibble=3 (Left+Right)
-            cmd(102, vec![0x352], 0, vec!["X", "Y"]),
+            // flags: count=2, cancel_nibble=0 (CancelBranch), hi_nibble=3 (Left+Right)
+            cmd(102, vec![0x302], 0, vec!["X", "Y"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_010, 9_000_020, 0, 0], 1, vec![]),
             cmd(401, vec![2], 0, vec![]),
@@ -494,13 +494,13 @@ fn issue124_sys20_preserved_in_choice_branches_and_cleared_at_tick_end() {
         assert_eq!(w2.systems.number(20), -1);
     }
 
-    // Cancel with SelectOption(1) (`flags=0x22`, cancel_nibble=2 -> option index 1)
+    // Cancel with SelectOption(1) (`flags=0x32`, cancel_nibble=3 -> option index 1)
     let cancel_opt_prog = ProgramId::Named("sys20_cancel_opt".into());
     lib.register_program(
         cancel_opt_prog.clone(),
         "sys20_cancel_opt",
         vec![
-            cmd(102, vec![0x22], 0, vec!["Opt0", "Opt1"]),
+            cmd(102, vec![0x32], 0, vec!["Opt0", "Opt1"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_011, 9_000_020, 0, 0], 1, vec![]),
             cmd(401, vec![2], 0, vec![]),
@@ -541,13 +541,13 @@ fn issue124_sys20_chained_choice_force_stop_and_programmatic_cancel() {
         chain_prog.clone(),
         "sys20_chain",
         vec![
-            cmd(102, vec![0x03], 0, vec!["A", "B", "C"]),
+            cmd(102, vec![0x13], 0, vec!["A", "B", "C"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(401, vec![2], 0, vec![]),
             cmd(401, vec![3], 0, vec![]),
             cmd(121, vec![2_000_020, 9_000_020, 0, 0], 1, vec![]),
             cmd(121, vec![9_000_007, 1, 0, 0], 1, vec![]),
-            cmd(102, vec![0x02], 1, vec!["Sub0", "Sub1"]),
+            cmd(102, vec![0x12], 1, vec!["Sub0", "Sub1"]),
             cmd(401, vec![1], 1, vec![]),
             cmd(401, vec![2], 1, vec![]),
             cmd(499, vec![], 1, vec![]),
@@ -576,7 +576,7 @@ fn issue124_sys20_chained_choice_force_stop_and_programmatic_cancel() {
         fs_main.clone(),
         "sys20_force_stop",
         vec![
-            cmd(102, vec![0x402], 0, vec!["F0", "F1"]),
+            cmd(102, vec![0x412], 0, vec!["F0", "F1"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(401, vec![2], 0, vec![]),
             cmd(402, vec![102], 0, vec![]),
@@ -623,7 +623,7 @@ fn issue124_sys20_chained_choice_force_stop_and_programmatic_cancel() {
         cancel_prog.clone(),
         "sys20_prog_cancel",
         vec![
-            cmd(102, vec![0x52], 0, vec!["X", "Y"]),
+            cmd(102, vec![0x02], 0, vec!["X", "Y"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(401, vec![2], 0, vec![]),
             cmd(421, vec![], 0, vec![]),
@@ -718,4 +718,266 @@ fn default_instruction_budget_finishes_heavy_compute_loop_fast_and_still_preempt
     assert!(spin_rep.budget_exhausted);
     assert_eq!(spin_rep.instructions_executed, DEFAULT_INSTRUCTION_BUDGET);
     assert!(spin_world.globals.number(1) > 0);
+}
+
+#[test]
+fn issue149_op102_cancel_nibble_native_encoding_all_modes_and_edge_cases() {
+    let empty = InputState::default();
+    let mut cancel_in = InputState::default();
+    cancel_in.logical.buttons = 0x02;
+    let mut right_click = InputState::default();
+    right_click.pointer.buttons = 0x02;
+
+    // 1. cancel_nibble == 0 with 421 [0] -> CancelBranch, Sys[20] == -2, authentic 401 [2..=3].
+    //    cancel_nibble == 0 WITHOUT 421 -> still cancels to exit_pc with Sys[20] == -2 (Game.exe `0 - 2 = -2`).
+    {
+        let mut lib = ProgramLibrary::new();
+        let with_421 = ProgramId::Named("c0_421".into());
+        lib.register_program(
+            with_421.clone(),
+            "c0_421",
+            vec![
+                cmd(102, vec![0x02], 0, vec!["Yes", "No"]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(121, vec![2_000_000, 10, 0, 0x04], 1, vec![]),
+                cmd(401, vec![3], 0, vec![]),
+                cmd(121, vec![2_000_000, 20, 0, 0x04], 1, vec![]),
+                cmd(421, vec![0], 0, vec![]),
+                cmd(121, vec![2_000_000, 99, 0, 0x04], 1, vec![]),
+                cmd(121, vec![2_000_001, 9_000_020, 0, 0], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        let mut vm = Vm::new(VmConfig::default());
+        let mut world = WorldState::new();
+        vm.spawn(FiberKind::Main, with_421, VarContext::default(), &lib)
+            .unwrap();
+        vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        vm.tick(&lib, &mut world, &cancel_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_choice().is_none());
+        assert_eq!(world.globals.number(0), 99);
+        assert_eq!(world.globals.number(1), -2);
+        assert_eq!(world.systems.number(20), -1);
+
+        let no_421 = ProgramId::Named("c0_no421".into());
+        lib.register_program(
+            no_421.clone(),
+            "c0_no421",
+            vec![
+                cmd(102, vec![0x02], 0, vec!["Yes", "No"]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(121, vec![2_000_000, 10, 0, 0x04], 1, vec![]),
+                cmd(401, vec![3], 0, vec![]),
+                cmd(121, vec![2_000_000, 20, 0, 0x04], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+                cmd(121, vec![2_000_000, 77, 0, 0x04], 0, vec![]),
+                cmd(121, vec![2_000_001, 9_000_020, 0, 0], 0, vec![]),
+            ],
+        );
+        let mut vm2 = Vm::new(VmConfig::default());
+        let mut world2 = WorldState::new();
+        vm2.spawn(FiberKind::Main, no_421, VarContext::default(), &lib)
+            .unwrap();
+        vm2.tick(&lib, &mut world2, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        vm2.tick(&lib, &mut world2, &cancel_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm2.active_choice().is_none());
+        assert_eq!(world2.globals.number(0), 77);
+        assert_eq!(world2.globals.number(1), -2);
+    }
+
+    // 2. cancel_nibble == 1 (`キャンセル不能`, `1 - 2 = -1`) -> Disallow on key, right-click & API.
+    {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("c1_disallow".into());
+        lib.register_program(
+            prog.clone(),
+            "c1_disallow",
+            vec![
+                cmd(102, vec![0x12], 0, vec!["Start", "Load"]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(121, vec![2_000_000, 10, 0, 0x04], 1, vec![]),
+                cmd(401, vec![3], 0, vec![]),
+                cmd(121, vec![2_000_000, 20, 0, 0x04], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        let mut vm = Vm::new(VmConfig::default());
+        let mut world = WorldState::new();
+        world.systems.set_number(73, 1);
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(
+            vm.active_choice().unwrap().cancel_mode,
+            ChoiceCancelMode::Disallow
+        );
+        vm.tick(&lib, &mut world, &cancel_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(
+            vm.active_choice().is_some(),
+            "cancel_nibble=1 must ignore keyboard Cancel"
+        );
+        vm.tick(&lib, &mut world, &right_click, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(
+            vm.active_choice().is_some(),
+            "cancel_nibble=1 must ignore right-click Cancel"
+        );
+        assert!(!vm.cancel_choice(), "programmatic cancel must return false");
+        assert_eq!(world.globals.number(0), 0);
+    }
+
+    // 3. cancel_nibble == 2..=count+1 -> SelectOption(cancel_nibble - 2) (`2` -> opt 0, `3` -> opt 1,
+    //    `count+1` -> last option, `0xB` on 10 options -> opt 9).
+    for (flags, opts, expected_val, expected_sys20) in [
+        (0x22, vec!["No", "Yes"], 100, 0),
+        (0x32, vec!["Heal", "Nothing"], 200, 1),
+        (0x43, vec!["A", "B", "Back"], 300, 2),
+    ] {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named(format!("c_sel_{flags:x}"));
+        let mut cmds = vec![cmd(102, vec![flags], 0, opts.clone())];
+        for i in 0..opts.len() {
+            cmds.push(cmd(401, vec![(i + 2) as i32], 0, vec![]));
+            cmds.push(cmd(
+                121,
+                vec![2_000_000, ((i + 1) * 100) as i32, 0, 0x04],
+                1,
+                vec![],
+            ));
+            cmds.push(cmd(121, vec![2_000_001, 9_000_020, 0, 0], 1, vec![]));
+        }
+        cmds.push(cmd(499, vec![], 0, vec![]));
+        lib.register_program(prog.clone(), "c_sel", cmds);
+        let mut vm = Vm::new(VmConfig::default());
+        let mut world = WorldState::new();
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        vm.tick(&lib, &mut world, &cancel_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(0), expected_val);
+        assert_eq!(world.globals.number(1), expected_sys20);
+    }
+
+    // 4. cancel_nibble > count+1 (e.g. `0x75`: cnt=5, cancel=7 -> idx 5, no 401[7]) -> exits to 499+1 with Sys[20]=5.
+}
+
+#[test]
+fn issue149_op102_cancel_nibble_oob_filtered_and_all_empty_options() {
+    let empty = InputState::default();
+    let mut cancel_in = InputState::default();
+    cancel_in.logical.buttons = 0x02;
+
+    // 1. cancel_nibble > count+1 (e.g. `0x75`: cnt=5, cancel=7 -> idx 5, no 401[7]) -> exits to 499+1 with Sys[20]=5.
+    {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("c_oob".into());
+        lib.register_program(
+            prog.clone(),
+            "c_oob",
+            vec![
+                cmd(102, vec![0x75], 0, vec!["1", "2", "3", "4", "5"]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(401, vec![3], 0, vec![]),
+                cmd(401, vec![4], 0, vec![]),
+                cmd(401, vec![5], 0, vec![]),
+                cmd(401, vec![6], 0, vec![]),
+                cmd(499, vec![], 0, vec![]),
+                cmd(121, vec![2_000_000, 9_000_020, 0, 0], 0, vec![]),
+            ],
+        );
+        let mut vm = Vm::new(VmConfig::default());
+        let mut world = WorldState::new();
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        vm.tick(&lib, &mut world, &cancel_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_choice().is_none());
+        assert_eq!(world.globals.number(0), 5);
+    }
+
+    // 5. Filtered empty option (`["A", "", "C"]`) with cancel_nibble=4 (raw idx 2 = "C") AND
+    //    cancel_nibble=3 (raw idx 1 = hidden "") preserve exact target branch and Sys[20].
+    for (flags, expected_val, expected_sys20) in [(0x43, 30, 2), (0x33, 20, 1)] {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named(format!("c_filt_{flags:x}"));
+        lib.register_program(
+            prog.clone(),
+            "c_filt",
+            vec![
+                cmd(102, vec![flags], 0, vec!["A", "", "C"]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(121, vec![2_000_000, 10, 0, 0x04], 1, vec![]),
+                cmd(121, vec![2_000_001, 9_000_020, 0, 0], 1, vec![]),
+                cmd(401, vec![3], 0, vec![]),
+                cmd(121, vec![2_000_000, 20, 0, 0x04], 1, vec![]),
+                cmd(121, vec![2_000_001, 9_000_020, 0, 0], 1, vec![]),
+                cmd(401, vec![4], 0, vec![]),
+                cmd(121, vec![2_000_000, 30, 0, 0x04], 1, vec![]),
+                cmd(121, vec![2_000_001, 9_000_020, 0, 0], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        let mut vm = Vm::new(VmConfig::default());
+        let mut world = WorldState::new();
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(vm.active_choice().unwrap().options, vec!["A", "C"]);
+        vm.tick(&lib, &mut world, &cancel_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert_eq!(world.globals.number(0), expected_val);
+        assert_eq!(world.globals.number(1), expected_sys20);
+    }
+
+    // 6. All-empty options (`["", ""]`) immediately auto-resolve via cancel_nibble without blocking;
+    //    when preceded by `101`, waits for `101` confirm first instead of swallowing the message.
+    {
+        let mut lib = ProgramLibrary::new();
+        let prog = ProgramId::Named("c_all_empty".into());
+        lib.register_program(
+            prog.clone(),
+            "c_all_empty",
+            vec![
+                cmd(101, vec![], 0, vec!["Notice"]),
+                cmd(102, vec![0x02], 0, vec!["", ""]),
+                cmd(401, vec![2], 0, vec![]),
+                cmd(121, vec![2_000_000, 10, 0, 0x04], 1, vec![]),
+                cmd(401, vec![3], 0, vec![]),
+                cmd(121, vec![2_000_000, 20, 0, 0x04], 1, vec![]),
+                cmd(421, vec![0], 0, vec![]),
+                cmd(121, vec![2_000_000, 88, 0, 0x04], 1, vec![]),
+                cmd(499, vec![], 0, vec![]),
+            ],
+        );
+        let mut vm = Vm::new(VmConfig::default());
+        let mut world = WorldState::new();
+        world.systems.set_number(9, 1_000_000);
+        vm.spawn(FiberKind::Main, prog, VarContext::default(), &lib)
+            .unwrap();
+        // Tick 1: 101 reveals and tries to attach to all-empty 102 -> falls back to waiting on 101 confirm!
+        vm.tick(&lib, &mut world, &empty, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_message().is_some());
+        assert!(vm.active_choice().is_none());
+        assert_eq!(world.globals.number(0), 0);
+        // Tick 2: confirm 101 -> all-empty 102 immediately resolves into 421 without opening choice!
+        let mut ok_in = InputState::default();
+        ok_in.logical.buttons = 0x01;
+        vm.tick(&lib, &mut world, &ok_in, &mut VmSubsystems::default())
+            .unwrap();
+        assert!(vm.active_message().is_none());
+        assert!(vm.active_choice().is_none());
+        assert_eq!(world.globals.number(0), 88);
+    }
 }

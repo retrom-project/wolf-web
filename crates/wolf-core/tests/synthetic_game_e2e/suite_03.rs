@@ -938,7 +938,7 @@ fn wave11_e2e_sys8_boot_defaults_sysdb10_window_skin_sys14_hide_and_320x240_curs
         0,
         &["\\f[6]HP\\ax[84]\n<R>100"],
     );
-    push_cmd(&mut cmds, 102, &[0x02], 0, &["Start", "Quit"]);
+    push_cmd(&mut cmds, 102, &[0x12], 0, &["Start", "Quit"]);
     push_cmd(&mut cmds, 401, &[1], 0, &[]);
     push_cmd(&mut cmds, 401, &[2], 0, &[]);
     push_cmd(&mut cmds, 499, &[], 0, &[]);

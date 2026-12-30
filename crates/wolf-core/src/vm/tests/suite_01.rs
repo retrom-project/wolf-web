@@ -207,7 +207,7 @@ fn message_101_reveal_confirm_and_choice_102_with_cancel_421() {
 
     let prog = vec![
         cmd(101, vec![], 0, vec!["Hi \\s[0]!"]), // 8 chars ("Hi Hero!")
-        cmd(102, vec![0x50 | 2], 0, vec!["Yes", "No"]), // 2 choices, cancel -> 421
+        cmd(102, vec![0x02], 0, vec!["Yes", "No"]), // 2 choices, cancel_nibble=0 -> 421
         cmd(401, vec![1], 0, vec![]),
         cmd(121, vec![2_000_001, 1, 0, 0x04 | 0x08], 1, vec![]),
         cmd(401, vec![2], 0, vec![]),

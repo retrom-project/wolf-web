@@ -1198,7 +1198,7 @@ fn mid_event_stack_detection_flags_message_and_choice() {
         ProgramId::Common(21),
         "MidChoice",
         vec![
-            make_vm_cmd(102, vec![2], &["Yes", "No"]),
+            make_vm_cmd(102, vec![0x12], &["Yes", "No"]),
             make_vm_cmd(401, vec![0], &[]),
             make_vm_cmd(401, vec![1], &[]),
             make_vm_cmd(499, vec![], &[]),

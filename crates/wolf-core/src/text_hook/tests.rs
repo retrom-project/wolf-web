@@ -612,7 +612,7 @@ fn opcode_102_choices_translate_ui_and_syss40_49_preserving_empty_hidden_slots()
         prog.clone(),
         "ce3",
         vec![
-            raw_cmd(102, 0, &[3], &["はじめから", r"\s[0]", r"\s[1]"]),
+            raw_cmd(102, 0, &[0x13], &["はじめから", r"\s[0]", r"\s[1]"]),
             raw_cmd(401, 0, &[1], &[]),
             raw_cmd(401, 0, &[2], &[]),
             raw_cmd(401, 0, &[3], &[]),

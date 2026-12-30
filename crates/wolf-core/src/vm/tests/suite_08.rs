@@ -234,7 +234,7 @@ fn issue48_sys73_choice_mouse_hover_click_cancel_cloned_124_and_op122_diag_and_w
         "sys73_choice",
         vec![
             cmd(126, vec![759], 0, vec![]), // Ban Confirm/Cancel/Sub/Dirs (mouse still enabled!)
-            cmd(102, vec![0x52], 0, vec!["Start", "Quit"]), // 2 opts, cancel=CancelBranch
+            cmd(102, vec![0x02], 0, vec!["Start", "Quit"]), // 2 opts, cancel_nibble=0 (CancelBranch)
             cmd(401, vec![1], 0, vec![]),
             cmd(121, vec![2_000_000, 11, 0, 0x04], 1, vec![]),
             cmd(401, vec![2], 0, vec![]),

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use wolf_core::world::wolf_screen_size_class;
 use wolf_data::{GameConfig, RawCommand, RouteCommand};
 
+use super::choice102::audit_op102_block;
 use super::domains::audit_command_domains_and_layers;
 use super::fonts_assets::AssetAuditContext;
 use super::media::audit_command_media_codecs;
@@ -245,7 +246,7 @@ pub(super) fn audit_command_list(
             &mut transition_frozen_active,
             &mut open_non_loop_blocks,
         );
-        audit_op102_count_nibble_mismatch(report, loc, cmd);
+        audit_op102_block(report, loc, cmds);
         match cmd.opcode {
             123 => {
                 if let (Some(&dst), Some(&raw_flags)) = (cmd.args.first(), cmd.args.get(1)) {
@@ -360,33 +361,6 @@ pub(super) fn audit_command_list(
         if let Some(ctx) = asset_ctx.as_deref_mut() {
             ctx.audit_command_assets(&mut report.asset_audit, loc_prefix, ci, cmd);
         }
-    }
-}
-
-fn audit_op102_count_nibble_mismatch(
-    report: &mut AuditReport,
-    loc: CmdAuditLoc<'_>,
-    cmd: &RawCommand,
-) {
-    if cmd.opcode != 102 {
-        return;
-    }
-    let flags = cmd.args.first().copied().unwrap_or(0) as u32;
-    let count_nibble = (flags & 0x0F) as usize;
-    if count_nibble > 0 && count_nibble != cmd.strings.len() {
-        report
-            .param_domain_audit
-            .silent_fallbacks
-            .entry("op102:count_nibble_strings_mismatch".to_owned())
-            .or_default()
-            .record(loc.game_label, || {
-                format!(
-                    "{}[{}] flags=0x{flags:x} count_nibble={count_nibble} strings={}",
-                    loc.loc_prefix,
-                    loc.ci,
-                    cmd.strings.len()
-                )
-            });
     }
 }
 

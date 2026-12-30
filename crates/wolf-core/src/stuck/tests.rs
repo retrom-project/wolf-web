@@ -99,7 +99,7 @@ fn issue56_detects_hexahedron_choice_with_disabled_logical_mask() {
         "HexahedronTitle",
         vec![
             cmd(126, vec![0x2F7], 0, vec![]), // disable all logical buttons
-            cmd(102, vec![0x02], 0, vec!["NEW GAME", "CONTINUE"]),
+            cmd(102, vec![0x12], 0, vec!["NEW GAME", "CONTINUE"]),
             cmd(401, vec![1], 0, vec![]),
             cmd(401, vec![2], 0, vec![]),
             cmd(499, vec![], 0, vec![]),
@@ -347,7 +347,7 @@ fn issue61_suppresses_normal_idle_maps_and_unblocked_player_waits() {
         (
             "visible_choice",
             vec![
-                cmd(102, vec![0x02], 0, vec!["START", "LOAD"]),
+                cmd(102, vec![0x12], 0, vec!["START", "LOAD"]),
                 cmd(401, vec![1], 0, vec![]),
                 cmd(401, vec![2], 0, vec![]),
                 cmd(499, vec![], 0, vec![]),
@@ -1048,7 +1048,7 @@ fn issues_74_and_77_suppress_consumed_hold_irrelevant_keys_and_non_matching_para
             prog.clone(),
             "choice_no_lr",
             vec![
-                cmd(102, vec![2], 0, vec!["YES", "NO"]),
+                cmd(102, vec![0x12], 0, vec!["YES", "NO"]),
                 cmd(401, vec![1], 0, vec![]),
                 cmd(401, vec![2], 0, vec![]),
                 cmd(499, vec![], 0, vec![]),
@@ -1231,7 +1231,7 @@ fn p3_compat_logic_hazard_surfaces_in_stuck_recent_events_while_cosmetic_and_ass
                 cmd(498, vec![], 0, vec![]),
                 // Then deadlock on disabled Choice so StuckDetector fires
                 cmd(126, vec![0x2F7], 0, vec![]),
-                cmd(102, vec![0x02], 0, vec!["WAIT_A", "WAIT_B"]),
+                cmd(102, vec![0x12], 0, vec!["WAIT_A", "WAIT_B"]),
                 cmd(401, vec![1], 0, vec![]),
                 cmd(401, vec![2], 0, vec![]),
                 cmd(499, vec![], 0, vec![]),

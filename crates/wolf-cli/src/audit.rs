@@ -1,3 +1,4 @@
+mod choice102;
 mod commands;
 mod domains;
 mod domains_fx290;

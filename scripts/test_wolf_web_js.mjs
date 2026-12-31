@@ -5780,3 +5780,405 @@ test("v0.8 Batch C: asset-loader fromCache progress, monotonic video.peakResiden
     /expected screenshot width 854/,
   );
 });
+
+test("wolf-worker.mjs start() aborts cleanly without leaking WolfWebSession or ports when close arrives at any await point", async () => {
+  const vm = await import("node:vm");
+  const workerSrc = await loadInlinedWorkerSource("file:///wolf-worker.mjs");
+
+  const runCloseRaceAt = async stage => {
+    const events = [];
+    const posted = [];
+    let releaseStage = null;
+    const gate = new Promise(resolve => {
+      releaseStage = resolve;
+    });
+    let stageReachedResolve = null;
+    const stageReached = new Promise(resolve => {
+      stageReachedResolve = resolve;
+    });
+    let sessionSeq = 0;
+
+    class RaceSession {
+      constructor() {
+        this.id = ++sessionSeq;
+        events.push(`constructed#${this.id}`);
+      }
+      mount_sab_files() {
+        events.push(`mount#${this.id}`);
+        return "{}";
+      }
+      has_game_dat() {
+        return true;
+      }
+      autoload_vfs_fonts() {}
+      font_face_count() {
+        return stage === "font" ? 0 : 1;
+      }
+      boot_game() {
+        events.push(`boot#${this.id}`);
+        return "{}";
+      }
+      target_fps() {
+        return 60;
+      }
+      viewport_width() {
+        return 640;
+      }
+      viewport_height() {
+        return 480;
+      }
+      backing_width() {
+        return 640;
+      }
+      backing_height() {
+        return 480;
+      }
+      async attach_canvas() {
+        events.push(`attach_start#${this.id}`);
+        if (stage === "attach") {
+          stageReachedResolve();
+          await gate;
+        }
+        events.push(`attach_end#${this.id}`);
+        return "software2d";
+      }
+      step_frame() {
+        events.push(`step#${this.id}`);
+        return 1;
+      }
+      render_audio(out) {
+        out.fill(0);
+      }
+      cursor_visible() {
+        return true;
+      }
+      poll_text_input_json() {
+        return "";
+      }
+      take_video_commands_json() {
+        return "";
+      }
+      take_haptic_commands_json() {
+        return "";
+      }
+      take_stuck_reports_json() {
+        return "";
+      }
+      needs_fallback_font() {
+        return false;
+      }
+      needs_soundfont() {
+        return false;
+      }
+      exit_requested() {
+        return false;
+      }
+      save_status_json() {
+        return '{"progress":false,"revision":"0","changed":false}';
+      }
+      is_fallback_font_registered() {
+        return false;
+      }
+      close() {
+        events.push(`close#${this.id}`);
+      }
+      free() {
+        events.push(`free#${this.id}`);
+      }
+    }
+
+    let audioPortClosed = false;
+    const audioPort = {
+      set onmessage(_) {},
+      close() {
+        audioPortClosed = true;
+      },
+    };
+    const sandbox = {
+      SharedArrayBuffer,
+      Int32Array,
+      Uint8Array,
+      Float32Array,
+      Atomics,
+      Map,
+      Number,
+      Math,
+      String,
+      Boolean,
+      Array,
+      JSON,
+      Error,
+      Promise,
+      performance,
+      console,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      postMessage: m => {
+        posted.push(m);
+        if (stage === "font" && m.type === "need-font") {
+          stageReachedResolve();
+        }
+      },
+      onmessage: null,
+      navigator:
+        stage === "gpu-probe"
+          ? {
+              gpu: {
+                async requestAdapter() {
+                  stageReachedResolve();
+                  await gate;
+                  return null;
+                },
+              },
+            }
+          : undefined,
+      __wolfBundledWasmInit: async () => {
+        if (stage === "wasm") {
+          stageReachedResolve();
+          await gate;
+        }
+      },
+      __wolfBundledWolfWebSession: RaceSession,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(workerSrc, sandbox);
+
+    const startPromise = sandbox.onmessage({
+      data: {
+        type: "start",
+        files: [],
+        canvas: {},
+        shared: new SharedArrayBuffer(16 + 1024),
+        audioSab: new SharedArrayBuffer(64 * 1024),
+        audioPort,
+        wasmURL: "wolf.wasm",
+        renderer: stage === "gpu-probe" ? "auto" : "software2d",
+        canLoadFont: stage === "font",
+      },
+    });
+
+    await stageReached;
+    await sandbox.onmessage({data: {type: "close"}});
+    releaseStage();
+    await startPromise;
+    return {events, posted, audioPortClosed};
+  };
+
+  // Scenario A: close while awaiting loadWasmModule() -> zero session construction/mount/leak.
+  const wasmRace = await runCloseRaceAt("wasm");
+  assert.deepEqual(wasmRace.events, [], `expected no session events after wasm-stage close, got ${JSON.stringify(wasmRace.events)}`);
+  assert.deepEqual(wasmRace.posted, []);
+  assert.equal(wasmRace.audioPortClosed, true);
+
+  // Close while awaiting pre-boot fallback font -> constructed session is closed & freed.
+  const fontRace = await runCloseRaceAt("font");
+  assert.ok(fontRace.events.includes("close#1") && fontRace.events.includes("free#1"));
+  assert.equal(fontRace.events.some(e => e.startsWith("boot#") || e.startsWith("step#")), false);
+  assert.equal(fontRace.posted.some(m => m.type === "started" || m.type === "failure"), false);
+  assert.equal(fontRace.audioPortClosed, true);
+
+  // Close while awaiting negotiateRendererPreference() WebGPU probe -> closed & freed, no attach_canvas.
+  const gpuRace = await runCloseRaceAt("gpu-probe");
+  assert.ok(gpuRace.events.includes("close#1") && gpuRace.events.includes("free#1"));
+  assert.equal(gpuRace.events.some(e => e.startsWith("attach_") || e.startsWith("step#")), false);
+  assert.equal(gpuRace.posted.some(m => m.type === "started" || m.type === "failure"), false);
+  assert.equal(gpuRace.audioPortClosed, true);
+
+  // Scenario B: close while awaiting session.attach_canvas() -> deferred close/free after attach settles,
+  // zero step_frame/null-deref, zero "started"/"failure" messages, audioPort closed.
+  const attachRace = await runCloseRaceAt("attach");
+  assert.ok(attachRace.events.includes("attach_start#1") && attachRace.events.includes("attach_end#1"));
+  assert.ok(attachRace.events.includes("close#1") && attachRace.events.includes("free#1"));
+  assert.ok(
+    attachRace.events.indexOf("attach_end#1") < attachRace.events.indexOf("close#1"),
+    "attach_canvas must settle before calling session.close()/free() to avoid wasm-bindgen aliasing errors",
+  );
+  assert.equal(attachRace.events.some(e => e.startsWith("step#")), false);
+  assert.equal(attachRace.posted.some(m => m.type === "started" || m.type === "failure"), false);
+  assert.equal(attachRace.audioPortClosed, true);
+});
+
+test("audio-host.mjs closes both MessageChannel ports and audio-worklet.mjs closes feedPort & stops processing on close", async () => {
+  const vm = await import("node:vm");
+  const {openAudio} = await import("../platform/web/host/audio-host.mjs");
+  const workletSrc = await readFile(new URL("../platform/web/audio-worklet.mjs", import.meta.url), "utf8");
+
+  let ProcessorCtor = null;
+  const workletSandbox = {
+    SharedArrayBuffer,
+    Int32Array,
+    Float32Array,
+    Atomics,
+    Math,
+    AudioWorkletProcessor: class {
+      constructor() {
+        this.port = {onmessage: null};
+      }
+    },
+    registerProcessor(_name, ctor) {
+      ProcessorCtor = ctor;
+    },
+  };
+  vm.runInNewContext(workletSrc, workletSandbox);
+  assert.equal(typeof ProcessorCtor, "function");
+
+  let p1Closed = false;
+  let p2Closed = false;
+  let nodePortClosed = false;
+  const nodeMessages = [];
+  const origAudioCtx = globalThis.AudioContext;
+  const origAudioWorkletNode = globalThis.AudioWorkletNode;
+  const origMessageChannel = globalThis.MessageChannel;
+  const workletProc = new ProcessorCtor();
+
+  try {
+    globalThis.MessageChannel = class {
+      constructor() {
+        this.port1 = {
+          postMessage() {},
+          close() {
+            p1Closed = true;
+          },
+        };
+        this.port2 = {
+          postMessage() {},
+          close() {
+            p2Closed = true;
+          },
+        };
+      }
+    };
+    globalThis.AudioContext = class {
+      constructor() {
+        this.sampleRate = 48000;
+        this.state = "suspended";
+        this.destination = {};
+        this.audioWorklet = {async addModule() {}};
+      }
+      createGain() {
+        return {gain: {value: 1}, connect() {}, disconnect() {}};
+      }
+      async resume() {
+        this.state = "running";
+      }
+      async suspend() {
+        this.state = "suspended";
+      }
+      async close() {
+        this.state = "closed";
+      }
+    };
+    globalThis.AudioWorkletNode = class {
+      constructor() {
+        this.port = {
+          postMessage(msg) {
+            nodeMessages.push(msg);
+            workletProc.port.onmessage?.({data: msg});
+          },
+          close() {
+            nodePortClosed = true;
+          },
+        };
+      }
+      connect() {}
+      disconnect() {}
+    };
+
+    const audio = await openAudio("blob:audio-worklet");
+    assert.equal(p1Closed, false);
+    assert.equal(p2Closed, false);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    assert.equal(workletProc.process([], [[outL, outR]]), true);
+
+    await audio.close();
+    assert.equal(p1Closed, true, "audio.close() must close channel.port1 (and worklet feedPort)");
+    assert.equal(p2Closed, true, "audio.close() must close channel.port2");
+    assert.equal(nodePortClosed, true, "audio.close() must close node.port");
+    assert.equal(nodeMessages[nodeMessages.length - 1]?.type, "close");
+    assert.equal(
+      workletProc.process([], [[outL, outR]]),
+      false,
+      "AudioWorkletProcessor.process() must return false after close so browser reclaims the node",
+    );
+  } finally {
+    globalThis.AudioContext = origAudioCtx;
+    globalThis.AudioWorkletNode = origAudioWorkletNode;
+    globalThis.MessageChannel = origMessageChannel;
+  }
+});
+
+test("wolf.mjs forwards screenshot options and Rust wasm_api.rs exports every WolfWebSession method used by JS workers", async () => {
+  // 1. wolf.mjs session.screenshot(options) forwards {format, quality} to the worker.
+  const screenshotCmds = [];
+  await withMockHostEnv(
+    (worker, msg) => {
+      if (msg.type === "start") {
+        worker.emit({
+          type: "started",
+          backend: "software2d",
+          fontLoaded: true,
+          fallbackFontLoaded: false,
+          progress: false,
+          revision: "0",
+          changed: false,
+          frames: 1,
+        });
+      } else if (msg.type === "screenshot") {
+        screenshotCmds.push(msg.options ?? null);
+        worker.emit({type: "result", id: msg.id, value: new Blob([Uint8Array.of(0xff, 0xd8)], {type: "image/jpeg"})});
+      }
+    },
+    async ({makeCanvas}) => {
+      const session = await create({
+        canvas: makeCanvas(),
+        files: [],
+        readFile: async () => new Uint8Array(),
+        virtualKeys: false,
+      });
+      try {
+        await session.screenshot();
+        await session.screenshot({format: "jpeg", quality: 80});
+      } finally {
+        await session.close();
+      }
+    },
+  );
+  assert.deepEqual(screenshotCmds, [null, {format: "jpeg", quality: 80}]);
+
+  // 2. Static Rust<->JS WASM ABI contract guard: every `session.<method>` / `activeSession.<method>`
+  //    referenced in wolf-worker.mjs and platform/web/worker/*.mjs must exist in crates/wolf-web/src/wasm_api.rs.
+  const wasmApiSrc = await readFile(
+    new URL("../crates/wolf-web/src/wasm_api.rs", import.meta.url),
+    "utf8",
+  );
+  const implIdx = wasmApiSrc.indexOf("impl WolfWebSession {");
+  assert.ok(implIdx >= 0, "wasm_api.rs must define impl WolfWebSession");
+  const implBlock = wasmApiSrc.slice(implIdx);
+  const exported = new Set(["free"]);
+  for (const match of implBlock.matchAll(/\bpub\s+(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+    exported.add(match[1]);
+  }
+  assert.ok(exported.has("set_viewport_layout"), "wasm_api.rs must export set_viewport_layout");
+  assert.ok(exported.has("screenshot_jpeg"), "wasm_api.rs must export screenshot_jpeg");
+
+  const workerFiles = [
+    "../platform/web/wolf-worker.mjs",
+    "../platform/web/worker/asset-bootstrap.mjs",
+    "../platform/web/worker/audio-ring-pump.mjs",
+    "../platform/web/worker/host-command-dispatch.mjs",
+    "../platform/web/worker/sab-content-io.mjs",
+    "../platform/web/worker/telemetry.mjs",
+  ];
+  for (const rel of workerFiles) {
+    const src = (await readFile(new URL(rel, import.meta.url), "utf8"))
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/[^\n]*/g, "");
+    for (const match of src.matchAll(/\b(?:session|activeSession)\??\.([a-z_][a-z0-9_]*)\b/g)) {
+      assert.ok(
+        exported.has(match[1]),
+        `${rel} references WolfWebSession.${match[1]} which is missing from crates/wolf-web/src/wasm_api.rs`,
+      );
+    }
+  }
+});

@@ -12,12 +12,13 @@ export async function openAudio(workletURL) {
   }
   const context = new AudioCtx();
   const gain = context.createGain();
+  let channel = null;
   try {
     await context.audioWorklet.addModule(workletURL);
     const node = new AudioWorkletNode(context, "wolf-output", {outputChannelCount: [2]});
     node.connect(gain);
     gain.connect(context.destination);
-    const channel = new MessageChannel();
+    channel = new MessageChannel();
     const audioSab = new SharedArrayBuffer(AUDIO_SAB_BYTES);
     const audioCtrl = new Int32Array(audioSab, 0, AUDIO_CTRL_BYTES / 4);
     // Keep inactive until the worker finishes WASM boot and pre-fills the ring so startup
@@ -147,12 +148,18 @@ export async function openAudio(workletURL) {
         Atomics.store(audioCtrl, AUDIO_CTRL_ACTIVE, 0);
         const resetGen = Atomics.add(audioCtrl, AUDIO_CTRL_RESET_GEN, 1) + 1;
         try {
-          node.port.postMessage({type: "reset", resetGen});
+          node.port.postMessage({type: "close", resetGen});
         } catch {}
         node.disconnect();
         gain.disconnect();
         try {
+          channel.port1.close();
+        } catch {}
+        try {
           channel.port2.close();
+        } catch {}
+        try {
+          node.port.close?.();
         } catch {}
         try {
           await context.close();
@@ -160,6 +167,12 @@ export async function openAudio(workletURL) {
       },
     };
   } catch (error) {
+    try {
+      channel?.port1?.close();
+    } catch {}
+    try {
+      channel?.port2?.close();
+    } catch {}
     try {
       await context.close();
     } catch {}

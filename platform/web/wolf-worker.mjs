@@ -14,6 +14,7 @@ const DEFAULT_TARGET_FPS = 60;
 let session = null;
 let canvas = null;
 let stopped = false;
+let attachInFlight = false;
 let paused = false;
 let frames = 0;
 let loopHandle = 0;
@@ -70,19 +71,27 @@ async function loadWasmModule(message) {
   return wasmExports;
 }
 
+function disposeSession() {
+  if (!session || attachInFlight) return;
+  try {
+    session.close();
+    session.free();
+  } catch {}
+  session = null;
+}
+
 function fail(error) {
-  if (stopped) return;
+  if (stopped) {
+    disposeSession();
+    return;
+  }
   stopped = true;
   telemetry.close();
   audioPump.setActive(false);
   clearLoop();
   sabIo.closeSyncReaders();
   assetBridge.rejectPendingFontWaiter(new Error("WOLF_STOPPED"));
-  try {
-    session?.close();
-    session?.free();
-  } catch {}
-  session = null;
+  disposeSession();
   const panicText = typeof globalThis.__wolfLastPanic === "string" ? globalThis.__wolfLastPanic : "";
   const baseText = String(error?.stack || error);
   post({type: "failure", error: panicText && !baseText.includes(panicText) ? `${panicText}\n${baseText}` : baseText});
@@ -165,31 +174,28 @@ function tick(now) {
   scheduleNextTick(performance.now());
 }
 
+function closeStartPorts(message) {
+  try { message?.audioPort?.close?.(); } catch {}
+  for (const g of message?.syncGroups || []) { try { g?.port?.close?.(); } catch {} }
+}
+function closeStart(message) { closeSession(); closeStartPorts(message); }
+
 async function start(message) {
-  sabIo.configure({
-    shared: message.shared,
-    sabTimeoutMs: message.sabTimeoutMs,
-    sabWaitSliceMs: message.sabWaitSliceMs,
-  });
+  if (stopped) { closeStart(message); return; }
+  sabIo.configure({shared: message.shared, sabTimeoutMs: message.sabTimeoutMs, sabWaitSliceMs: message.sabWaitSliceMs});
   canvas = message.canvas;
 
-  const [wasmExports] = await Promise.all([
-    loadWasmModule(message),
-    sabIo.attachSyncReaders(message),
-  ]);
+  const [wasmExports] = await Promise.all([loadWasmModule(message), sabIo.attachSyncReaders(message)]);
+  if (stopped) { closeStart(message); return; }
 
   const restoreJson = message.restore ? JSON.stringify(message.restore) : null;
-  session = new wasmExports.WolfWebSession(
-    String(message.identity || "default"),
-    Math.round(message.sampleRate || 48000),
-    restoreJson,
-  );
+  session = new wasmExports.WolfWebSession(String(message.identity || "default"), Math.round(message.sampleRate || 48000), restoreJson);
   assetBridge.configureFromStart(session, message);
 
   const mountSummary = mountAndValidateGameFiles(session, message);
 
   await assetBridge.ensurePreBootFonts(session);
-  if (stopped || !session) return;
+  if (stopped || !session) { closeStart(message); return; }
 
   const bootSummary = JSON.parse(session.boot_game(message.executionMode || "compat"));
   frameMs = 1000 / resolveTargetFps(session, DEFAULT_TARGET_FPS);
@@ -200,17 +206,20 @@ async function start(message) {
 
   const {initialWidth, initialHeight} = resolveBootViewport(session, message);
   const requestedRenderer = await negotiateRendererPreference(message.renderer, hostDispatch.emitDiagnostic);
-  const backend = await session.attach_canvas(canvas, initialWidth, initialHeight, requestedRenderer);
+  if (stopped || !session) { closeStart(message); return; }
+
+  let backend;
+  attachInFlight = true;
+  try {
+    backend = await session.attach_canvas(canvas, initialWidth, initialHeight, requestedRenderer);
+  } finally {
+    attachInFlight = false;
+  }
+  if (stopped || !session) { closeStart(message); return; }
   hostDispatch.syncViewport(session);
 
-  audioPump.attach({
-    audioSab: message.audioSab,
-    audioPort: message.audioPort,
-    onWake: () => audioPump.pumpAudioRing(session, {stopped, paused}),
-  });
-  if (message.initialGamepad) {
-    hostDispatch.applyInputEvent(session, message.initialGamepad, {stopped, paused});
-  }
+  audioPump.attach({audioSab: message.audioSab, audioPort: message.audioPort, onWake: () => audioPump.pumpAudioRing(session, {stopped, paused})});
+  if (message.initialGamepad) hostDispatch.applyInputEvent(session, message.initialGamepad, {stopped, paused});
 
   stepAndDispatch(performance.now());
 
@@ -219,13 +228,10 @@ async function start(message) {
   const exitImmediate = session.exit_requested();
   if (!exitImmediate) {
     audioPump.pumpAudioRing(session, {allowInactive: true, stopped, paused});
-    if (!stopped && !paused) {
-      audioPump.setActive(true);
-    }
+    if (!stopped && !paused) audioPump.setActive(true);
   }
 
-  const finalFontFaceCount =
-    typeof session.font_face_count === "function" ? Number(session.font_face_count()) : 0;
+  const finalFontFaceCount = typeof session.font_face_count === "function" ? Number(session.font_face_count()) : 0;
   post({
     type: "started",
     backend,
@@ -239,13 +245,8 @@ async function start(message) {
     vmTimeMs: Math.round(frames * frameMs),
   });
 
-  if (exitImmediate) {
-    handleExitRequested();
-    return;
-  }
-  if (message.debugHud) {
-    telemetry.setEnabled(true);
-  }
+  if (exitImmediate) { handleExitRequested(); return; }
+  if (message.debugHud) telemetry.setEnabled(true);
   if (!stopped && !paused) {
     nextTickMs = performance.now() + frameMs;
     scheduleNextTick(performance.now());
@@ -286,11 +287,7 @@ function closeSession() {
   sabIo.closeSyncReaders();
   assetBridge.rejectPendingFontWaiter(new Error("WOLF_STOPPED"));
   audioPump.close();
-  if (session) {
-    session.close();
-    session.free();
-    session = null;
-  }
+  disposeSession();
 }
 
 globalThis.onmessage = async event => {
@@ -298,7 +295,7 @@ globalThis.onmessage = async event => {
   if (!message) return;
   try {
     if (message.type === "start") {
-      await start(message);
+      try { await start(message); } catch (error) { closeStartPorts(message); throw error; }
       return;
     }
     let value;
@@ -307,6 +304,7 @@ globalThis.onmessage = async event => {
         hostDispatch.applyInputEvent(session, message.input, {stopped, paused});
         break;
       case "pause":
+        if (stopped) break;
         paused = true;
         nextTickMs = 0;
         clearLoop();
@@ -319,7 +317,7 @@ globalThis.onmessage = async event => {
         resumeSession();
         break;
       case "volume":
-        if (session && Number.isFinite(message.value)) {
+        if (!stopped && session && Number.isFinite(message.value)) {
           session.set_volume(Math.max(0, Math.min(1, message.value)));
         }
         break;
@@ -331,7 +329,7 @@ globalThis.onmessage = async event => {
         value = hostDispatch.exportNativeSave(session, message.options);
         break;
       case "acknowledge":
-        if (session) {
+        if (!stopped && session) {
           session.acknowledge_save(String(message.revision));
           postStatus();
         }
@@ -361,7 +359,7 @@ globalThis.onmessage = async event => {
         hostDispatch.handleVideoError(session, message, stopped);
         break;
       case "viewport-layout":
-        applyViewportLayout(session, message);
+        if (!stopped) applyViewportLayout(session, message);
         break;
       case "video-chunk-req":
         hostDispatch.handleVideoChunkRequest(session, message, stopped);

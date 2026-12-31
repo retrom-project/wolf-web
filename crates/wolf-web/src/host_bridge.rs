@@ -57,6 +57,9 @@ const MAX_RETAINED_DIAGNOSTICS: usize = 256;
 /// Maximum retained pre-capture [`RenderScene`] snapshots for deterministic GPU screenshots
 /// when the active scene references `TextureRef::ScreenCapture` (e.g., menu/transition backdrops).
 const MAX_RETAINED_CAPTURE_SCENES: usize = 16;
+/// Maximum single-axis backing framebuffer dimension permitted via host `set_viewport_layout`
+/// (prevents unbounded framebuffer allocation on 4K+ HiDPI displays while preserving 1440p/2x).
+const MAX_HOST_LAYOUT_BACKING_DIM: u32 = 2560;
 /// Number of WOLF font slots controlled by `Game.dat` and `SysS[62..=65]` + `SysS[67]` (`0..=4`).
 const WOLF_FONT_SLOT_COUNT: usize = 5;
 
@@ -160,6 +163,8 @@ pub struct WebHostBridge {
     exit_requested: bool,
     viewport: [u32; 2],
     render_scale: u32,
+    /// Last effective devicePixelRatio reported by the host viewport manager.
+    host_effective_dpr: f32,
     frames: u64,
     has_rendered_frame: bool,
     last_active_map_id: Option<u32>,
@@ -274,6 +279,7 @@ impl WebHostBridge {
             exit_requested: false,
             viewport: [640, 480],
             render_scale: 1,
+            host_effective_dpr: 1.0,
             frames: 0,
             has_rendered_frame: false,
             last_active_map_id: None,
@@ -639,6 +645,57 @@ impl WebHostBridge {
             self.viewport[0].max(1).saturating_mul(scale),
             self.viewport[1].max(1).saturating_mul(scale),
         ]
+    }
+
+    /// Last effective `devicePixelRatio` reported by the browser viewport manager.
+    #[inline]
+    pub fn host_effective_dpr(&self) -> f32 {
+        self.host_effective_dpr
+    }
+
+    /// Apply host viewport backing layout dimensions and effective DPR (`wolf-host-v1`),
+    /// deriving the bounded integer `render_scale` (`1..=4`), syncing `WolfEngine`,
+    /// invalidating scale-dependent dynamic text caches on scale changes, and resizing the renderer.
+    pub fn set_viewport_layout(
+        &mut self,
+        backing_width: u32,
+        backing_height: u32,
+        effective_dpr: f32,
+    ) -> [u32; 2] {
+        if backing_width == 0 || backing_height == 0 {
+            return self.backing_viewport();
+        }
+        if effective_dpr.is_finite() && effective_dpr > 0.0 {
+            self.host_effective_dpr = effective_dpr;
+        }
+        let logical_w = self.viewport[0].max(1);
+        let logical_h = self.viewport[1].max(1);
+        let ratio_x = f64::from(backing_width) / f64::from(logical_w);
+        let ratio_y = f64::from(backing_height) / f64::from(logical_h);
+        // Floor with a small rounding tolerance so 1px CSS/DPR quantization still hits exact
+        // integer multipliers while fractional budgets (e.g. 1.5x maxDPR) never exceed backing caps.
+        let mut scale = (ratio_x.min(ratio_y) + 0.01).floor().clamp(1.0, 4.0) as u32;
+        while scale > 1
+            && (logical_w.saturating_mul(scale) > MAX_HOST_LAYOUT_BACKING_DIM
+                || logical_h.saturating_mul(scale) > MAX_HOST_LAYOUT_BACKING_DIM)
+        {
+            scale -= 1;
+        }
+        let prev_scale = self.render_scale;
+        self.render_scale = scale;
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_render_scale(scale);
+        }
+        self.last_scene.render_scale = scale;
+        if scale != prev_scale {
+            self.gpu_text_textures.clear();
+            self.animated_text_steps.clear();
+            self.renderer.invalidate_dynamic_text();
+            self.assets.set_pixel_surface(None, scale);
+        }
+        let backing = self.backing_viewport();
+        self.renderer.resize(backing);
+        backing
     }
 
     /// Total frames presented so far.

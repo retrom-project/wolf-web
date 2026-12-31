@@ -1838,7 +1838,8 @@ export async function create(config) {
         }
         notify("acknowledge", {revision: rev});
       },
-      screenshot: () => command("screenshot"),
+      screenshot: (options = null) =>
+        command("screenshot", options != null && typeof options === "object" ? {options} : {}),
       pause: () => {
         if (stopped) return Promise.resolve();
         desiredPaused = true;

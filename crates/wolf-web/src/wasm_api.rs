@@ -522,6 +522,27 @@ impl WolfWebSession {
         self.bridge.screenshot_png().map_err(to_js_err)
     }
 
+    /// Capture a JPEG screenshot directly from the renderer (`wolf-media::encode_jpeg`).
+    /// `quality` is clamped to `1..=100` (`0` defaults to `85`).
+    pub fn screenshot_jpeg(&mut self, quality: u8) -> Result<Vec<u8>, JsValue> {
+        let clamped = if quality == 0 { 85 } else { quality.min(100) };
+        self.bridge.screenshot_jpeg(clamped).map_err(to_js_err)
+    }
+
+    /// Update host viewport backing layout dimensions and effective DPR (`wolf-host-v1`),
+    /// synchronizing internal `render_scale` (`1..=4`) and renderer backing dimensions.
+    pub fn set_viewport_layout(
+        &mut self,
+        backing_width: u32,
+        backing_height: u32,
+        effective_dpr: f32,
+    ) {
+        if !self.closed {
+            self.bridge
+                .set_viewport_layout(backing_width, backing_height, effective_dpr);
+        }
+    }
+
     /// Active renderer backend identifier (`"webgpu"`, `"webgl2"`, or `"software2d"`).
     pub fn backend_name(&self) -> String {
         self.bridge.backend_kind().as_str().to_owned()

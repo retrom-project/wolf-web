@@ -630,3 +630,57 @@ fn compressed_wlfweb01_system_sav_respects_variable_patch_only_guard() {
         .unwrap();
     assert!(common_store.status().progress);
 }
+
+#[test]
+fn out_of_order_and_duplicate_acknowledge_never_regresses_slot_revision() {
+    let mut store = WebSaveStore::new("scope:ack-order");
+
+    // Write gameplay slot twice (rev=1/slot_rev=1, then rev=2/slot_rev=2) and export both.
+    store.write_slot(1, b"slot-payload-v1").unwrap();
+    let exp1 = store.export().unwrap();
+    assert_eq!(exp1.revision, "1");
+    assert!(!exp1.screenshot_unchanged);
+
+    store.write_slot(1, b"slot-payload-v2").unwrap();
+    let exp2 = store.export().unwrap();
+    assert_eq!(exp2.revision, "2");
+    assert!(!exp2.screenshot_unchanged);
+
+    // Duplicate export of rev=2 must not bloat the queue or break acknowledgement tracking.
+    let exp2_dup = store.export().unwrap();
+    assert_eq!(exp2_dup.revision, "2");
+    assert!(!exp2_dup.screenshot_unchanged);
+
+    // Newer ACK(2) arrives FIRST.
+    store.acknowledge(&exp2.revision);
+    assert!(!store.status().changed);
+    let exp_after_ack2 = store.export().unwrap();
+    assert!(
+        exp_after_ack2.screenshot_unchanged,
+        "after ACK(2), slot_revision=2 is acknowledged"
+    );
+
+    // Stale ACK(1) arrives LATE out of order -> MUST NOT regress acknowledged_slot_revision from 2 to 1!
+    store.acknowledge(&exp1.revision);
+    assert!(!store.status().changed);
+    let exp_after_stale_ack1 = store.export().unwrap();
+    assert!(
+        exp_after_stale_ack1.screenshot_unchanged,
+        "late stale ACK(1) must never regress acknowledged_slot_revision back to 1"
+    );
+
+    // A non-progress settings update after out-of-order ACK(2)->ACK(1) must still keep screenshot_unchanged=true.
+    store
+        .write_named("Save/CommonData.sav", b"settings-after-stale-ack")
+        .unwrap();
+    let exp_settings = store.export().unwrap();
+    assert!(
+        exp_settings.screenshot_unchanged,
+        "settings-only write after out-of-order ACK must still report screenshot_unchanged=true"
+    );
+
+    // A genuine new gameplay slot save advances slot_revision to 3 and requires a fresh thumbnail.
+    store.write_slot(1, b"slot-payload-v3").unwrap();
+    let exp3 = store.export().unwrap();
+    assert!(!exp3.screenshot_unchanged);
+}

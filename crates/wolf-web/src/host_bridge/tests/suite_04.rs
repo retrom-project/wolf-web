@@ -806,3 +806,80 @@ fn issue_142_same_session_remount_invalidates_sab_video_dialog_and_vfs_font_cach
         Some([0, 0, 255, 255])
     );
 }
+
+#[test]
+fn set_viewport_layout_updates_backing_scale_syncs_engine_and_encodes_jpeg_at_new_size() {
+    let mut bridge = WebHostBridge::new("scope:viewport-layout", 48_000).unwrap();
+    assert_eq!(bridge.viewport(), [640, 480]);
+    assert_eq!(bridge.render_scale(), 1);
+    assert_eq!(bridge.backing_viewport(), [640, 480]);
+
+    // 1. Pre-boot 640x480 -> 1280x960 @ effective_dpr=2 upgrades render_scale to 2 immediately.
+    assert_eq!(bridge.set_viewport_layout(1280, 960, 2.0), [1280, 960]);
+    assert_eq!(bridge.render_scale(), 2);
+    assert_eq!(bridge.backing_viewport(), [1280, 960]);
+    assert!((bridge.host_effective_dpr() - 2.0).abs() < 1e-6);
+
+    // Screenshot PNG & JPEG reflect the updated 1280x960 backing size even before the next tick.
+    let png_1280 = bridge.screenshot_png().unwrap();
+    let decoded_png = decode_image(&png_1280).unwrap();
+    assert_eq!([decoded_png.width, decoded_png.height], [1280, 960]);
+
+    let jpeg_1280 = bridge.screenshot_jpeg(85).unwrap();
+    assert!(
+        jpeg_1280.len() > 2 && jpeg_1280[0] == 0xFF && jpeg_1280[1] == 0xD8,
+        "expected valid JPEG SOI magic bytes"
+    );
+    let decoded_jpeg = decode_image(&jpeg_1280).unwrap();
+    assert_eq!([decoded_jpeg.width, decoded_jpeg.height], [1280, 960]);
+
+    // 2. Fractional 1.5x budget (960x720 for 640x480) stays within requested backing cap (scale=1).
+    assert_eq!(bridge.set_viewport_layout(960, 720, 1.5), [640, 480]);
+    assert_eq!(bridge.render_scale(), 1);
+
+    // 3. Invalid zero dimensions and non-finite DPR are safely ignored / guarded.
+    assert_eq!(bridge.set_viewport_layout(0, 480, f32::NAN), [640, 480]);
+    assert_eq!(bridge.set_viewport_layout(640, 0, -1.0), [640, 480]);
+    assert!((bridge.host_effective_dpr() - 1.5).abs() < 1e-6);
+
+    // 4. Oversized 4K+ backing requests stay bounded <= 2560px per axis.
+    bridge.viewport = [1280, 720];
+    assert_eq!(bridge.set_viewport_layout(5120, 2880, 2.0), [2560, 1440]);
+    assert_eq!(bridge.render_scale(), 2);
+
+    // 5. Booted 320x240 engine (default render_scale=2 -> 640x480) honors host downgrade to 1x
+    //    and preserves it across subsequent `step_engine_tick()` frames.
+    let mut booted = WebHostBridge::new("scope:viewport-layout-booted", 48_000).unwrap();
+    let files = suite_02::build_runtime_font_override_package();
+    booted.mount_sources(files, &[]).unwrap();
+    booted.boot_engine(EngineConfig::default()).unwrap();
+    let [vw, vh] = booted.viewport();
+    booted.set_viewport_layout(vw * 2, vh * 2, 2.0);
+    assert_eq!(booted.render_scale(), 2);
+    assert_eq!(booted.backing_viewport(), [vw * 2, vh * 2]);
+    booted.step_engine_tick().unwrap();
+    assert_eq!(
+        decode_image(&booted.screenshot_png().unwrap())
+            .unwrap()
+            .width,
+        vw * 2
+    );
+
+    assert_eq!(booted.set_viewport_layout(vw, vh, 1.0), [vw, vh]);
+    assert_eq!(booted.render_scale(), 1);
+    assert_eq!(booted.engine().unwrap().render_scale, 1);
+
+    // Immediate screenshot before next tick must NOT reuse stale 2x software surface.
+    let immediate_jpeg = booted.screenshot_jpeg(80).unwrap();
+    assert_eq!(&immediate_jpeg[..2], &[0xFF, 0xD8]);
+    let immediate_decoded = decode_image(&immediate_jpeg).unwrap();
+    assert_eq!(
+        [immediate_decoded.width, immediate_decoded.height],
+        [vw, vh]
+    );
+
+    // Subsequent engine ticks must keep render_scale=1 rather than snapping back to 2.
+    booted.step_engine_tick().unwrap();
+    assert_eq!(booted.render_scale(), 1);
+    assert_eq!(booted.backing_viewport(), [vw, vh]);
+}

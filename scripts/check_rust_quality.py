@@ -129,6 +129,7 @@ def check_workspace_lints(crate_filter: str | None) -> list[str]:
     return violations
 
 
+WASM_SESSION_IMPL_RE = re.compile(r"\bimpl\s+WolfWebSession\s*\{")
 WASM_SESSION_FN_RE = re.compile(r"\bpub\s+(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 JS_SESSION_CALL_RE = re.compile(r"\b(?:session|activeSession)\??\.([a-z_][a-z0-9_]*)\b")
 
@@ -136,6 +137,71 @@ JS_SESSION_CALL_RE = re.compile(r"\b(?:session|activeSession)\??\.([a-z_][a-z0-9
 def strip_comments(text: str) -> str:
     stripped = BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
     return LINE_COMMENT_RE.sub("", stripped)
+
+
+def extract_impl_blocks(text: str, header_re: re.Pattern[str]) -> list[str]:
+    blocks: list[str] = []
+    n = len(text)
+    for match in header_re.finditer(text):
+        i = match.end()
+        depth = 1
+        buf: list[str] = []
+        while i < n and depth > 0:
+            ch = text[i]
+            # Raw string literal: r"..." / r#"..."# / br#"..."# (preceded by non-ident char)
+            if ch in ("r", "b") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+                j = i + 1
+                if ch == "b" and j < n and text[j] == "r":
+                    j += 1
+                if ch == "r" or (j > i + 1):
+                    hashes = 0
+                    while j < n and text[j] == "#":
+                        hashes += 1
+                        j += 1
+                    if j < n and text[j] == '"':
+                        end_delim = '"' + "#" * hashes
+                        end_idx = text.find(end_delim, j + 1)
+                        i = n if end_idx == -1 else end_idx + len(end_delim)
+                        buf.append(" ")
+                        continue
+            # Regular string literal "..."
+            if ch == '"':
+                i += 1
+                while i < n:
+                    if text[i] == "\\":
+                        i += 2
+                        continue
+                    if text[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                buf.append(" ")
+                continue
+            # Char literal ('a', '\'', '{', '}') vs lifetime ('a, 'static)
+            if ch == "'" and i + 2 < n:
+                if text[i + 1] == "\\" and i + 3 < n:
+                    end_q = text.find("'", i + 2)
+                    if end_q != -1 and end_q - i <= 8:
+                        i = end_q + 1
+                        buf.append(" ")
+                        continue
+                elif text[i + 2] == "'":
+                    i += 3
+                    buf.append(" ")
+                    continue
+            if ch == "{":
+                depth += 1
+                buf.append(ch)
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    blocks.append("".join(buf))
+                    break
+                buf.append(ch)
+            else:
+                buf.append(ch)
+            i += 1
+    return blocks
 
 
 def check_wasm_session_abi(crate_filter: str | None) -> list[str]:
@@ -148,11 +214,12 @@ def check_wasm_session_abi(crate_filter: str | None) -> list[str]:
         return []
 
     wasm_api_text = strip_comments(wasm_api_path.read_text(encoding="utf-8"))
-    if "impl WolfWebSession {" not in wasm_api_text:
+    impl_blocks = extract_impl_blocks(wasm_api_text, WASM_SESSION_IMPL_RE)
+    if not impl_blocks:
         return ["crates/wolf-web/src/wasm_api.rs: missing `impl WolfWebSession` block"]
-    impl_block = wasm_api_text.split("impl WolfWebSession {", 1)[1]
-    exported = set(WASM_SESSION_FN_RE.findall(impl_block))
-    exported.add("free")  # wasm-bindgen auto-generated destructor
+    exported: set[str] = {"free"}  # wasm-bindgen auto-generated destructor
+    for block in impl_blocks:
+        exported.update(WASM_SESSION_FN_RE.findall(block))
 
     js_files = [worker_entry]
     if worker_dir.is_dir():

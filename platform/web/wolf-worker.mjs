@@ -15,6 +15,7 @@ let session = null;
 let canvas = null;
 let stopped = false;
 let attachInFlight = false;
+const deferredDuringAttach = [];
 let paused = false;
 let frames = 0;
 let loopHandle = 0;
@@ -71,17 +72,24 @@ async function loadWasmModule(message) {
   return wasmExports;
 }
 
+function rejectDeferredDuringAttach(reason = "WOLF_STOPPED") {
+  while (deferredDuringAttach.length > 0) {
+    const pending = deferredDuringAttach.shift();
+    if (pending?.id) post({type: "result", id: pending.id, error: reason});
+  }
+}
+
 function disposeSession() {
   if (!session || attachInFlight) return;
-  try {
-    session.close();
-    session.free();
-  } catch {}
+  const active = session;
   session = null;
+  try { active.close(); } catch {}
+  try { active.free(); } catch {}
 }
 
 function fail(error) {
   if (stopped) {
+    rejectDeferredDuringAttach();
     disposeSession();
     return;
   }
@@ -91,6 +99,7 @@ function fail(error) {
   clearLoop();
   sabIo.closeSyncReaders();
   assetBridge.rejectPendingFontWaiter(new Error("WOLF_STOPPED"));
+  rejectDeferredDuringAttach();
   disposeSession();
   const panicText = typeof globalThis.__wolfLastPanic === "string" ? globalThis.__wolfLastPanic : "";
   const baseText = String(error?.stack || error);
@@ -245,8 +254,11 @@ async function start(message) {
     vmTimeMs: Math.round(frames * frameMs),
   });
 
-  if (exitImmediate) { handleExitRequested(); return; }
-  if (message.debugHud) telemetry.setEnabled(true);
+  if (exitImmediate) { handleExitRequested(); }
+  if (message.debugHud && !stopped) telemetry.setEnabled(true);
+  while (deferredDuringAttach.length > 0) {
+    await handleMessage(deferredDuringAttach.shift());
+  }
   if (!stopped && !paused) {
     nextTickMs = performance.now() + frameMs;
     scheduleNextTick(performance.now());
@@ -287,12 +299,17 @@ function closeSession() {
   sabIo.closeSyncReaders();
   assetBridge.rejectPendingFontWaiter(new Error("WOLF_STOPPED"));
   audioPump.close();
+  rejectDeferredDuringAttach();
   disposeSession();
 }
 
-globalThis.onmessage = async event => {
-  const message = event.data;
+async function handleMessage(message) {
   if (!message) return;
+  if (attachInFlight && message.type !== "close") {
+    if (message.type === "start") { closeStartPorts(message); if (message.id) post({type: "result", id: message.id, error: "WOLF_START_IN_FLIGHT"}); return; }
+    deferredDuringAttach.push(message);
+    return;
+  }
   try {
     if (message.type === "start") {
       try { await start(message); } catch (error) { closeStartPorts(message); throw error; }
@@ -337,43 +354,21 @@ globalThis.onmessage = async event => {
       case "screenshot":
         value = await hostDispatch.captureScreenshot(session, message.options);
         break;
-      case "font":
-        assetBridge.handleFontPayload(session, message, stopped);
-        break;
-      case "font-error":
-        assetBridge.handleFontError(message);
-        break;
-      case "soundfont":
-        assetBridge.handleSoundfontPayload(session, message, stopped);
-        break;
-      case "soundfont-error":
-        assetBridge.handleSoundfontError(message);
-        break;
-      case "text-input-answer":
-        hostDispatch.submitTextInput(session, message.dialogId, message.text);
-        break;
-      case "video-frame":
-        hostDispatch.handleVideoFrame(session, message, stopped);
-        break;
-      case "video-error":
-        hostDispatch.handleVideoError(session, message, stopped);
-        break;
-      case "viewport-layout":
-        if (!stopped) applyViewportLayout(session, message);
-        break;
-      case "video-chunk-req":
-        hostDispatch.handleVideoChunkRequest(session, message, stopped);
-        break;
-      case "set-debug-hud":
-        telemetry.setEnabled(Boolean(message.visible));
-        break;
+      case "font": assetBridge.handleFontPayload(session, message, stopped); break;
+      case "font-error": assetBridge.handleFontError(message); break;
+      case "soundfont": assetBridge.handleSoundfontPayload(session, message, stopped); break;
+      case "soundfont-error": assetBridge.handleSoundfontError(message); break;
+      case "text-input-answer": hostDispatch.submitTextInput(session, message.dialogId, message.text); break;
+      case "video-frame": hostDispatch.handleVideoFrame(session, message, stopped); break;
+      case "video-error": hostDispatch.handleVideoError(session, message, stopped); break;
+      case "viewport-layout": if (!stopped) applyViewportLayout(session, message); break;
+      case "video-chunk-req": hostDispatch.handleVideoChunkRequest(session, message, stopped); break;
+      case "set-debug-hud": telemetry.setEnabled(Boolean(message.visible)); break;
       case "export-diagnostic-report":
         if (!session) throw new Error("WOLF_STOPPED");
         value = telemetry.buildSnapshot(session);
         break;
-      case "close":
-        closeSession();
-        break;
+      case "close": closeSession(); break;
       default:
         throw new Error(`WOLF_COMMAND_INVALID: ${message.type}`);
     }
@@ -387,4 +382,6 @@ globalThis.onmessage = async event => {
       fail(error);
     }
   }
-};
+}
+
+globalThis.onmessage = event => handleMessage(event.data);

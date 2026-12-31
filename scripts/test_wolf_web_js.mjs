@@ -6147,20 +6147,66 @@ test("wolf.mjs forwards screenshot options and Rust wasm_api.rs exports every Wo
   assert.deepEqual(screenshotCmds, [null, {format: "jpeg", quality: 80}]);
 
   // 2. Static Rust<->JS WASM ABI contract guard: every `session.<method>` / `activeSession.<method>`
-  //    referenced in wolf-worker.mjs and platform/web/worker/*.mjs must exist in crates/wolf-web/src/wasm_api.rs.
+  //    referenced in wolf-worker.mjs and platform/web/worker/*.mjs must exist inside a balanced
+  //    `impl WolfWebSession { ... }` block in crates/wolf-web/src/wasm_api.rs (ignoring trailing pub fns).
+  const extractImplBlocks = src => {
+    const stripped = src.replace(/\/\*[\s\S]*?\*\//g, m => "\n".repeat((m.match(/\n/g) || []).length)).replace(/\/\/[^\n]*/g, "");
+    const blocks = [];
+    for (const match of stripped.matchAll(/\bimpl\s+WolfWebSession\s*\{/g)) {
+      let i = match.index + match[0].length;
+      let depth = 1;
+      while (i < stripped.length && depth > 0) {
+        const ch = stripped[i];
+        if (ch === '"') {
+          i += 1;
+          while (i < stripped.length) {
+            if (stripped[i] === "\\") { i += 2; continue; }
+            if (stripped[i] === '"') { i += 1; break; }
+            i += 1;
+          }
+          continue;
+        }
+        if (ch === "'" && i + 2 < stripped.length) {
+          if (stripped[i + 1] === "\\" && i + 3 < stripped.length) {
+            const endQ = stripped.indexOf("'", i + 2);
+            if (endQ !== -1 && endQ - i <= 8) { i = endQ + 1; continue; }
+          } else if (stripped[i + 2] === "'") {
+            i += 3;
+            continue;
+          }
+        }
+        if (ch === "{") depth += 1;
+        else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) { blocks.push(stripped.slice(match.index + match[0].length, i)); break; }
+        }
+        i += 1;
+      }
+    }
+    return blocks;
+  };
+  // Verify brace-matching stops at the closing `}` and never counts trailing `pub fn` outside `impl WolfWebSession`.
+  const syntheticBlocks = extractImplBlocks(
+    'impl WolfWebSession { pub fn real_fn(&mut self) { let _ = "{"; } }\npub fn trailing_outside() {}\n',
+  );
+  assert.equal(syntheticBlocks.length, 1);
+  assert.ok(syntheticBlocks[0].includes("real_fn") && !syntheticBlocks[0].includes("trailing_outside"));
+
   const wasmApiSrc = await readFile(
     new URL("../crates/wolf-web/src/wasm_api.rs", import.meta.url),
     "utf8",
   );
-  const implIdx = wasmApiSrc.indexOf("impl WolfWebSession {");
-  assert.ok(implIdx >= 0, "wasm_api.rs must define impl WolfWebSession");
-  const implBlock = wasmApiSrc.slice(implIdx);
+  const implBlocks = extractImplBlocks(wasmApiSrc);
+  assert.ok(implBlocks.length >= 1, "wasm_api.rs must define impl WolfWebSession");
   const exported = new Set(["free"]);
-  for (const match of implBlock.matchAll(/\bpub\s+(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
-    exported.add(match[1]);
+  for (const block of implBlocks) {
+    for (const match of block.matchAll(/\bpub\s+(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+      exported.add(match[1]);
+    }
   }
   assert.ok(exported.has("set_viewport_layout"), "wasm_api.rs must export set_viewport_layout");
   assert.ok(exported.has("screenshot_jpeg"), "wasm_api.rs must export screenshot_jpeg");
+  assert.equal(exported.has("host_abi"), false, "top-level pub fn host_abi must not be treated as WolfWebSession method");
 
   const workerFiles = [
     "../platform/web/wolf-worker.mjs",
@@ -6181,4 +6227,176 @@ test("wolf.mjs forwards screenshot options and Rust wasm_api.rs exports every Wo
       );
     }
   }
+});
+
+test("wolf-worker.mjs defers host messages during attach_canvas() to prevent aliasing and always frees even if close() throws", async () => {
+  const vm = await import("node:vm");
+  const workerSrc = (await readFile(new URL("../platform/web/wolf-worker.mjs", import.meta.url), "utf8"))
+    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+    .replaceAll("import.meta.url", '"https://test.local/wolf-worker.mjs"');
+
+  const makeWorkerHarness = ({closeThrows = false} = {}) => {
+    const events = [];
+    const posted = [];
+    let inAttach = false;
+    let releaseAttach = () => {};
+    let markAttachEntered = () => {};
+    const attachEntered = new Promise(r => { markAttachEntered = r; });
+
+    const assertNotAliasing = method => {
+      if (inAttach) {
+        throw new Error(`WASM_ALIASING_REENTRANCY: ${method} called while attach_canvas() in flight`);
+      }
+      events.push(method);
+    };
+
+    class AliasGuardedSession {
+      mount_sab_files() { return JSON.stringify({mounted: 0}); }
+      autoload_vfs_fonts() { return 1; }
+      needs_fallback_font() { return false; }
+      font_face_count() { return 1; }
+      is_fallback_font_registered() { return false; }
+      boot_game() { return JSON.stringify({title: "t"}); }
+      viewport_width() { return 320; }
+      viewport_height() { return 240; }
+      target_fps() { return 60; }
+      async attach_canvas() {
+        inAttach = true;
+        events.push("attach_start");
+        markAttachEntered();
+        await new Promise(r => { releaseAttach = r; });
+        events.push("attach_end");
+        inAttach = false;
+        return "software2d";
+      }
+      set_paused(v) { assertNotAliasing(`set_paused:${v}`); }
+      set_volume(v) { assertNotAliasing(`set_volume:${v}`); }
+      set_viewport_layout(w, h, d) { assertNotAliasing(`set_viewport_layout:${w}x${h}@${d}`); }
+      acknowledge_save(r) { assertNotAliasing(`acknowledge_save:${r}`); }
+      set_key(k, d) { assertNotAliasing(`set_key:${k}:${d}`); }
+      export_save_json() { assertNotAliasing("export_save_json"); return JSON.stringify({revision: "1", data: "{}"}); }
+      screenshot_png() { assertNotAliasing("screenshot_png"); return Uint8Array.of(0x89, 0x50, 0x4e, 0x47); }
+      step_frame() { assertNotAliasing("step_frame"); return 1; }
+      exit_requested() { return false; }
+      save_status_json() { return JSON.stringify({progress: false, revision: "1", changed: false}); }
+      close() {
+        assertNotAliasing("close");
+        if (closeThrows) throw new Error("close boom");
+      }
+      free() {
+        assertNotAliasing("free");
+      }
+    }
+
+    const sandbox = {
+      console,
+      performance,
+      setTimeout,
+      clearTimeout,
+      SharedArrayBuffer,
+      Int32Array,
+      Float32Array,
+      Uint8Array,
+      Atomics,
+      Blob,
+      postMessage(msg) { posted.push(msg); },
+      createSabContentIo: () => ({configure() {}, async attachSyncReaders() {}, closeSyncReaders() {}, readAt() { return 0; }}),
+      createAudioRingPump: () => ({attach() {}, setActive() {}, syncAudioResetGen() {}, resetErrorBackoff() {}, pumpAudioRing() {}, close() {}, getRingStats: () => ({})}),
+      createHostCommandDispatcher: () => ({
+        emitDiagnostic() {},
+        readSaveStatus: () => ({progress: false, revision: "1", changed: false}),
+        syncViewport() {},
+        applyInputEvent(sess, input) { sess?.set_key(input?.keyIndex ?? 0, Boolean(input?.down)); },
+        dispatchPostTick() {},
+        dispatchHapticCommands() {},
+        async captureScreenshot(sess) { return new Blob([sess.screenshot_png()], {type: "image/png"}); },
+      }),
+      createWorkerTelemetry: () => ({setEnabled() {}, recordFrame() {}, close() {}, buildSnapshot: () => ({})}),
+      applyViewportLayout: (sess, msg) => sess?.set_viewport_layout(msg.backingWidth, msg.backingHeight, msg.effectiveDpr),
+      createLazyAssetBridge: () => ({
+        configureFromStart() {},
+        async ensurePreBootFonts() {},
+        isFallbackFontLoaded: () => false,
+        pollLazyRequests() {},
+        rejectPendingFontWaiter() {},
+      }),
+      mountAndValidateGameFiles: sess => JSON.parse(sess.mount_sab_files()),
+      negotiateRendererPreference: async () => "software2d",
+      resolveBootViewport: () => ({initialWidth: 320, initialHeight: 240}),
+      resolveTargetFps: () => 60,
+      createAssetLoader: () => ({async compileWasm() { return {module: {}}; }}),
+      __wolfBundledWasmInit: async () => {},
+      __wolfBundledWolfWebSession: AliasGuardedSession,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(workerSrc, sandbox);
+
+    const startPromise = sandbox.onmessage({
+      data: {
+        type: "start",
+        files: [],
+        canvas: {},
+        shared: new SharedArrayBuffer(16 + 1024),
+        audioSab: new SharedArrayBuffer(64 * 1024),
+        audioPort: {close() {}},
+        wasmURL: "wolf.wasm",
+        renderer: "software2d",
+      },
+    });
+    return {sandbox, startPromise, attachEntered, releaseAttach: () => releaseAttach(), events, posted};
+  };
+
+  // 1. Messages arriving during attach_canvas() are deferred until attach settles (zero aliasing),
+  //    then drained cleanly in arrival order.
+  const h1 = makeWorkerHarness();
+  await h1.attachEntered;
+  await h1.sandbox.onmessage({data: {type: "volume", value: 0.5}});
+  await h1.sandbox.onmessage({data: {type: "viewport-layout", backingWidth: 640, backingHeight: 480, effectiveDpr: 2}});
+  await h1.sandbox.onmessage({data: {type: "input", input: {keyIndex: 4, down: true}}});
+  await h1.sandbox.onmessage({data: {type: "acknowledge", revision: "1"}});
+  await h1.sandbox.onmessage({data: {type: "export", id: 10}});
+  await h1.sandbox.onmessage({data: {type: "screenshot", id: 11}});
+  await h1.sandbox.onmessage({data: {type: "pause", id: 12}});
+  // Nothing may have touched the session before attach_canvas() settles!
+  assert.deepEqual(h1.events, ["attach_start"]);
+  h1.releaseAttach();
+  await h1.startPromise;
+  const attachEndIdx = h1.events.indexOf("attach_end");
+  assert.ok(attachEndIdx > 0);
+  for (const expected of [
+    "set_volume:0.5",
+    "set_viewport_layout:640x480@2",
+    "set_key:4:true",
+    "acknowledge_save:1",
+    "export_save_json",
+    "screenshot_png",
+    "set_paused:true",
+  ]) {
+    assert.ok(
+      h1.events.indexOf(expected) > attachEndIdx,
+      `expected ${expected} to run after attach_end, events=${JSON.stringify(h1.events)}`,
+    );
+  }
+  assert.equal(h1.posted.find(m => m.type === "result" && m.id === 10)?.value?.revision, "1");
+  assert.equal(h1.posted.find(m => m.type === "result" && m.id === 11)?.value instanceof Blob, true);
+  assert.equal(h1.posted.find(m => m.type === "result" && m.id === 12)?.error, undefined);
+  assert.equal(h1.posted.some(m => m.type === "failure"), false);
+  await h1.sandbox.onmessage({data: {type: "close", id: 13}});
+  assert.ok(h1.events.includes("close") && h1.events.includes("free"));
+
+  // 2. If close arrives while commands are queued during attachInFlight, queued command IDs are
+  //    rejected with WOLF_STOPPED, and even when session.close() throws, session.free() still runs.
+  const h2 = makeWorkerHarness({closeThrows: true});
+  await h2.attachEntered;
+  await h2.sandbox.onmessage({data: {type: "export", id: 20}});
+  await h2.sandbox.onmessage({data: {type: "close", id: 21}});
+  assert.deepEqual(h2.events, ["attach_start"]);
+  assert.equal(h2.posted.find(m => m.type === "result" && m.id === 20)?.error, "WOLF_STOPPED");
+  assert.equal(h2.posted.find(m => m.type === "result" && m.id === 21)?.error, undefined);
+  h2.releaseAttach();
+  await h2.startPromise;
+  assert.ok(h2.events.indexOf("attach_end") < h2.events.indexOf("close"));
+  assert.ok(h2.events.indexOf("close") < h2.events.indexOf("free"), "session.free() must still run when session.close() throws");
+  assert.equal(h2.events.includes("export_save_json"), false);
+  assert.equal(h2.posted.some(m => m.type === "started" || m.type === "failure"), false);
 });

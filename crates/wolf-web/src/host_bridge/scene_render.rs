@@ -782,7 +782,10 @@ impl WebHostBridge {
 
     /// Capture the current scene as PNG bytes (works on both software and GPU backends).
     pub fn screenshot_png(&mut self) -> Result<Vec<u8>, WebHostError> {
-        if let Some(surface) = self.renderer.last_software_surface() {
+        let expected = self.last_scene.backing_dimensions();
+        if let Some(surface) = self.renderer.last_software_surface()
+            && [surface.width, surface.height] == expected
+        {
             return WebRenderer::encode_surface_png(surface);
         }
         let surface = self.render_scene_software_copy()?;
@@ -791,7 +794,10 @@ impl WebHostBridge {
 
     /// Capture the current scene as JPEG bytes (for WOLF screenshot opcode `1000`).
     pub fn screenshot_jpeg(&mut self, quality: u8) -> Result<Vec<u8>, WebHostError> {
-        if let Some(surface) = self.renderer.last_software_surface() {
+        let expected = self.last_scene.backing_dimensions();
+        if let Some(surface) = self.renderer.last_software_surface()
+            && [surface.width, surface.height] == expected
+        {
             return WebRenderer::encode_surface_jpeg(surface, quality);
         }
         let surface = self.render_scene_software_copy()?;

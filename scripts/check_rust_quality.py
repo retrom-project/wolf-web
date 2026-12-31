@@ -129,6 +129,50 @@ def check_workspace_lints(crate_filter: str | None) -> list[str]:
     return violations
 
 
+WASM_SESSION_FN_RE = re.compile(r"\bpub\s+(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+JS_SESSION_CALL_RE = re.compile(r"\b(?:session|activeSession)\??\.([a-z_][a-z0-9_]*)\b")
+
+
+def strip_comments(text: str) -> str:
+    stripped = BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+    return LINE_COMMENT_RE.sub("", stripped)
+
+
+def check_wasm_session_abi(crate_filter: str | None) -> list[str]:
+    if crate_filter is not None and crate_filter != "wolf-web":
+        return []
+    wasm_api_path = CRATES_DIR / "wolf-web" / "src" / "wasm_api.rs"
+    worker_entry = ROOT / "platform" / "web" / "wolf-worker.mjs"
+    worker_dir = ROOT / "platform" / "web" / "worker"
+    if not wasm_api_path.is_file() or not worker_entry.is_file():
+        return []
+
+    wasm_api_text = strip_comments(wasm_api_path.read_text(encoding="utf-8"))
+    if "impl WolfWebSession {" not in wasm_api_text:
+        return ["crates/wolf-web/src/wasm_api.rs: missing `impl WolfWebSession` block"]
+    impl_block = wasm_api_text.split("impl WolfWebSession {", 1)[1]
+    exported = set(WASM_SESSION_FN_RE.findall(impl_block))
+    exported.add("free")  # wasm-bindgen auto-generated destructor
+
+    js_files = [worker_entry]
+    if worker_dir.is_dir():
+        js_files.extend(sorted(worker_dir.rglob("*.mjs")))
+
+    violations: list[str] = []
+    for js_path in js_files:
+        rel = js_path.relative_to(ROOT).as_posix()
+        js_text = strip_comments(js_path.read_text(encoding="utf-8"))
+        for match in JS_SESSION_CALL_RE.finditer(js_text):
+            method = match.group(1)
+            if method not in exported:
+                line_no = js_text.count("\n", 0, match.start()) + 1
+                violations.append(
+                    f"{rel}:{line_no}: JS worker references `WolfWebSession.{method}` "
+                    "which is not exported by `crates/wolf-web/src/wasm_api.rs`"
+                )
+    return violations
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -146,6 +190,7 @@ def main() -> int:
 
     violations: list[str] = []
     violations.extend(check_workspace_lints(args.crate_name))
+    violations.extend(check_wasm_session_abi(args.crate_name))
 
     prod_files = 0
     test_files = 0

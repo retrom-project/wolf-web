@@ -516,18 +516,26 @@ impl WebSaveStore {
 
     /// Acknowledge that Retrom durably persisted `revision`.
     ///
-    /// Acknowledging an older revision never clears `changed` for subsequent writes.
+    /// Acknowledging an older revision never clears `changed` for subsequent writes and never
+    /// regresses `acknowledged_slot_revision` when stale acknowledgements arrive out of order.
     pub fn acknowledge(&mut self, revision: &str) {
         if self.revision.to_string() == revision {
             self.acknowledged = self.revision;
         }
-        if let Some(pos) = self
-            .exported_slot_revisions
-            .iter()
-            .position(|(rev, _)| rev == revision)
-            && let Some((_, slot_rev)) = self.exported_slot_revisions.remove(pos)
-        {
-            self.acknowledged_slot_revision = Some(slot_rev);
+        let mut max_acked_slot: Option<u64> = None;
+        self.exported_slot_revisions.retain(|(rev, slot_rev)| {
+            if rev == revision {
+                max_acked_slot = Some(max_acked_slot.map_or(*slot_rev, |prev| prev.max(*slot_rev)));
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(slot_rev) = max_acked_slot {
+            self.acknowledged_slot_revision = Some(
+                self.acknowledged_slot_revision
+                    .map_or(slot_rev, |prev| prev.max(slot_rev)),
+            );
         }
     }
 
@@ -564,10 +572,16 @@ impl WebSaveStore {
         let screenshot_unchanged = self
             .acknowledged_slot_revision
             .is_some_and(|ack_slot| ack_slot == self.slot_revision);
-        self.exported_slot_revisions
-            .push_back((revision.clone(), self.slot_revision));
-        while self.exported_slot_revisions.len() > 32 {
-            self.exported_slot_revisions.pop_front();
+        if self
+            .exported_slot_revisions
+            .back()
+            .is_none_or(|(rev, slot_rev)| rev != &revision || *slot_rev != self.slot_revision)
+        {
+            self.exported_slot_revisions
+                .push_back((revision.clone(), self.slot_revision));
+            while self.exported_slot_revisions.len() > 32 {
+                self.exported_slot_revisions.pop_front();
+            }
         }
         Ok(SaveExport {
             snapshot,

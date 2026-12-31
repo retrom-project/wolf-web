@@ -28,6 +28,7 @@ class WolfOutputProcessor extends AudioWorkletProcessor {
     this.quantaSinceWake = WAKE_INTERVAL_QUANTA;
     this.lastL = 0;
     this.lastR = 0;
+    this.closed = false;
 
     this.port.onmessage = event => {
       const msg = event.data;
@@ -43,7 +44,7 @@ class WolfOutputProcessor extends AudioWorkletProcessor {
         this.feedPort = msg.port;
         this.notifyProducer();
       }
-      if (msg.type === "reset" && this.ctrl) {
+      if ((msg.type === "reset" || msg.type === "close") && this.ctrl) {
         // Only drain locally if this reset generation is still current and not yet acknowledged
         // by the producer; stale reset messages arriving after resume must never discard fresh frames.
         const curResetGen = Atomics.load(this.ctrl, AUDIO_CTRL_RESET_GEN);
@@ -56,6 +57,14 @@ class WolfOutputProcessor extends AudioWorkletProcessor {
           }
           this.quantaSinceWake = WAKE_INTERVAL_QUANTA;
         }
+      }
+      if (msg.type === "close") {
+        this.closed = true;
+        try {
+          this.feedPort?.close?.();
+        } catch {}
+        this.feedPort = null;
+        this.port.onmessage = null;
       }
     };
   }
@@ -97,10 +106,15 @@ class WolfOutputProcessor extends AudioWorkletProcessor {
 
   process(_inputs, outputs) {
     const output = outputs[0];
-    if (!output || output.length === 0) return true;
+    if (!output || output.length === 0) return !this.closed;
     const left = output[0];
     const right = output[1];
     const count = left.length;
+
+    if (this.closed) {
+      this.fillSilence(left, right, 0, count);
+      return false;
+    }
 
     const ctrl = this.ctrl;
     const ring = this.ring;

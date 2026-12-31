@@ -188,6 +188,7 @@ impl WebHostBridge {
         self.assets.set_vfs(vfs);
         self.engine = None;
         self.render_scale = 1;
+        self.host_effective_dpr = 1.0;
         self.clear_vfs_autoloaded_fonts();
         self.runtime_font_slot_overrides = std::array::from_fn(|_| None);
         self.glyph_fallback_needed =

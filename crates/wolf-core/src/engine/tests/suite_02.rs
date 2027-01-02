@@ -1077,3 +1077,199 @@ fn engine_config_text_encoding_defaults_for_serde_and_overrides_boot_decoding() 
     assert_eq!(eng_cp932.inferred_encoding(), TextEncoding::Cp932);
     assert_eq!(eng_cp932.game_config.title.as_str(), "ｺｺﾗﾖ");
 }
+
+fn push_raw_wolf_str(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut with_nul = bytes.to_vec();
+    with_nul.push(0);
+    push_bytes(out, &with_nul);
+}
+
+fn build_cp932_common_events_fixture(count: u32) -> Vec<u8> {
+    let mut ce_dat = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x43, 0x00, 0x91,
+    ];
+    push_u32(&mut ce_dat, count);
+    let jp_ce_name = encoding_rs::SHIFT_JIS
+        .encode("システム初期化")
+        .0
+        .into_owned();
+    for id in 0..count {
+        ce_dat.push(0x8E);
+        push_u32(&mut ce_dat, id);
+        ce_dat.extend_from_slice(&[0u8; 11]);
+        push_raw_wolf_str(&mut ce_dat, &jp_ce_name);
+        push_u32(&mut ce_dat, 0); // commands
+        push_raw_wolf_str(&mut ce_dat, b""); // unknown11
+        push_raw_wolf_str(&mut ce_dat, b""); // description
+        ce_dat.push(0x8F);
+        push_u32(&mut ce_dat, 0); // arg_names
+        push_u32(&mut ce_dat, 0); // arg_special_types
+        push_u32(&mut ce_dat, 0); // arg_choice_strings
+        push_u32(&mut ce_dat, 0); // arg_choice_values
+        ce_dat.extend_from_slice(&[0u8; 29]); // unknown7
+        for _ in 0..100 {
+            push_raw_wolf_str(&mut ce_dat, b"");
+        }
+        ce_dat.push(0x91);
+        push_raw_wolf_str(&mut ce_dat, b"");
+        ce_dat.push(0x91);
+    }
+    ce_dat.push(0x91);
+    ce_dat
+}
+
+fn build_mixed_big5_map_fixture(big5_cmds: &[&str]) -> Vec<u8> {
+    let mut map_bytes = vec![0u8; 10];
+    map_bytes.extend_from_slice(b"WOLFM\0");
+    map_bytes.push(0x00);
+    map_bytes.extend_from_slice(&[0, 0, 0]);
+    push_u32(&mut map_bytes, 100);
+    map_bytes.push(0x66);
+    push_raw_wolf_str(&mut map_bytes, &encoding_rs::SHIFT_JIS.encode("マップ").0);
+    push_u32(&mut map_bytes, 0);
+    push_u32(&mut map_bytes, 1);
+    push_u32(&mut map_bytes, 1);
+    push_u32(&mut map_bytes, 1);
+    for _ in 0..3 {
+        push_i32(&mut map_bytes, 0);
+    }
+    map_bytes.extend_from_slice(&[0x6F, 0x39, 0x30, 0x00, 0x00]);
+    push_u32(&mut map_bytes, 0);
+    push_raw_wolf_str(&mut map_bytes, &encoding_rs::SHIFT_JIS.encode("台詞１").0);
+    push_u32(&mut map_bytes, 0);
+    push_u32(&mut map_bytes, 0);
+    push_u32(&mut map_bytes, 1);
+    map_bytes.extend_from_slice(&[0, 0, 0, 0]);
+    map_bytes.push(0x79);
+    push_i32(&mut map_bytes, -1);
+    push_raw_wolf_str(&mut map_bytes, b"");
+    map_bytes.extend_from_slice(&[2, 1, 255, 0]);
+    map_bytes.extend_from_slice(&[0u8; 37]);
+    map_bytes.extend_from_slice(&[1, 3, 2, 0]);
+    map_bytes.push(0);
+    map_bytes.push(0);
+    push_u32(&mut map_bytes, 0);
+    push_u32(&mut map_bytes, big5_cmds.len() as u32);
+    for text in big5_cmds {
+        map_bytes.push(1);
+        push_u32(&mut map_bytes, 101);
+        map_bytes.push(0);
+        map_bytes.push(1);
+        push_raw_wolf_str(&mut map_bytes, &encoding_rs::BIG5.encode(text).0);
+        map_bytes.push(0);
+    }
+    push_u32(&mut map_bytes, 3);
+    map_bytes.extend_from_slice(&[0, 0, 0]);
+    map_bytes.push(0x7A);
+    map_bytes.push(0x70);
+    map_bytes.push(0x66);
+    map_bytes
+}
+
+#[test]
+fn boot_with_cp932_common_events_preserves_big5_cdatabase_and_map_dialogue() {
+    use crate::arithmetic::{DatabaseAddress, DatabaseKind};
+    use encoding_rs::{BIG5, SHIFT_JIS};
+    use wolf_data::{TextEncoding, parse_map};
+
+    let mut cfg_bytes = vec![0u8; 42];
+    cfg_bytes[0] = 16;
+    cfg_bytes[4] = 60;
+    let mut game_dat = build_game_dat(&cfg_bytes, "Alice mare", 320, 240, 220);
+    game_dat[9] = 0x00; // legacy non-UTF-8 WOLF 2.x
+
+    // Build non-UTF-8 CDataBase.dat mixing 12 JP template rows with 5 Big5 names including `萊蒂`.
+    let mut cdb_dat = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x00, 0xC1,
+    ];
+    push_u32(&mut cdb_dat, 1);
+    cdb_dat.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+    push_u32(&mut cdb_dat, 0);
+    push_u32(&mut cdb_dat, 1);
+    push_u32(&mut cdb_dat, 2000);
+    let jp_rows = [
+        "ヒーローさん",
+        "勇者",
+        "ファイターさん",
+        "戦士",
+        "ウィッチさん",
+        "魔法使い",
+        "プリーストさん",
+        "僧侶",
+        "パイレーツさん",
+        "海賊",
+        "シーフさん",
+        "盗賊",
+    ];
+    let big5_rows = ["亞連", "萊蒂", "雀兒喜", "約書亞", "費歐娜"];
+    push_u32(&mut cdb_dat, (jp_rows.len() + big5_rows.len()) as u32);
+    for jp in jp_rows {
+        push_raw_wolf_str(&mut cdb_dat, &SHIFT_JIS.encode(jp).0);
+    }
+    for zh in big5_rows {
+        push_raw_wolf_str(&mut cdb_dat, &BIG5.encode(zh).0);
+    }
+    cdb_dat.push(0xC1);
+
+    let mut files = build_minimal_boot_files(game_dat);
+    files.insert(
+        "BasicData/CommonEvent.dat".into(),
+        build_cp932_common_events_fixture(60),
+    );
+    files.insert("BasicData/CDataBase.dat".into(), cdb_dat);
+
+    let mut assets = MiniAssets::new(files);
+    let mut saves = InMemorySaveStore::default();
+    let engine = WolfEngine::boot(
+        &mut assets,
+        &mut saves,
+        EngineConfig {
+            text_encoding: TextEncoding::Auto,
+            ..EngineConfig::default()
+        },
+    )
+    .expect("boot mixed CP932/Big5 project");
+
+    assert_eq!(engine.parse_opts.cjk_hint, Some(TextEncoding::Cp932));
+    assert_eq!(
+        engine
+            .world
+            .databases
+            .read_text(DatabaseAddress {
+                kind: DatabaseKind::Mutable,
+                type_id: 0,
+                row: jp_rows.len() + 1,
+                field: 0,
+            })
+            .unwrap(),
+        "萊蒂"
+    );
+    assert_eq!(
+        engine
+            .world
+            .databases
+            .read_text(DatabaseAddress {
+                kind: DatabaseKind::Mutable,
+                type_id: 0,
+                row: 0,
+                field: 0,
+            })
+            .unwrap(),
+        "ヒーローさん"
+    );
+
+    let big5_cmds = [
+        "「螞蟻告訴了我\n\u{3000}青蛙很壞。」",
+        "「貓咪告訴了我\n\u{3000}不，其中最壞的是兔子。」",
+        "什麼都不做",
+    ];
+    let map_bytes = build_mixed_big5_map_fixture(&big5_cmds);
+    let parsed = parse_map(&map_bytes, &engine.parse_opts).unwrap().value;
+    assert_eq!(parsed.label.as_str(), "マップ");
+    assert_eq!(parsed.events[0].name.as_str(), "台詞１");
+    for (idx, expected) in big5_cmds.iter().enumerate() {
+        let ws = &parsed.events[0].pages[0].commands[idx].strings[0];
+        assert_eq!(ws.encoding, TextEncoding::Big5);
+        assert_eq!(ws.as_str(), *expected);
+    }
+}

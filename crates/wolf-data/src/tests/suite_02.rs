@@ -700,3 +700,397 @@ fn parse_options_preserves_cp932_hint_and_halfwidth_kana_jis_l1_stays_symmetric(
     assert_eq!(en_lines[2].encoding, TextEncoding::Cp1252);
     assert_eq!(en_lines[3].encoding, TextEncoding::Cp932);
 }
+
+#[test]
+fn cp932_project_hint_must_not_override_golden_big5_or_gbk_vectors() {
+    // Cross-core golden contract vectors (`retrom-runtime/contracts/text-encoding/golden-cases.json`):
+    // `cp932-hint-must-not-override-big5-*` and `cp932-hint-must-not-override-gbk-*`.
+    let big5_dialogue: &[u8] = &[
+        0xa1, 0x75, 0xc5, 0x77, 0xaa, 0xef, 0xa8, 0xd3, 0xa8, 0xec, 0xb7, 0x52, 0xc4, 0x52, 0xb5,
+        0xb7, 0xaa, 0xba, 0xb9, 0xda, 0xb9, 0xd2, 0xa1, 0x41, 0xbd, 0xd0, 0xbd, 0x54, 0xbb, 0x7b,
+        0xad, 0x6e, 0xb6, 0x7d, 0xb1, 0xd2, 0xaa, 0xba, 0xaa, 0xf9, 0xb4, 0x76, 0xa1, 0x43, 0xa1,
+        0x76,
+    ];
+    let big5_ui: &[u8] = &[
+        0xb7, 0x73, 0xb2, 0xd3, 0xa9, 0xfa, 0xc5, 0xe9, 0x20, 0xb6, 0x7d, 0xa9, 0x6c, 0xb9, 0x43,
+        0xc0, 0xb8, 0x20, 0xc5, 0xaa, 0xa8, 0xfa, 0xa6, 0x73, 0xc0, 0xc9,
+    ];
+    let gbk_dialogue: &[u8] = &[
+        0xa1, 0xb8, 0xbb, 0xb6, 0xd3, 0xad, 0xc0, 0xb4, 0xb5, 0xbd, 0xb0, 0xae, 0xc0, 0xf6, 0xcb,
+        0xbf, 0xb5, 0xc4, 0xc3, 0xce, 0xbe, 0xb3, 0xa3, 0xac, 0xc7, 0xeb, 0xc8, 0xb7, 0xc8, 0xcf,
+        0xd2, 0xaa, 0xbf, 0xaa, 0xc6, 0xf4, 0xb5, 0xc4, 0xc3, 0xc5, 0xec, 0xe9, 0xa1, 0xa3, 0xa1,
+        0xb9,
+    ];
+    let gbk_ui: &[u8] = &[
+        0xbf, 0xaa, 0xca, 0xbc, 0xd3, 0xce, 0xcf, 0xb7, 0x20, 0xb6, 0xc1, 0xc8, 0xa1, 0xb4, 0xe6,
+        0xb5, 0xb5, 0x20, 0xcf, 0xb5, 0xcd, 0xb3, 0xc9, 0xe8, 0xd6, 0xc3,
+    ];
+
+    let expected_big5_dialogue = "「歡迎來到愛麗絲的夢境，請確認要開啟的門扉。」";
+    let expected_big5_ui = "新細明體 開始遊戲 讀取存檔";
+    let expected_gbk_dialogue = "「欢迎来到爱丽丝的梦境，请确认要开启的门扉。」";
+    let expected_gbk_ui = "开始游戏 读取存档 系统设置";
+
+    // 1. Single-string harmonization under `Some(Cp932)` preserves each golden vector intact.
+    for (raw, expected_enc, expected_text) in [
+        (big5_dialogue, TextEncoding::Big5, expected_big5_dialogue),
+        (big5_ui, TextEncoding::Big5, expected_big5_ui),
+        (gbk_dialogue, TextEncoding::Gbk, expected_gbk_dialogue),
+        (gbk_ui, TextEncoding::Gbk, expected_gbk_ui),
+    ] {
+        let mut ws = WolfString::from_raw(
+            raw.to_vec(),
+            Span::new(0, raw.len()),
+            TextEncoding::Auto,
+            false,
+        );
+        harmonize_legacy_cjk_with_hint([&mut ws], Some(TextEncoding::Cp932));
+        assert_eq!(ws.encoding, expected_enc);
+        assert_eq!(ws.as_str(), expected_text);
+    }
+
+    // 2. Multi-string Big5-majority file under `Some(Cp932)` must NOT overwrite Big5 into CP932
+    //    mojibake (even for Big5 strings whose bytes happen to decode cleanly in Shift-JIS).
+    let big5_sjis_clean = BIG5
+        .encode("「貓咪告訴了我\n\u{3000}不，其中最壞的是兔子。」")
+        .0
+        .into_owned();
+    let mut big5_lines = [
+        WolfString::from_raw(
+            big5_dialogue.to_vec(),
+            Span::new(0, 1),
+            TextEncoding::Auto,
+            false,
+        ),
+        WolfString::from_raw(big5_ui.to_vec(), Span::new(1, 2), TextEncoding::Auto, false),
+        WolfString::from_raw(big5_sjis_clean, Span::new(2, 3), TextEncoding::Auto, false),
+    ];
+    harmonize_legacy_cjk_with_hint(big5_lines.iter_mut(), Some(TextEncoding::Cp932));
+    assert_eq!(big5_lines[0].encoding, TextEncoding::Big5);
+    assert_eq!(big5_lines[0].as_str(), expected_big5_dialogue);
+    assert_eq!(big5_lines[1].encoding, TextEncoding::Big5);
+    assert_eq!(big5_lines[1].as_str(), expected_big5_ui);
+    assert_eq!(big5_lines[2].encoding, TextEncoding::Big5);
+    assert_eq!(
+        big5_lines[2].as_str(),
+        "「貓咪告訴了我\n\u{3000}不，其中最壞的是兔子。」"
+    );
+
+    // 3. Multi-string GBK-majority file under `Some(Cp932)` must NOT overwrite GBK into CP932
+    //    mojibake either.
+    let gbk_sjis_clean = GBK.encode("全部装备与道具确认完毕").0.into_owned();
+    let mut gbk_lines = [
+        WolfString::from_raw(
+            gbk_dialogue.to_vec(),
+            Span::new(0, 1),
+            TextEncoding::Auto,
+            false,
+        ),
+        WolfString::from_raw(gbk_ui.to_vec(), Span::new(1, 2), TextEncoding::Auto, false),
+        WolfString::from_raw(gbk_sjis_clean, Span::new(2, 3), TextEncoding::Auto, false),
+    ];
+    harmonize_legacy_cjk_with_hint(gbk_lines.iter_mut(), Some(TextEncoding::Cp932));
+    assert_eq!(gbk_lines[0].encoding, TextEncoding::Gbk);
+    assert_eq!(gbk_lines[0].as_str(), expected_gbk_dialogue);
+    assert_eq!(gbk_lines[1].encoding, TextEncoding::Gbk);
+    assert_eq!(gbk_lines[1].as_str(), expected_gbk_ui);
+    assert_eq!(gbk_lines[2].encoding, TextEncoding::Gbk);
+    assert_eq!(gbk_lines[2].as_str(), "全部装备与道具确认完毕");
+}
+
+#[test]
+fn cp932_project_hint_harmonizes_big5_map_and_preserves_untranslated_jp() {
+    // Synthetic WOLF 2.x v100 map mimicking localized Traditional Chinese maps inside a project
+    // whose unmodified `CommonEvent.dat` yielded `cjk_hint = Some(TextEncoding::Cp932)`:
+    // mixes Big5 dialogue (including Shift-JIS-valid byte sequences and GBK-ambiguous phrases
+    // like `什麼都不做` / `左手` / `蠟燭`) with untranslated Japanese CP932 labels/comments.
+    let mut header = vec![0u8; 10];
+    header.extend_from_slice(b"WOLFM\0");
+    header.push(0x00); // legacy non-UTF-8
+    header.extend_from_slice(&[0, 0, 0]);
+    push_u32(&mut header, 100);
+    header.push(0x66);
+
+    let mut body = Vec::new();
+    push_wolf_str(&mut body, "はじまり", TextEncoding::Cp932);
+    push_u32(&mut body, 0); // tileset
+    push_u32(&mut body, 1); // width
+    push_u32(&mut body, 1); // height
+    push_u32(&mut body, 1); // 1 event
+    for _ in 0..3 {
+        push_i32(&mut body, 0);
+    }
+
+    body.extend_from_slice(&[0x6F, 0x39, 0x30, 0x00, 0x00]);
+    push_u32(&mut body, 0);
+    push_wolf_str(&mut body, "食堂イベント（自動）", TextEncoding::Cp932);
+    push_u32(&mut body, 0);
+    push_u32(&mut body, 0);
+    push_u32(&mut body, 1); // 1 page
+    body.extend_from_slice(&[0, 0, 0, 0]);
+    body.push(0x79);
+    push_i32(&mut body, -1);
+    push_wolf_str(&mut body, "", TextEncoding::Cp932);
+    body.extend_from_slice(&[2, 1, 255, 0]);
+    body.extend_from_slice(&[0u8; 37]);
+    body.extend_from_slice(&[1, 3, 2, 0]);
+    body.push(0);
+    body.push(0);
+    push_u32(&mut body, 0); // routes
+
+    let cmd_entries: &[(u32, &str, TextEncoding)] = &[
+        (103, "台詞１", TextEncoding::Cp932),
+        (
+            101,
+            "「螞蟻告訴了我\n\u{3000}青蛙很壞。」",
+            TextEncoding::Big5,
+        ),
+        (
+            101,
+            "「貓咪告訴了我\n\u{3000}不，其中最壞的是兔子。」",
+            TextEncoding::Big5,
+        ),
+        (
+            101,
+            "「……在這裡生活的事\n\u{3000}大致上就是這樣。」",
+            TextEncoding::Big5,
+        ),
+        (
+            101,
+            "「如果還是不明白，\n\u{3000}你的房間有備忘紙可以再確認。」",
+            TextEncoding::Big5,
+        ),
+        (102, "什麼都不做", TextEncoding::Big5),
+        (102, "左手", TextEncoding::Big5),
+        (101, "蠟燭", TextEncoding::Big5),
+        (101, "「･･･。」", TextEncoding::Cp932),
+    ];
+    push_u32(&mut body, cmd_entries.len() as u32);
+    for &(opcode, text, enc) in cmd_entries {
+        push_cmd(&mut body, opcode, &[], 0, &[text], enc, None, None);
+    }
+
+    push_u32(&mut body, 3);
+    body.extend_from_slice(&[0, 0, 0]);
+    body.push(0x7A);
+    body.push(0x70);
+    body.push(0x66);
+    header.extend_from_slice(&body);
+
+    let parsed = parse_map(
+        &header,
+        &ParseOptions::default().with_cjk_hint(Some(TextEncoding::Cp932)),
+    )
+    .unwrap()
+    .value;
+
+    assert_eq!(parsed.label.encoding, TextEncoding::Cp932);
+    assert_eq!(parsed.label.as_str(), "はじまり");
+    assert_eq!(parsed.events[0].name.encoding, TextEncoding::Cp932);
+    assert_eq!(parsed.events[0].name.as_str(), "食堂イベント（自動）");
+
+    let cmds = &parsed.events[0].pages[0].commands;
+    for (idx, &(_, expected_text, expected_enc)) in cmd_entries.iter().enumerate() {
+        let ws = &cmds[idx].strings[0];
+        assert_eq!(
+            ws.encoding,
+            expected_enc,
+            "cmd[{idx}] expected {expected_enc:?}, got {:?} ({:?})",
+            ws.encoding,
+            ws.as_str()
+        );
+        assert_eq!(ws.as_str(), expected_text, "cmd[{idx}] text mismatch");
+    }
+}
+
+#[test]
+fn cp932_project_hint_harmonizes_mixed_cdatabase_big5_names_and_preserves_jp_rows() {
+    // Synthetic WOLF 2.x `CDataBase.dat` containing >20 untranslated Japanese CP932 WOLF template
+    // rows alongside 8 translated Big5 character names (including `萊蒂` whose raw Big5 bytes
+    // `b5 dc b8 a6` tie with GBK `弟甫` when decoded in isolation).
+    let mut raw = vec![
+        0x00, 0x57, 0x00, 0x00, 0x4F, 0x4C, 0x00, 0x46, 0x4D, 0x00, 0xC1,
+    ];
+    push_u32(&mut raw, 1); // 1 type
+    raw.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF]);
+    push_u32(&mut raw, 0); // tag
+    push_u32(&mut raw, 1); // 1 string field
+    push_u32(&mut raw, 2000);
+
+    let jp_rows = [
+        "ヒーローさん",
+        "勇者",
+        "ファイターさん",
+        "戦士",
+        "ウィッチさん",
+        "魔法使い",
+        "プリーストさん",
+        "僧侶",
+        "パイレーツさん",
+        "海賊",
+        "シーフさん",
+        "盗賊",
+        "【以下、サンプルゲーム用】",
+        "ここの値は「自動ｼｽﾃﾑ初期化」処理でセットされます",
+        "ここの値は「自動ｼｽﾃﾑ初期化」処理でセットされます",
+        "アイテムだぜええええ",
+        "技能",
+        "コマンド3",
+        "コマンド4",
+        "コマンド5",
+        "コマンド6",
+        "この値は「自動ｼｽﾃﾑ初期化」処理で再セットしてます",
+    ];
+    let big5_names = [
+        "亞連",
+        "萊蒂",
+        "雀兒喜",
+        "約書亞",
+        "絲黛拉",
+        "老師",
+        "少年",
+        "費歐娜",
+    ];
+    push_u32(&mut raw, (jp_rows.len() + big5_names.len()) as u32);
+    for jp in jp_rows {
+        push_wolf_str(&mut raw, jp, TextEncoding::Cp932);
+    }
+    for name in big5_names {
+        push_wolf_str(&mut raw, name, TextEncoding::Big5);
+    }
+    raw.push(0xC1);
+
+    let db = parse_database(
+        &raw,
+        &ParseOptions::default().with_cjk_hint(Some(TextEncoding::Cp932)),
+    )
+    .unwrap()
+    .value;
+    let ty = &db.types[0];
+
+    for (idx, expected_jp) in jp_rows.iter().enumerate() {
+        let ws = ty.string(idx, 0).unwrap();
+        assert_eq!(ws.encoding, TextEncoding::Cp932, "jp row {idx}");
+        assert_eq!(ws.as_str(), *expected_jp, "jp row {idx}");
+    }
+    for (offset, expected_name) in big5_names.iter().enumerate() {
+        let ws = ty.string(jp_rows.len() + offset, 0).unwrap();
+        assert_eq!(
+            ws.encoding,
+            TextEncoding::Big5,
+            "big5 row {expected_name:?} decoded as {:?} ({:?})",
+            ws.encoding,
+            ws.as_str()
+        );
+        assert_eq!(ws.as_str(), *expected_name);
+    }
+}
+
+#[test]
+fn cp932_and_gbk_harmonization_regression_guards() {
+    // 1. GBK-majority database/map under `Some(Cp932)` hint (e.g. localized GBK game with ASCII
+    //    `Game.dat` and unmodified JP `CommonEvent.dat`) must harmonize Big5-colliding GBK strings
+    //    (such as `システム設定`) to GBK while keeping untranslated JP CP932 strings untouched.
+    let gbk_sys_setting = vec![
+        0xA5, 0xB7, 0xA5, 0xB9, 0xA5, 0xC6, 0xA5, 0xE0, 0xD4, 0x4F, 0xB6, 0xA8,
+    ];
+    let gbk_line_1 = GBK
+        .encode("得到了手电筒（按辅助键可切换开关）")
+        .0
+        .into_owned();
+    let gbk_line_2 = GBK.encode("上面写着地址及电话号码").0.into_owned();
+    let gbk_line_3 = GBK.encode("全部装备与道具确认完毕").0.into_owned();
+    let jp_event = SHIFT_JIS.encode("イベント開始処理").0.into_owned();
+
+    for hint in [Some(TextEncoding::Cp932), Some(TextEncoding::Gbk)] {
+        let mut strings = [
+            WolfString::from_raw(
+                gbk_sys_setting.clone(),
+                Span::new(0, 1),
+                TextEncoding::Auto,
+                false,
+            ),
+            WolfString::from_raw(
+                gbk_line_1.clone(),
+                Span::new(1, 2),
+                TextEncoding::Auto,
+                false,
+            ),
+            WolfString::from_raw(
+                gbk_line_2.clone(),
+                Span::new(2, 3),
+                TextEncoding::Auto,
+                false,
+            ),
+            WolfString::from_raw(
+                gbk_line_3.clone(),
+                Span::new(3, 4),
+                TextEncoding::Auto,
+                false,
+            ),
+            WolfString::from_raw(jp_event.clone(), Span::new(4, 5), TextEncoding::Auto, false),
+        ];
+        harmonize_legacy_cjk_with_hint(strings.iter_mut(), hint);
+        assert_eq!(strings[0].encoding, TextEncoding::Gbk, "hint={hint:?}");
+        assert_eq!(strings[0].as_str(), "システム設定", "hint={hint:?}");
+        assert_eq!(strings[1].encoding, TextEncoding::Gbk, "hint={hint:?}");
+        assert_eq!(strings[2].encoding, TextEncoding::Gbk, "hint={hint:?}");
+        assert_eq!(strings[3].encoding, TextEncoding::Gbk, "hint={hint:?}");
+        assert_eq!(
+            strings[3].as_str(),
+            "全部装备与道具确认完毕",
+            "hint={hint:?}"
+        );
+        assert_eq!(strings[4].encoding, TextEncoding::Cp932, "hint={hint:?}");
+        assert_eq!(strings[4].as_str(), "イベント開始処理", "hint={hint:?}");
+    }
+
+    // 2. Pure Japanese CP932 file (`>= 50` CP932 strings, `>= 20x` noise) with stray halfwidth-kana
+    //    GBK false positive stays CP932-dominant and never triggers Chinese rescue on JP text.
+    let jp_anchor = SHIFT_JIS.encode("マップ移動イベント").0.into_owned();
+    let mut jp_file: Vec<WolfString> = (0..60)
+        .map(|i| {
+            WolfString::from_raw(
+                jp_anchor.clone(),
+                Span::new(i, i + 1),
+                TextEncoding::Auto,
+                false,
+            )
+        })
+        .collect();
+    let jp_hw_base = SHIFT_JIS.encode("ﾒｯｾｰｼﾞｳｨﾝﾄﾞｳ ﾍﾞｰｽ画像").0.into_owned();
+    jp_file.push(WolfString::from_raw(
+        jp_hw_base,
+        Span::new(60, 81),
+        TextEncoding::Auto,
+        false,
+    ));
+    let jp_hw_short = SHIFT_JIS.encode("ﾃｽﾄ").0.into_owned();
+    jp_file.push(WolfString::from_raw(
+        jp_hw_short,
+        Span::new(81, 84),
+        TextEncoding::Auto,
+        false,
+    ));
+    let mut stray_case2_cp1252 = WolfString::from_raw(
+        b"I\x92m fine. Don\x92t worry!".to_vec(),
+        Span::new(84, 106),
+        TextEncoding::Auto,
+        false,
+    );
+    let mut stray_gbk_noise = WolfString::from_raw(
+        SHIFT_JIS.encode("ｸﾘﾃｨｶﾙ").0.into_owned(),
+        Span::new(106, 112),
+        TextEncoding::Auto,
+        false,
+    );
+    let mut refs: Vec<&mut WolfString> = jp_file.iter_mut().collect();
+    refs.push(&mut stray_case2_cp1252);
+    refs.push(&mut stray_gbk_noise);
+    harmonize_legacy_cjk_with_hint(refs, Some(TextEncoding::Cp932));
+    assert_eq!(jp_file[60].encoding, TextEncoding::Cp932);
+    assert_eq!(jp_file[60].as_str(), "ﾒｯｾｰｼﾞｳｨﾝﾄﾞｳ ﾍﾞｰｽ画像");
+    assert_eq!(jp_file[61].encoding, TextEncoding::Cp932);
+    assert_eq!(jp_file[61].as_str(), "ﾃｽﾄ");
+    assert_eq!(stray_case2_cp1252.encoding, TextEncoding::Cp932);
+}

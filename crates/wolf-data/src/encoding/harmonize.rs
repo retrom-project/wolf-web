@@ -23,18 +23,28 @@ pub fn harmonize_legacy_cjk<'a>(strings: impl IntoIterator<Item = &'a mut WolfSt
 /// File-level legacy encoding consistency pass with an optional project-wide CJK codepage
 /// hint (`Some(TextEncoding::Cp932)`, `Some(TextEncoding::Gbk)`, or `Some(TextEncoding::Big5)`).
 ///
-/// When a Chinese project hint (`Gbk`/`Big5`) is supplied, even a file containing only one
-/// non-ASCII string (such as a title bootstrap map calling `op=300` `"タイトル_ゲーム開始"`)
-/// harmonizes to the project's dominant Chinese codepage. When a Japanese project hint (`Cp932`)
-/// or overwhelming file-level CP932 dominance is detected, zero-error Case-2 `Cp1252` guesses
-/// (and JIS-L1-anchored halfwidth-kana `Gbk`/`Big5` false positives) demote back to `Cp932` while
-/// preserving Case-1 CP1252 (`cp932_had_errors == true`) and genuine Western/Chinese titles.
+/// - When a Chinese project hint (`Gbk`/`Big5`) is supplied, even a file containing only one
+///   non-ASCII string (such as a title bootstrap map calling `op=300` `"タイトル_ゲーム開始"`)
+///   harmonizes to the project's dominant Chinese codepage.
+/// - When a Japanese project hint (`Cp932`) or overwhelming file-level CP932 dominance is
+///   detected, zero-error Case-2 `Cp1252` guesses (and JIS-L1-anchored halfwidth-kana
+///   `Gbk`/`Big5` false positives) demote back to `Cp932` while preserving Case-1 CP1252
+///   (`cp932_had_errors == true`) and genuine Western/Chinese content.
+/// - A `Cp932` project hint NEVER acts as a Chinese harmonization `winner` and NEVER overwrites
+///   genuine Big5/GBK strings into Shift-JIS mojibake: whenever a file contains genuine Chinese
+///   content (either a Chinese majority, or mixed CP932 + surviving Chinese strings where CP932
+///   is not overwhelmingly dominant), the Chinese `winner` (`Gbk` vs `Big5`) is chosen strictly
+///   from the file's own Chinese strings.
 pub fn harmonize_legacy_cjk_with_hint<'a>(
     strings: impl IntoIterator<Item = &'a mut WolfString>,
     cjk_hint: Option<TextEncoding>,
 ) {
     let project_hint = match cjk_hint {
         Some(enc @ (TextEncoding::Cp932 | TextEncoding::Gbk | TextEncoding::Big5)) => Some(enc),
+        _ => None,
+    };
+    let chinese_hint = match project_hint {
+        Some(enc @ (TextEncoding::Gbk | TextEncoding::Big5)) => Some(enc),
         _ => None,
     };
     let mut all_non_ascii: Vec<&'a mut WolfString> = strings
@@ -44,77 +54,120 @@ pub fn harmonize_legacy_cjk_with_hint<'a>(
     if all_non_ascii.is_empty() || (project_hint.is_none() && all_non_ascii.len() < 2) {
         return;
     }
-    let cp932_count = all_non_ascii
-        .iter()
-        .filter(|ws| ws.encoding == TextEncoding::Cp932)
-        .count();
-    let gbk_count = all_non_ascii
-        .iter()
-        .filter(|ws| ws.encoding == TextEncoding::Gbk)
-        .count();
-    let big5_count = all_non_ascii
-        .iter()
-        .filter(|ws| ws.encoding == TextEncoding::Big5)
-        .count();
-    let cp1252_count = all_non_ascii
-        .iter()
-        .filter(|ws| ws.encoding == TextEncoding::Cp1252)
-        .count();
 
-    let file_has_non_cp932_majority = ((gbk_count + big5_count) > cp932_count
-        && (gbk_count + big5_count) >= 2)
-        || (cp1252_count > cp932_count && cp1252_count >= 3);
-    let cp932_dominant = (project_hint == Some(TextEncoding::Cp932)
-        && !file_has_non_cp932_majority)
-        || (project_hint.is_none()
-            && is_cp932_dominant(cp932_count, gbk_count + big5_count, cp1252_count));
-    if cp932_dominant {
+    let mut counts = LegacyEncodingCounts::from_strings(&all_non_ascii);
+    let run_cp932_demote = (project_hint == Some(TextEncoding::Cp932)
+        && !counts.has_non_cp932_majority())
+        || (project_hint.is_none() && counts.is_cp932_dominant());
+    if run_cp932_demote {
         demote_spurious_non_cp932(&mut all_non_ascii);
+        if project_hint.is_none() {
+            return;
+        }
+        // Recount after demoting CP932 false positives: if the file still carries substantial
+        // localized Chinese strings (e.g., translated `CDataBase.dat`/`DataBase.dat` or mixed
+        // maps inside a game whose `CommonEvent.dat` stayed Japanese CP932), continue to
+        // file-local Chinese harmonization instead of abandoning ambiguous GBK/Big5 entries.
+        counts = LegacyEncodingCounts::from_strings(&all_non_ascii);
+        let post_zh = counts.zh();
+        if post_zh < 2 || counts.is_cp932_dominant() || counts.cp932 >= post_zh.saturating_mul(20) {
+            return;
+        }
+    }
+
+    if chinese_hint.is_none() && counts.zh() == 0 {
         return;
     }
 
-    if project_hint.is_none() && gbk_count == 0 && big5_count == 0 {
-        return;
+    let winner = resolve_chinese_winner(&all_non_ascii, counts, chinese_hint);
+    apply_chinese_harmonization(
+        &mut all_non_ascii,
+        winner,
+        counts.zh(),
+        chinese_hint.is_some(),
+    );
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LegacyEncodingCounts {
+    cp932: usize,
+    gbk: usize,
+    big5: usize,
+    cp1252: usize,
+}
+
+impl LegacyEncodingCounts {
+    fn from_strings(strings: &[&mut WolfString]) -> Self {
+        let mut counts = Self::default();
+        for ws in strings {
+            match ws.encoding {
+                TextEncoding::Cp932 => counts.cp932 += 1,
+                TextEncoding::Gbk => counts.gbk += 1,
+                TextEncoding::Big5 => counts.big5 += 1,
+                TextEncoding::Cp1252 => counts.cp1252 += 1,
+                _ => {}
+            }
+        }
+        counts
     }
 
-    let winner = if let Some(hint) = project_hint {
-        hint
-    } else if gbk_count > 0 && big5_count > 0 {
+    const fn zh(self) -> usize {
+        self.gbk + self.big5
+    }
+
+    const fn has_non_cp932_majority(self) -> bool {
+        (self.zh() > self.cp932 && self.zh() >= 2) || (self.cp1252 > self.cp932 && self.cp1252 >= 3)
+    }
+
+    const fn is_cp932_dominant(self) -> bool {
+        is_cp932_dominant(self.cp932, self.zh(), self.cp1252)
+    }
+}
+
+fn resolve_chinese_winner(
+    all_non_ascii: &[&mut WolfString],
+    counts: LegacyEncodingCounts,
+    chinese_hint: Option<TextEncoding>,
+) -> TextEncoding {
+    if let Some(hint) = chinese_hint {
+        return hint;
+    }
+    if counts.gbk > 0 && counts.big5 > 0 {
         let samples: Vec<&[u8]> = all_non_ascii
             .iter()
             .filter(|ws| matches!(ws.encoding, TextEncoding::Gbk | TextEncoding::Big5))
             .map(|ws| ws.raw_bytes())
             .collect();
         detect_best_legacy_from(&[TextEncoding::Gbk, TextEncoding::Big5], &samples)
-    } else if big5_count > 0 {
+    } else if counts.big5 > 0 {
         TextEncoding::Big5
     } else {
         TextEncoding::Gbk
-    };
+    }
+}
 
-    let dominant_cjk_count = gbk_count + big5_count;
-    for ws in &mut all_non_ascii {
-        if matches!(ws.encoding, TextEncoding::Gbk | TextEncoding::Big5) && ws.encoding != winner {
-            let (candidate_text, had_errors) = decode_for_harmonize(ws.raw_bytes(), winner);
-            let has_pua = candidate_text
-                .chars()
-                .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
-            if !had_errors && !has_pua {
-                ws.text = candidate_text;
-                ws.encoding = winner;
-            }
-        } else if ws.encoding == TextEncoding::Cp932
-            && (dominant_cjk_count >= 2 || project_hint.is_some())
-            && should_rescue_short_cjk_as_dominant(ws.raw_bytes(), &ws.text, winner)
-        {
-            let (candidate_text, had_errors) = decode_for_harmonize(ws.raw_bytes(), winner);
-            let has_pua = candidate_text
-                .chars()
-                .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
-            if !had_errors && !has_pua {
-                ws.text = candidate_text;
-                ws.encoding = winner;
-            }
+fn apply_chinese_harmonization(
+    all_non_ascii: &mut [&mut WolfString],
+    winner: TextEncoding,
+    dominant_cjk_count: usize,
+    has_chinese_hint: bool,
+) {
+    for ws in all_non_ascii {
+        let should_redecode = (matches!(ws.encoding, TextEncoding::Gbk | TextEncoding::Big5)
+            && ws.encoding != winner)
+            || (ws.encoding == TextEncoding::Cp932
+                && (dominant_cjk_count >= 2 || has_chinese_hint)
+                && should_rescue_short_cjk_as_dominant(ws.raw_bytes(), &ws.text, winner));
+        if !should_redecode {
+            continue;
+        }
+        let (candidate_text, had_errors) = decode_for_harmonize(ws.raw_bytes(), winner);
+        let has_pua = candidate_text
+            .chars()
+            .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
+        if !had_errors && !has_pua {
+            ws.text = candidate_text;
+            ws.encoding = winner;
         }
     }
 }
